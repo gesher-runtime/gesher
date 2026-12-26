@@ -32,18 +32,22 @@ import java.util.concurrent.TimeUnit;
  * <p>The service checks its callers as the Bluetooth module does, by package and target SDK
  * ({@link Callers}); the app's own classes check them too, before they call.
  *
- * <p><b>Handles.</b> What an app opens here (an LE scan, a GATT connection) is a handle of this service, owned
+ * <p><b>Handles.</b> What an app opens here (an LE scan, a GATT connection, an RFCOMM socket
+ * or listener) is a handle of this service, owned
  * by the calling process (its pid and uid): no other process may use or close it, and all of
  * a process's handles close when it dies (the death of the sink binder it attached). A
- * process holds at most {@link #MAX_SCANS_PER_APP} scans and {@link #MAX_GATT_PER_APP} GATT
- * connections.
+ * process holds at most {@link #MAX_SCANS_PER_APP} scans, {@link #MAX_GATT_PER_APP} GATT
+ * connections, {@link #MAX_SOCKETS_PER_APP} RFCOMM sockets and {@link #MAX_LISTENERS_PER_APP}
+ * listeners.
  *
  * <p><b>No waiting on binder threads.</b> The system server's binder threads serve every
  * system service, so no transaction here waits for the radio: an operation that may take
  * long (opening a scan or a connection, a GATT request) runs on the handle's own worker, in
  * order, and the call answers a ticket at once; what the radio reports by itself
- * (advertisements, GATT notifications and connection events) is read by the handle's
- * own pump thread into a bounded queue. The app's process then collects the ticket's result
+ * (advertisements, GATT notifications and connection events, an RFCOMM socket's bytes, a
+ * listener's connections) is read by the handle's
+ * own pump thread into a bounded queue (a socket's pump stops reading while the app has not
+ * read {@link #RFCOMM_BUFFER} bytes). The app's process then collects the ticket's result
  * or pulls the queue. When a result or a report arrives and the app has looked since the
  * last one, the service rings the app's sink ({@code RING}, oneway): the app's process waits
  * on its own threads for a ring, and also looks again every second, so a lost ring or a dead
@@ -80,6 +84,9 @@ public final class BluetoothBroker extends Binder {
 
     static final int KIND_SCAN = 1;
     static final int KIND_GATT = 2;
+    /** An RFCOMM socket: a client's, or one a listener accepted. */
+    static final int KIND_RFCOMM = 3;
+    static final int KIND_LISTENER = 4;
 
     // GATT operations (SUBMIT), each one native call.
     static final int OP_GATT_CONNECT = 1;
@@ -89,8 +96,13 @@ public final class BluetoothBroker extends Binder {
     static final int OP_GATT_NOTIFY = 5;
     static final int OP_GATT_PHY = 6;
 
+    // RFCOMM operations (SUBMIT).
+    static final int OP_RFCOMM_CONNECT = 1;
+    static final int OP_RFCOMM_WRITE = 2;
+
     // QUERY's questions.
     static final int QUERY_GATT_MTU = 1;
+    static final int QUERY_RFCOMM_AVAILABLE = 2;
 
     /** Per process, as Android bounds an app's scanners. */
     static final int MAX_SCANS_PER_APP = 4;
@@ -102,6 +114,20 @@ public final class BluetoothBroker extends Binder {
     static final int GATT_QUEUE = 4096;
     /** GATT events per PULL. */
     static final int GATT_BATCH = 64;
+    /** Per process: RFCOMM sockets (connected or accepted), and listeners. */
+    static final int MAX_SOCKETS_PER_APP = 32;
+    static final int MAX_LISTENERS_PER_APP = 8;
+    /** Bytes a socket's pump reads ahead of the app; it then waits, and the peer with it. */
+    static final int RFCOMM_BUFFER = 64 * 1024;
+    /** Bytes per native read of the pump. */
+    static final int RFCOMM_CHUNK = 16 * 1024;
+    /** Connections a listener accepts ahead of the app's accept(). */
+    static final int ACCEPT_QUEUE = 4;
+    /** HRESULT_FROM_WIN32(WSAETIMEDOUT): an accept's wait ended. */
+    static final int ACCEPT_TIMED_OUT = 0x8007274C;
+    // Negated Winsock errors, as the natives answer a read or write.
+    static final int WSAENOBUFS = -10055;
+    static final int WSAENOTCONN = -10057;
     /** Every process's handles together. */
     static final int MAX_HANDLES = 512;
     /** Advertisements kept for a scan the app has not pulled (the oldest go), as the native queue. */
@@ -124,6 +150,9 @@ public final class BluetoothBroker extends Binder {
     static final int MAX_GATT_LINE = 128;
     /** A GATT connection's wait for the device (BluetoothGatt asks 30 s). */
     static final int MAX_GATT_CONNECT_MS = 120_000;
+
+    static final int MAX_SERVICE_NAME = 256;
+    static final int MAX_RFCOMM_CHANNEL = 30;
 
     // GATT statuses (bluetooth.h).
     static final int GATT_FAILURE = 0x101;
@@ -195,6 +224,22 @@ public final class BluetoothBroker extends Binder {
         int gattPhy(long gatt, int[] phy);
 
         void gattClose(long gatt);
+
+        long rfcommOpen(long address, String uuid, int channel, boolean secure, int[] hr);
+
+        int rfcommConnect(long socket, int[] channel);
+
+        int rfcommRead(long socket, byte[] buffer, int offset, int length);
+
+        int rfcommWrite(long socket, byte[] buffer, int offset, int length);
+
+        void rfcommClose(long socket);
+
+        long rfcommListen(String name, String uuid, boolean secure, int[] out);
+
+        long rfcommAccept(long server, int timeoutMs, long[] out);
+
+        void rfcommServerClose(long server);
     }
 
     /**
@@ -323,6 +368,9 @@ public final class BluetoothBroker extends Binder {
         final ArrayDeque<Object> reports = new ArrayDeque<>();
         boolean over;
         int ended;
+        // An RFCOMM socket's bytes read ahead (in reports), and how far the first is taken.
+        int buffered;
+        int taken;
 
         Entry(long handle, int kind, Owner owner) {
             this.handle = handle;
@@ -354,6 +402,19 @@ public final class BluetoothBroker extends Binder {
             this.attribute = attribute;
             this.value = value;
             this.data = data;
+        }
+    }
+
+    /** A connection a listener accepted: its socket's handle, the remote device, the channel. */
+    private static final class Accepted {
+        final long handle;
+        final long remote;
+        final long channel;
+
+        Accepted(long handle, long remote, long channel) {
+            this.handle = handle;
+            this.remote = remote;
+            this.channel = channel;
         }
     }
 
@@ -423,7 +484,7 @@ public final class BluetoothBroker extends Binder {
                 }
                 case PULL: {
                     long handle = data.readLong();
-                    pull(handle, reply);
+                    pull(handle, data, reply);
                     return true;
                 }
                 case CLOSE: {
@@ -451,7 +512,7 @@ public final class BluetoothBroker extends Binder {
                 case QUERY: {
                     long handle = data.readLong();
                     int what = data.readInt();
-                    if (what != QUERY_GATT_MTU) {
+                    if (what != QUERY_GATT_MTU && what != QUERY_RFCOMM_AVAILABLE) {
                         throw new IllegalArgumentException("no such question: " + what);
                     }
                     Entry e = entry(handle);
@@ -467,6 +528,15 @@ public final class BluetoothBroker extends Binder {
                     if (what == QUERY_GATT_MTU && e.kind == KIND_GATT) {
                         reply.writeBoolean(true);
                         reply.writeInt(mRadio.gattMtu(nat));
+                        return true;
+                    }
+                    if (what == QUERY_RFCOMM_AVAILABLE && e.kind == KIND_RFCOMM) {
+                        int buffered;
+                        synchronized (mLock) {
+                            buffered = e.buffered;
+                        }
+                        reply.writeBoolean(true);
+                        reply.writeInt(buffered);
                         return true;
                     }
                     reply.writeBoolean(false);  // a question for another kind of handle
@@ -585,7 +655,7 @@ public final class BluetoothBroker extends Binder {
                 opening = (e, nat) -> {
                     int[] hr = new int[1];
                     long scan = mRadio.scanStart(active, hr);
-                    return opened(e, scan, new Result(hr[0], scan != 0 ? 1 : 0));
+                    return opened(e, scan, new Result(hr[0], scan != 0 ? 1 : 0), true);
                 };
                 break;
             }
@@ -601,7 +671,43 @@ public final class BluetoothBroker extends Binder {
                 opening = (e, nat) -> {
                     int[] hr = new int[1];
                     long gatt = mRadio.gattOpen(address, addressType, hr);
-                    return opened(e, gatt, new Result(hr[0], gatt != 0 ? 1 : 0));
+                    return opened(e, gatt, new Result(hr[0], gatt != 0 ? 1 : 0), true);
+                };
+                break;
+            }
+            case KIND_RFCOMM: {
+                long address = address(data.readLong());
+                String uuid = uuid(data.readString(), true);
+                int channel = data.readInt();
+                boolean secure = data.readBoolean();
+                if (channel < -1 || channel > MAX_RFCOMM_CHANNEL) {
+                    throw new IllegalArgumentException("channel " + channel);
+                }
+                // As BluetoothSocket.connect: BLUETOOTH_CONNECT, or BLUETOOTH below 31.
+                require(CONNECT, LEGACY);
+                limit = MAX_SOCKETS_PER_APP;
+                opening = (e, nat) -> {
+                    int[] hr = new int[1];
+                    long socket = mRadio.rfcommOpen(address, uuid, channel, secure, hr);
+                    // The socket's pump starts once it is connected.
+                    return opened(e, socket, new Result(hr[0], socket != 0 ? 1 : 0), false);
+                };
+                break;
+            }
+            case KIND_LISTENER: {
+                String name = data.readString();
+                String uuid = uuid(data.readString(), false);
+                boolean secure = data.readBoolean();
+                if (name == null) name = "";
+                if (name.length() > MAX_SERVICE_NAME) throw new IllegalArgumentException("name");
+                // As listenUsingRfcommWithServiceRecord: BLUETOOTH_CONNECT, or BLUETOOTH below 31.
+                require(CONNECT, LEGACY);
+                limit = MAX_LISTENERS_PER_APP;
+                String serviceName = name;
+                opening = (e, nat) -> {
+                    int[] out = new int[2];
+                    long server = mRadio.rfcommListen(serviceName, uuid, secure, out);
+                    return opened(e, server, new Result(out[0], server != 0 ? 1 : 0, out[1]), true);
                 };
                 break;
             }
@@ -648,6 +754,9 @@ public final class BluetoothBroker extends Binder {
                 // Each of BluetoothGatt's requests needs BLUETOOTH_CONNECT (BLUETOOTH below 31).
                 require(CONNECT, LEGACY);
                 return gattOperation(op, data);
+            case KIND_RFCOMM:
+                // A socket's own streams need no permission, as an Android socket's fd.
+                return rfcommOperation(op, data);
             default:
                 throw new IllegalArgumentException("no operation " + op + " on kind " + e.kind);
         }
@@ -722,11 +831,40 @@ public final class BluetoothBroker extends Binder {
         }
     }
 
+    private Op rfcommOperation(int op, Parcel data) {
+        switch (op) {
+            case OP_RFCOMM_CONNECT:
+                return (e, nat) -> {
+                    if (nat == 0) return new Result(E_ABORT, 0);
+                    int[] channel = new int[1];
+                    int hr = mRadio.rfcommConnect(nat, channel);
+                    if (hr >= 0) {
+                        boolean closed;
+                        synchronized (mLock) {
+                            closed = e.closed;
+                        }
+                        if (!closed) startPump(e, nat);
+                    }
+                    return new Result(hr, channel[0]);
+                };
+            case OP_RFCOMM_WRITE: {
+                byte[] bytes = data.createByteArray();
+                if (bytes == null || bytes.length > MAX_TRANSFER) {
+                    throw new IllegalArgumentException("a write of " + (bytes == null ? -1 : bytes.length));
+                }
+                return (e, nat) -> new Result(nat == 0 ? WSAENOTCONN
+                        : mRadio.rfcommWrite(nat, bytes, 0, bytes.length));
+            }
+            default:
+                throw new IllegalArgumentException("no RFCOMM operation " + op);
+        }
+    }
+
     /**
      * An opening's end: the native handle is the entry's, and its pump starts; or, when the
      * entry was closed meanwhile, the native handle closes at once.
      */
-    private Result opened(Entry e, long nat, Result result) {
+    private Result opened(Entry e, long nat, Result result, boolean pump) {
         if (nat == 0) return result;
         boolean closed;
         synchronized (mLock) {
@@ -737,8 +875,20 @@ public final class BluetoothBroker extends Binder {
             closeNative(e.kind, nat);
             return result;
         }
-        startPump(e, nat);
+        if (pump) startPump(e, nat);
         return result;
+    }
+
+    /** A UUID's text as the natives parse it; null only where {@code optional}. */
+    private static String uuid(String text, boolean optional) {
+        if (text == null && optional) return null;
+        if (text == null || text.length() != 36) throw new IllegalArgumentException("not a UUID");
+        try {
+            java.util.UUID.fromString(text);
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException("not a UUID");
+        }
+        return text;
     }
 
     /**
@@ -820,7 +970,7 @@ public final class BluetoothBroker extends Binder {
         if (result != null) result.write(reply);
     }
 
-    private void pull(long handle, Parcel reply) {
+    private void pull(long handle, Parcel data, Parcel reply) {
         Entry e = entry(handle);
         if (e == null) {
             reply.writeNoException();
@@ -876,6 +1026,60 @@ public final class BluetoothBroker extends Binder {
                 }
                 return;
             }
+            case KIND_RFCOMM: {
+                int max = Math.max(0, Math.min(data.readInt(), MAX_TRANSFER));
+                byte[] out;
+                boolean over;
+                int ended;
+                synchronized (mLock) {
+                    e.armed = true;
+                    out = new byte[Math.min(max, e.buffered)];
+                    int filled = 0;
+                    while (filled < out.length) {
+                        byte[] head = (byte[]) e.reports.peek();
+                        int n = Math.min(head.length - e.taken, out.length - filled);
+                        System.arraycopy(head, e.taken, out, filled, n);
+                        filled += n;
+                        e.taken += n;
+                        if (e.taken == head.length) {
+                            e.reports.poll();
+                            e.taken = 0;
+                        }
+                    }
+                    e.buffered -= out.length;
+                    if (out.length > 0) mLock.notifyAll();  // room for the pump
+                    over = e.over && e.buffered == 0;
+                    ended = e.ended;
+                }
+                reply.writeNoException();
+                reply.writeBoolean(true);
+                reply.writeBoolean(over);
+                reply.writeInt(ended);
+                reply.writeByteArray(out);
+                return;
+            }
+            case KIND_LISTENER: {
+                List<Accepted> batch = new ArrayList<>();
+                boolean over;
+                int ended;
+                synchronized (mLock) {
+                    e.armed = true;
+                    while (!e.reports.isEmpty()) batch.add((Accepted) e.reports.poll());
+                    if (!batch.isEmpty()) mLock.notifyAll();  // room for the pump
+                    over = e.over;
+                    ended = e.ended;
+                }
+                reply.writeNoException();
+                reply.writeBoolean(true);
+                reply.writeInt(over ? (ended != 0 ? ended : E_ABORT) : 0);
+                reply.writeInt(batch.size());
+                for (Accepted a : batch) {
+                    reply.writeLong(a.handle);
+                    reply.writeLong(a.remote);
+                    reply.writeLong(a.channel);
+                }
+                return;
+            }
             default:
                 reply.writeNoException();
                 reply.writeBoolean(false);
@@ -884,6 +1088,7 @@ public final class BluetoothBroker extends Binder {
 
     private void close(Entry e) {
         long nat;
+        List<Entry> accepted = new ArrayList<>();
         synchronized (mLock) {
             if (e.closed) return;
             e.closed = true;
@@ -891,11 +1096,20 @@ public final class BluetoothBroker extends Binder {
             e.owner.entries.remove(e.handle);
             nat = e.nat;
             e.nat = 0;
+            if (e.kind == KIND_LISTENER) {
+                // Connections it accepted that the app never took close with it.
+                for (Object o : e.reports) {
+                    Entry child = mEntries.get(((Accepted) o).handle);
+                    if (child != null) accepted.add(child);
+                }
+            }
             e.reports.clear();
+            e.buffered = 0;
             e.done.clear();
             mLock.notifyAll();
         }
         if (nat != 0) closeNative(e.kind, nat);
+        for (Entry child : accepted) close(child);
     }
 
     private void closeNative(int kind, long nat) {
@@ -905,6 +1119,12 @@ public final class BluetoothBroker extends Binder {
                 break;
             case KIND_GATT:
                 mRadio.gattClose(nat);
+                break;
+            case KIND_RFCOMM:
+                mRadio.rfcommClose(nat);
+                break;
+            case KIND_LISTENER:
+                mRadio.rfcommServerClose(nat);
                 break;
             default:
                 break;
@@ -941,6 +1161,12 @@ public final class BluetoothBroker extends Binder {
                 break;
             case KIND_GATT:
                 pump = () -> gattPump(e, nat);
+                break;
+            case KIND_RFCOMM:
+                pump = () -> rfcommPump(e, nat);
+                break;
+            case KIND_LISTENER:
+                pump = () -> acceptPump(e, nat);
                 break;
             default:
                 return;
@@ -996,6 +1222,95 @@ public final class BluetoothBroker extends Binder {
             }
             ring(e);
             if (last) return;
+        }
+    }
+
+    /** Waits (with mLock held) until {@code room} is true or the entry closes; false: closed. */
+    private boolean waitForRoom(Entry e, java.util.function.BooleanSupplier room) {
+        while (!e.closed && !room.getAsBoolean()) {
+            try {
+                mLock.wait(PUMP_WAIT_MS);
+            } catch (InterruptedException x) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+        }
+        return !e.closed;
+    }
+
+    /**
+     * Reads a connected socket ahead of the app, up to {@link #RFCOMM_BUFFER} bytes; then it
+     * waits for the app to read, so that the peer's flow control holds as with the socket's
+     * own buffer. A read's end (0, or a negated Winsock error) ends the pump.
+     */
+    private void rfcommPump(Entry e, long nat) {
+        byte[] chunk = new byte[RFCOMM_CHUNK];
+        for (;;) {
+            int room;
+            synchronized (mLock) {
+                if (!waitForRoom(e, () -> e.buffered < RFCOMM_BUFFER)) return;
+                room = RFCOMM_BUFFER - e.buffered;
+            }
+            int n = mRadio.rfcommRead(nat, chunk, 0, Math.min(room, chunk.length));
+            synchronized (mLock) {
+                if (e.closed) return;
+                if (n > 0) {
+                    e.reports.add(java.util.Arrays.copyOf(chunk, n));
+                    e.buffered += n;
+                } else {
+                    e.over = true;
+                    e.ended = n;
+                }
+            }
+            ring(e);
+            if (n <= 0) return;
+        }
+    }
+
+    /**
+     * Accepts a listener's connections ahead of the app, up to {@link #ACCEPT_QUEUE}; each is
+     * a socket handle of the listener's process, read by its own pump at once.
+     */
+    private void acceptPump(Entry e, long nat) {
+        long[] out = new long[3];
+        for (;;) {
+            synchronized (mLock) {
+                if (!waitForRoom(e, () -> e.reports.size() < ACCEPT_QUEUE)) return;
+            }
+            out[0] = 0;
+            long socket = mRadio.rfcommAccept(nat, PUMP_WAIT_MS, out);
+            if (socket == 0) {
+                if ((int) out[0] == ACCEPT_TIMED_OUT) continue;
+                synchronized (mLock) {
+                    if (e.closed) return;
+                    e.over = true;
+                    e.ended = (int) out[0];
+                }
+                ring(e);
+                return;
+            }
+            Entry child = null;
+            boolean closed;
+            synchronized (mLock) {
+                closed = e.closed;
+                if (!closed && e.owner.count(KIND_RFCOMM) < MAX_SOCKETS_PER_APP
+                        && mEntries.size() < MAX_HANDLES) {
+                    child = new Entry(mNextHandle++, KIND_RFCOMM, e.owner);
+                    child.nat = socket;
+                    mEntries.put(child.handle, child);
+                    e.owner.entries.put(child.handle, child);
+                    e.reports.add(new Accepted(child.handle, out[1], out[2]));
+                }
+            }
+            if (child == null) {
+                if (!closed) Log.w(TAG, "process " + e.owner.pid + " has too many RFCOMM sockets: "
+                        + "a connection was refused");
+                mRadio.rfcommClose(socket);
+                if (closed) return;
+                continue;
+            }
+            startPump(child, socket);
+            ring(e);
         }
     }
 
@@ -1309,9 +1624,19 @@ public final class BluetoothBroker extends Binder {
             Stream s = stream(handle);
             if (s == null) return;
             ended(handle, s);
+            List<Long> accepted = new ArrayList<>();
+            synchronized (s) {
+                // A listener's connections pulled but not taken by accept(): the service
+                // closed those it still held; these are the app's, and close with it.
+                for (Object o : s.local) if (o instanceof Accepted) accepted.add(((Accepted) o).handle);
+                s.local.clear();
+            }
             IBinder b = attachedService();
             if (b == null) return;
             call(b, CLOSE, p -> p.writeLong(handle), r -> Boolean.TRUE, Boolean.FALSE);
+            for (long child : accepted) {
+                call(b, CLOSE, p -> p.writeLong(child), r -> Boolean.TRUE, Boolean.FALSE);
+            }
         }
 
         /** The adapter as the system server reads it; null when it could not be asked. */
@@ -1602,6 +1927,193 @@ public final class BluetoothBroker extends Binder {
 
         public static void gattClose(long gatt) {
             close(gatt);
+        }
+
+        // --- RFCOMM -------------------------------------------------------------------------
+
+        public static long rfcommOpen(long address, String uuid, int channel, boolean secure,
+                int[] hr) {
+            return open(KIND_RFCOMM, p -> {
+                p.writeLong(address);
+                p.writeString(uuid);
+                p.writeInt(channel);
+                p.writeBoolean(secure);
+            }, hr, null);
+        }
+
+        /** As nativeRfcommConnect: blocks until connected or closed (from another thread). */
+        public static int rfcommConnect(long socket, int[] channel) {
+            Result r = operate(socket, OP_RFCOMM_CONNECT, p -> { });
+            if (r == null || r == BUSY) return E_ABORT;
+            if (r.code >= 0 && channel != null && channel.length > 0 && r.ints.length > 0) {
+                channel[0] = r.ints[0];
+            }
+            return r.code;
+        }
+
+        /**
+         * As nativeRfcommRead: blocks until bytes come (their count), or the connection ends
+         * (0, or a negated Winsock error); 0 for an unknown or closed handle.
+         */
+        public static int rfcommRead(long socket, byte[] buffer, int offset, int length) {
+            Stream s = stream(socket);
+            if (s == null) return 0;
+            int max = Math.min(length, MAX_TRANSFER);
+            if (max <= 0) return 0;
+            for (;;) {
+                long seen;
+                synchronized (s) {
+                    if (s.over) return s.ended;
+                    if (s.closed) return 0;
+                    seen = s.gen;
+                }
+                IBinder b = attachedService();
+                int[] got = b == null ? null : call(b, PULL, p -> {
+                    p.writeLong(socket);
+                    p.writeInt(max);
+                }, r -> {
+                    if (!r.readBoolean()) return new int[] {-1};
+                    boolean over = r.readBoolean();
+                    int ended = r.readInt();
+                    byte[] bytes = r.createByteArray();
+                    if (bytes == null || bytes.length > max || ended > 0) return null;
+                    System.arraycopy(bytes, 0, buffer, offset, bytes.length);
+                    if (bytes.length == 0 && over) {
+                        synchronized (s) {
+                            s.over = true;
+                            s.ended = ended;
+                        }
+                    }
+                    return new int[] {bytes.length};
+                }, null);
+                if (got == null || got[0] < 0) {
+                    ended(socket, s);
+                    return 0;
+                }
+                if (got[0] > 0) return got[0];
+                synchronized (s) {
+                    if (s.over) return s.ended;
+                }
+                await(s, seen, LOOK_AGAIN_MS);
+            }
+        }
+
+        /** As nativeRfcommWrite: the bytes written, or a negated Winsock error. */
+        public static int rfcommWrite(long socket, byte[] buffer, int offset, int length) {
+            if (stream(socket) == null) return WSAENOTCONN;
+            int done = 0;
+            while (done < length) {
+                int n = Math.min(length - done, MAX_TRANSFER);
+                final int from = offset + done;
+                Result r = operate(socket, OP_RFCOMM_WRITE, p -> p.writeByteArray(buffer, from, n));
+                if (r == null) return WSAENOTCONN;
+                if (r == BUSY) return WSAENOBUFS;
+                if (r.code < 0) return r.code;
+                if (r.code == 0 || r.code > n) return WSAENOTCONN;
+                done += r.code;
+            }
+            return done;
+        }
+
+        /** The bytes the system server has read ahead for this socket. */
+        public static int rfcommAvailable(long socket) {
+            return query(socket, QUERY_RFCOMM_AVAILABLE, 0);
+        }
+
+        public static void rfcommClose(long socket) {
+            close(socket);
+        }
+
+        /** As nativeRfcommListen: the listener; out: HRESULT, channel. */
+        public static long rfcommListen(String name, String uuid, boolean secure, int[] out) {
+            int[] hr = new int[1];
+            int[] channel = new int[1];
+            long server = open(KIND_LISTENER, p -> {
+                p.writeString(name);
+                p.writeString(uuid);
+                p.writeBoolean(secure);
+            }, hr, channel);
+            out[0] = hr[0];
+            if (out.length > 1) out[1] = channel[0];
+            return server;
+        }
+
+        /**
+         * As nativeRfcommAccept: an accepted connection's socket (out: 0, remote address,
+         * channel), or 0 with out[0] the HRESULT (WSAETIMEDOUT's when the wait ended).
+         */
+        public static long rfcommAccept(long server, int timeoutMs, long[] out) {
+            Stream s = stream(server);
+            if (s == null) {
+                out[0] = E_ABORT;
+                return 0;
+            }
+            long end = System.nanoTime() / 1_000_000 + Math.max(timeoutMs, 0);
+            for (;;) {
+                long seen;
+                Accepted next;
+                synchronized (s) {
+                    next = (Accepted) s.local.poll();
+                    if (next == null) {
+                        if (s.over) {
+                            out[0] = s.ended;
+                            return 0;
+                        }
+                        if (s.closed) {
+                            out[0] = E_ABORT;
+                            return 0;
+                        }
+                    }
+                    seen = s.gen;
+                }
+                if (next != null) {
+                    addStream(next.handle);
+                    out[0] = 0;
+                    out[1] = next.remote;
+                    out[2] = next.channel;
+                    return next.handle;
+                }
+                IBinder b = attachedService();
+                Boolean known = b == null ? Boolean.FALSE : call(b, PULL, p -> p.writeLong(server), r -> {
+                    if (!r.readBoolean()) return Boolean.FALSE;
+                    int ended = r.readInt();
+                    int count = r.readInt();
+                    if (count < 0 || count > ACCEPT_QUEUE) return null;
+                    List<Accepted> got = new ArrayList<>(count);
+                    for (int i = 0; i < count; i++) {
+                        long handle = r.readLong();
+                        long remote = r.readLong();
+                        long channel = r.readLong();
+                        if (handle <= 0 || remote < 0 || remote > 0xFFFFFFFFFFFFL) return null;
+                        got.add(new Accepted(handle, remote, channel));
+                    }
+                    synchronized (s) {
+                        s.local.addAll(got);
+                        if (ended != 0) {
+                            s.over = true;
+                            s.ended = ended;
+                        }
+                    }
+                    return Boolean.TRUE;
+                }, Boolean.FALSE);
+                if (!known) {
+                    ended(server, s);
+                    continue;
+                }
+                synchronized (s) {
+                    if (!s.local.isEmpty() || s.over) continue;
+                }
+                long left = end - System.nanoTime() / 1_000_000;
+                if (left <= 0) {
+                    out[0] = ACCEPT_TIMED_OUT;
+                    return 0;
+                }
+                await(s, seen, Math.min(left, LOOK_AGAIN_MS));
+            }
+        }
+
+        public static void rfcommServerClose(long server) {
+            close(server);
         }
     }
 }

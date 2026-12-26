@@ -258,6 +258,197 @@ class FakeRadio implements BluetoothBroker.Radio {
         return gatts.keySet().iterator().next();
     }
 
+    // --- RFCOMM -----------------------------------------------------------------------------
+
+    static final class Socket {
+        final long remote;
+        final String uuid;
+        final int channel;
+        final boolean secure;
+        final LinkedBlockingQueue<Object> incoming = new LinkedBlockingQueue<>();
+        final java.io.ByteArrayOutputStream written = new java.io.ByteArrayOutputStream();
+        final java.util.concurrent.atomic.AtomicLong delivered = new java.util.concurrent.atomic.AtomicLong();
+        private byte[] head;
+        private int headAt;
+        volatile boolean closed;
+        volatile boolean connected;
+        volatile CountDownLatch holdConnect;
+        volatile int connectHr;
+
+        Socket(long remote, String uuid, int channel, boolean secure) {
+            this.remote = remote;
+            this.uuid = uuid;
+            this.channel = channel;
+            this.secure = secure;
+        }
+
+        /** The peer sends bytes. */
+        void send(byte[] data) {
+            incoming.add(data);
+        }
+
+        /** The peer's end: 0 (an orderly close) or a negated Winsock error. */
+        void end(int code) {
+            incoming.add(code);
+        }
+
+        synchronized byte[] written() {
+            return written.toByteArray();
+        }
+    }
+
+    final Map<Long, Socket> sockets = new ConcurrentHashMap<>();
+    volatile int rfcommOpenHr;
+
+    @Override
+    public long rfcommOpen(long address, String uuid, int channel, boolean secure, int[] hr) {
+        hr[0] = rfcommOpenHr;
+        if (rfcommOpenHr < 0) return 0;
+        long id = next.getAndIncrement();
+        Socket socket = new Socket(address, uuid, channel, secure);
+        socket.holdConnect = holdConnect;
+        sockets.put(id, socket);
+        return id;
+    }
+
+    @Override
+    public int rfcommConnect(long handle, int[] channel) {
+        Socket s = sockets.get(handle);
+        if (s == null || s.closed) return BluetoothBroker.E_ABORT;
+        CountDownLatch hold = s.holdConnect;
+        if (hold != null) {
+            try {
+                while (!hold.await(10, TimeUnit.MILLISECONDS)) {
+                    if (s.closed) return 0x80072714;  // WSAEINTR: closed while connecting
+                }
+            } catch (InterruptedException e) {
+                throw new AssertionError(e);
+            }
+        }
+        if (s.connectHr < 0) return s.connectHr;
+        s.connected = true;
+        channel[0] = s.channel > 0 ? s.channel : 5;
+        return 0;
+    }
+
+    @Override
+    public int rfcommRead(long handle, byte[] buffer, int offset, int length) {
+        Socket s = sockets.get(handle);
+        if (s == null) return 0;
+        for (;;) {
+            if (s.closed) return -10004;  // WSAEINTR
+            if (s.head == null) {
+                Object next;
+                try {
+                    next = s.incoming.poll(20, TimeUnit.MILLISECONDS);
+                } catch (InterruptedException e) {
+                    throw new AssertionError(e);
+                }
+                if (next == null) continue;
+                if (next instanceof Integer) {
+                    s.incoming.add(next);  // ends every later read too
+                    return (Integer) next;
+                }
+                s.head = (byte[]) next;
+                s.headAt = 0;
+            }
+            int n = Math.min(length, s.head.length - s.headAt);
+            System.arraycopy(s.head, s.headAt, buffer, offset, n);
+            s.headAt += n;
+            if (s.headAt == s.head.length) s.head = null;
+            s.delivered.addAndGet(n);
+            return n;
+        }
+    }
+
+    @Override
+    public int rfcommWrite(long handle, byte[] buffer, int offset, int length) {
+        Socket s = sockets.get(handle);
+        if (s == null || s.closed) return -10057;
+        synchronized (s) {
+            s.written.write(buffer, offset, length);
+        }
+        return length;
+    }
+
+    @Override
+    public void rfcommClose(long handle) {
+        Socket s = sockets.get(handle);
+        if (s != null) s.closed = true;
+    }
+
+    static final class Server {
+        final String name;
+        final String uuid;
+        final boolean secure;
+        final LinkedBlockingQueue<Long> pending = new LinkedBlockingQueue<>();
+        volatile boolean closed;
+        volatile int ended;
+
+        Server(String name, String uuid, boolean secure) {
+            this.name = name;
+            this.uuid = uuid;
+            this.secure = secure;
+        }
+    }
+
+    final Map<Long, Server> servers = new ConcurrentHashMap<>();
+
+    @Override
+    public long rfcommListen(String name, String uuid, boolean secure, int[] out) {
+        long id = next.getAndIncrement();
+        servers.put(id, new Server(name, uuid, secure));
+        out[0] = 0;
+        out[1] = 12;
+        return id;
+    }
+
+    /** A peer connects to the listener: the socket the listener will accept. */
+    long connectTo(long server, long remote) {
+        long id = next.getAndIncrement();
+        Socket socket = new Socket(remote, null, 12, false);
+        socket.connected = true;
+        sockets.put(id, socket);
+        servers.get(server).pending.add(id);
+        return id;
+    }
+
+    @Override
+    public long rfcommAccept(long handle, int timeoutMs, long[] out) {
+        Server s = servers.get(handle);
+        if (s == null || s.closed) {
+            out[0] = BluetoothBroker.E_ABORT;
+            return 0;
+        }
+        if (s.ended != 0) {
+            out[0] = s.ended;
+            return 0;
+        }
+        Long id;
+        try {
+            id = s.pending.poll(timeoutMs, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+            throw new AssertionError(e);
+        }
+        if (id == null || id < 0) {
+            out[0] = s.closed ? BluetoothBroker.E_ABORT : s.ended != 0 ? s.ended : 0x8007274C;
+            return 0;
+        }
+        out[0] = 0;
+        out[1] = sockets.get(id).remote;
+        out[2] = 12;
+        return id;
+    }
+
+    @Override
+    public void rfcommServerClose(long handle) {
+        Server s = servers.get(handle);
+        if (s != null) {
+            s.closed = true;
+            s.pending.add(-1L);
+        }
+    }
+
     long onlyScan() {
         if (scans.size() != 1) throw new AssertionError("scans: " + scans.keySet());
         return scans.keySet().iterator().next();

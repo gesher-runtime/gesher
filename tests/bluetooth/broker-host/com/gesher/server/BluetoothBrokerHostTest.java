@@ -580,6 +580,9 @@ public final class BluetoothBrokerHostTest {
         check(!r.readBoolean() && r.dataAvail() == 0, "gatt: an MTU question about a scan");
         BluetoothBroker.Client.scanStop(scan);
         long g4 = BluetoothBroker.Client.gattOpen(98, 0, hr);
+        r = call(raw.broker, BluetoothBroker.QUERY, g4, BluetoothBroker.QUERY_RFCOMM_AVAILABLE);
+        r.readException();
+        check(!r.readBoolean() && r.dataAvail() == 0, "gatt: an RFCOMM question about a GATT handle");
         r = call(raw.broker, BluetoothBroker.QUERY, g4, 99);
         try {
             r.readException();
@@ -598,6 +601,312 @@ public final class BluetoothBrokerHostTest {
             checks++;
         }
         System.out.println("broker: gatt");
+    }
+
+    // --- RFCOMM -----------------------------------------------------------------------------
+
+    static final String SPP = "00001101-0000-1000-8000-00805f9b34fb";
+
+    static byte[] pattern(int n, int seed) {
+        byte[] b = new byte[n];
+        for (int i = 0; i < n; i++) b[i] = (byte) (i * 31 + seed);
+        return b;
+    }
+
+    /** Reads exactly {@code n} bytes through the broker. */
+    static byte[] readFully(long socket, int n) {
+        byte[] out = new byte[n];
+        int at = 0;
+        while (at < n) {
+            int got = BluetoothBroker.Client.rfcommRead(socket, out, at, Math.min(n - at, 3000));
+            if (got <= 0) throw new AssertionError("read ended at " + at + " of " + n + ": " + got);
+            at += got;
+        }
+        return out;
+    }
+
+    static void rfcomm() throws Exception {
+        FakeRadio radio = new FakeRadio();
+        FakeCallers callers = new FakeCallers();
+        FakeCallers.App app = callers.add(APP.pid, "fixture.app", 34, BluetoothBroker.CONNECT);
+        BluetoothBroker service = publish(radio, callers);
+        int[] hr = new int[1];
+        long sock = BluetoothBroker.Client.rfcommOpen(0x00025B00A5A5L, SPP, -1, true, hr);
+        check(sock > 0 && hr[0] == 0, "rfcomm: opened through the broker");
+        long nat = radio.sockets.keySet().iterator().next();
+        FakeRadio.Socket peer = radio.sockets.get(nat);
+        check(peer.remote == 0x00025B00A5A5L && SPP.equals(peer.uuid) && peer.channel == -1 && peer.secure,
+                "rfcomm: the device, UUID, channel and security");
+        int[] channel = new int[1];
+        check(BluetoothBroker.Client.rfcommConnect(sock, channel) == 0 && channel[0] == 5, "rfcomm: connected, channel");
+
+        // Writes, the large one in 64 KiB transactions.
+        byte[] big = pattern(200_000, 7);
+        check(BluetoothBroker.Client.rfcommWrite(sock, new byte[] {1, 2, 3}, 0, 3) == 3, "rfcomm: a small write");
+        check(BluetoothBroker.Client.rfcommWrite(sock, big, 0, big.length) == big.length, "rfcomm: a 200 kB write");
+        byte[] written = peer.written();
+        check(written.length == 3 + big.length && written[2] == 3
+                && java.util.Arrays.equals(java.util.Arrays.copyOfRange(written, 3, written.length), big),
+                "rfcomm: the peer got every byte in order");
+
+        // Reads: a waiting reader is rung; bytes keep their order across chunks.
+        byte[] small = new byte[16];
+        long[] waited = new long[1];
+        int[] got = new int[1];
+        Thread reader = new Thread(() -> {
+            long t0 = System.nanoTime();
+            got[0] = BluetoothBroker.Client.rfcommRead(sock, small, 2, 10);
+            waited[0] = (System.nanoTime() - t0) / 1_000_000;
+        });
+        reader.start();
+        Thread.sleep(100);
+        peer.send(new byte[] {9, 8, 7});
+        reader.join(6000);
+        check(got[0] == 3 && small[2] == 9 && small[4] == 7, "rfcomm: a read at an offset");
+        check(waited[0] < 900, "rfcomm: a waiting reader is rung (" + waited[0] + " ms)");
+        byte[] stream = pattern(150_000, 3);
+        peer.send(java.util.Arrays.copyOfRange(stream, 0, 70_000));
+        peer.send(java.util.Arrays.copyOfRange(stream, 70_000, 150_000));
+        await(() -> BluetoothBroker.Client.rfcommAvailable(sock) == BluetoothBroker.RFCOMM_BUFFER,
+                "rfcomm: available() counts the bytes read ahead");
+        Thread.sleep(200);
+        check(peer.delivered.get() == 3 + BluetoothBroker.RFCOMM_BUFFER,
+                "rfcomm: the pump stops at " + BluetoothBroker.RFCOMM_BUFFER + " bytes ahead (read "
+                        + peer.delivered.get() + ")");
+        check(java.util.Arrays.equals(readFully(sock, stream.length), stream), "rfcomm: 150 kB in order");
+
+        // Another process may not use the app's socket.
+        Raw other = new Raw(OTHER, service);
+        callers.add(OTHER.pid, "fixture.other", 34, BluetoothBroker.CONNECT);
+        other.attach();
+        peer.send(new byte[] {5});
+        Thread.sleep(100);
+        Parcel r = call(other.broker, BluetoothBroker.PULL, sock, 100);
+        r.readException();
+        check(!r.readBoolean(), "rfcomm: another process's PULL does not know the socket");
+        r = call(other.broker, BluetoothBroker.SUBMIT, sock, BluetoothBroker.OP_RFCOMM_WRITE, new byte[] {6});
+        r.readException();
+        check(!r.readBoolean(), "rfcomm: nor its write");
+        other.close(sock);
+        check(!peer.closed && BluetoothBroker.Client.rfcommRead(sock, small, 0, 16) == 1 && small[0] == 5,
+                "rfcomm: nor its close: the byte is still the app's");
+
+        // The socket's own streams need no permission, as an Android socket's fd.
+        app.granted.remove(BluetoothBroker.CONNECT);
+        check(BluetoothBroker.Client.rfcommWrite(sock, new byte[] {4}, 0, 1) == 1,
+                "rfcomm: a connected socket still writes without BLUETOOTH_CONNECT");
+        check(BluetoothBroker.Client.rfcommOpen(1, SPP, -1, false, hr) == 0 && hr[0] == BluetoothBroker.E_ACCESSDENIED,
+                "rfcomm: a new socket is refused without BLUETOOTH_CONNECT");
+        app.granted.add(BluetoothBroker.CONNECT);
+
+        // The peer's end: the bytes before it, then its code, again and again.
+        peer.send(new byte[] {1, 1});
+        peer.end(0);
+        check(BluetoothBroker.Client.rfcommRead(sock, small, 0, 16) == 2, "rfcomm: the last bytes");
+        check(BluetoothBroker.Client.rfcommRead(sock, small, 0, 16) == 0
+                && BluetoothBroker.Client.rfcommRead(sock, small, 0, 16) == 0, "rfcomm: then an orderly end, sticky");
+        BluetoothBroker.Client.rfcommClose(sock);
+        check(peer.closed, "rfcomm: close closes the native socket");
+        check(BluetoothBroker.Client.rfcommRead(sock, small, 0, 16) == 0
+                && BluetoothBroker.Client.rfcommWrite(sock, small, 0, 1) == BluetoothBroker.WSAENOTCONN
+                && BluetoothBroker.Client.rfcommAvailable(sock) == 0,
+                "rfcomm: a closed socket answers as an unknown one");
+
+        // A dropped link: its negated Winsock error.
+        long s2 = BluetoothBroker.Client.rfcommOpen(2, null, 3, false, hr);
+        check(s2 != 0 && BluetoothBroker.Client.rfcommConnect(s2, channel) == 0 && channel[0] == 3,
+                "rfcomm: a socket to a channel");
+        FakeRadio.Socket peer2 = radio.sockets.values().stream().filter(x -> x.remote == 2).findFirst().get();
+        peer2.end(-10054);
+        check(BluetoothBroker.Client.rfcommRead(s2, small, 0, 16) == -10054, "rfcomm: WSAECONNRESET");
+
+        // close() from another thread ends a blocked read, and a waiting connect.
+        long s3 = BluetoothBroker.Client.rfcommOpen(3, SPP, -1, false, hr);
+        BluetoothBroker.Client.rfcommConnect(s3, channel);
+        int[] read = {7};
+        Thread blocked = new Thread(() -> read[0] = BluetoothBroker.Client.rfcommRead(s3, new byte[8], 0, 8));
+        blocked.start();
+        Thread.sleep(200);
+        long t0 = System.nanoTime();
+        BluetoothBroker.Client.rfcommClose(s3);
+        blocked.join(5000);
+        check(!blocked.isAlive() && read[0] <= 0 && (System.nanoTime() - t0) / 1_000_000 < 1000,
+                "rfcomm: close ends a blocked read promptly");
+        radio.holdConnect = new java.util.concurrent.CountDownLatch(1);
+        long s4 = BluetoothBroker.Client.rfcommOpen(4, SPP, -1, false, hr);
+        radio.holdConnect = null;
+        int[] connected = {0};
+        Thread connecting = new Thread(() -> connected[0] = BluetoothBroker.Client.rfcommConnect(s4, new int[1]));
+        connecting.start();
+        Thread.sleep(200);
+        t0 = System.nanoTime();
+        BluetoothBroker.Client.rfcommClose(s4);
+        connecting.join(5000);
+        check(!connecting.isAlive() && connected[0] < 0 && (System.nanoTime() - t0) / 1_000_000 < 1000,
+                "rfcomm: close ends a waiting connect promptly");
+        FakeRadio.Socket peer4 = radio.sockets.values().stream().filter(x -> x.remote == 4).findFirst().get();
+        check(peer4.closed, "rfcomm: and closes its native socket");
+
+        // Windows refuses the connection: its HRESULT; the socket is the app's to close.
+        long s5 = BluetoothBroker.Client.rfcommOpen(5, SPP, -1, false, hr);
+        radio.sockets.values().stream().filter(x -> x.remote == 5).findFirst().get().connectHr = 0x8007274D;
+        check(BluetoothBroker.Client.rfcommConnect(s5, channel) == 0x8007274D, "rfcomm: Windows' connect HRESULT");
+        BluetoothBroker.Client.rfcommClose(s5);
+
+        // Malformed arguments are refused at the service.
+        Raw raw = new Raw(APP, service);
+        for (Object[] bad : new Object[][] {{1L, "not-a-uuid", -1, false}, {1L, SPP, 31, false},
+                {-1L, SPP, -1, false}}) {
+            r = call(raw.broker, BluetoothBroker.OPEN, BluetoothBroker.KIND_RFCOMM, bad[0], bad[1], bad[2], bad[3]);
+            try {
+                r.readException();
+                check(false, "rfcomm: refused " + java.util.Arrays.toString(bad));
+            } catch (IllegalArgumentException expected) {
+                checks++;
+            }
+        }
+
+        // A process's limit (sockets connected or accepted).
+        java.util.List<Long> all = new java.util.ArrayList<>();
+        for (;;) {
+            long h = BluetoothBroker.Client.rfcommOpen(100 + all.size(), SPP, -1, false, hr);
+            if (h == 0) break;
+            all.add(h);
+        }
+        check(all.size() == BluetoothBroker.MAX_SOCKETS_PER_APP - 1 && hr[0] == BluetoothBroker.E_TOO_MANY,
+                "rfcomm: " + BluetoothBroker.MAX_SOCKETS_PER_APP + " sockets per process (s2 still open)");
+        for (long h : all) BluetoothBroker.Client.rfcommClose(h);
+        BluetoothBroker.Client.rfcommClose(s2);
+        System.out.println("broker: rfcomm");
+    }
+
+    static void listener() throws Exception {
+        FakeRadio radio = new FakeRadio();
+        FakeCallers callers = new FakeCallers();
+        FakeCallers.App app = callers.add(APP.pid, "fixture.app", 30, BluetoothBroker.LEGACY);
+        BluetoothBroker service = publish(radio, callers);
+        int[] out = new int[2];
+        long server = BluetoothBroker.Client.rfcommListen("Chat", SPP, true, out);
+        check(server > 0 && out[0] == 0 && out[1] == 12, "listener: listening, its channel");
+        long natServer = radio.servers.keySet().iterator().next();
+        check(radio.servers.get(natServer).name.equals("Chat") && radio.servers.get(natServer).secure,
+                "listener: its name and security");
+        long[] acc = new long[3];
+        long t0 = System.nanoTime();
+        check(BluetoothBroker.Client.rfcommAccept(server, 300, acc) == 0
+                && (int) acc[0] == BluetoothBroker.ACCEPT_TIMED_OUT, "listener: an accept's wait ends");
+        check((System.nanoTime() - t0) / 1_000_000 >= 250, "listener: after the time asked");
+
+        long[] accepted = {0};
+        long[] meta = new long[3];
+        long[] waited = new long[1];
+        Thread accepting = new Thread(() -> {
+            long t = System.nanoTime();
+            accepted[0] = BluetoothBroker.Client.rfcommAccept(server, 5000, meta);
+            waited[0] = (System.nanoTime() - t) / 1_000_000;
+        });
+        accepting.start();
+        Thread.sleep(100);
+        long natSocket = radio.connectTo(natServer, 0x112233445566L);
+        accepting.join(6000);
+        check(accepted[0] > 0 && meta[0] == 0 && meta[1] == 0x112233445566L && meta[2] == 12,
+                "listener: a connection, its device and channel");
+        check(waited[0] < 900, "listener: a waiting accept is rung (" + waited[0] + " ms)");
+        FakeRadio.Socket peer = radio.sockets.get(natSocket);
+        peer.send(new byte[] {1, 2});
+        byte[] buf = new byte[4];
+        check(BluetoothBroker.Client.rfcommRead(accepted[0], buf, 0, 4) == 2 && buf[1] == 2,
+                "listener: the accepted socket reads");
+        check(BluetoothBroker.Client.rfcommWrite(accepted[0], new byte[] {3}, 0, 1) == 1
+                && peer.written().length == 1, "listener: and writes");
+
+        // Connections accepted ahead of the app, up to the queue's length.
+        for (int i = 0; i < 6; i++) radio.connectTo(natServer, 0x10 + i);
+        await(() -> radio.servers.get(natServer).pending.size() == 6 - BluetoothBroker.ACCEPT_QUEUE,
+                "listener: " + BluetoothBroker.ACCEPT_QUEUE + " connections accepted ahead");
+        long first = BluetoothBroker.Client.rfcommAccept(server, 2000, meta);
+        check(first > 0 && meta[1] == 0x10, "listener: the first in order");
+
+        // Closing the listener closes what it accepted that the app never took.
+        BluetoothBroker.Client.rfcommServerClose(server);
+        check(radio.servers.get(natServer).closed, "listener: close closes the native listener");
+        await(() -> radio.sockets.values().stream().filter(x -> x.remote >= 0x11 && x.remote < 0x16)
+                .allMatch(x -> x.closed || radio.servers.get(natServer).pending.contains(
+                        radio.sockets.entrySet().stream().filter(en -> en.getValue() == x).findFirst().get().getKey())),
+                "listener: accepted connections the app never took are closed");
+        check(!peer.closed && !radio.sockets.values().stream().filter(x -> x.remote == 0x10).findFirst().get().closed,
+                "listener: those the app took stay open");
+        check(BluetoothBroker.Client.rfcommAccept(server, 100, meta) == 0 && meta[0] == BluetoothBroker.E_ABORT,
+                "listener: a closed listener's accept answers E_ABORT");
+        BluetoothBroker.Client.rfcommClose(accepted[0]);
+        BluetoothBroker.Client.rfcommClose(first);
+
+        // Windows ends the listener.
+        long server2 = BluetoothBroker.Client.rfcommListen(null, SPP, false, out);
+        long nat2 = radio.servers.keySet().stream().filter(k -> k != natServer).findFirst().get();
+        radio.servers.get(nat2).ended = 0x80072746;
+        radio.servers.get(nat2).pending.add(-2L);
+        check(BluetoothBroker.Client.rfcommAccept(server2, 3000, meta) == 0 && (int) meta[0] == 0x80072746,
+                "listener: Windows' HRESULT ends it");
+        BluetoothBroker.Client.rfcommServerClose(server2);
+
+        // Permissions, and the process's limit.
+        app.granted.remove(BluetoothBroker.LEGACY);
+        check(BluetoothBroker.Client.rfcommListen("x", SPP, false, out) == 0 && out[0] == BluetoothBroker.E_ACCESSDENIED,
+                "listener: refused without BLUETOOTH below API 31");
+        app.granted.add(BluetoothBroker.LEGACY);
+        long[] all = new long[BluetoothBroker.MAX_LISTENERS_PER_APP];
+        for (int i = 0; i < all.length; i++) {
+            all[i] = BluetoothBroker.Client.rfcommListen("x", SPP, false, out);
+            check(all[i] != 0, "listener: " + i + " within the limit");
+        }
+        check(BluetoothBroker.Client.rfcommListen("x", SPP, false, out) == 0 && out[0] == BluetoothBroker.E_TOO_MANY,
+                "listener: one more is refused");
+        for (long h : all) BluetoothBroker.Client.rfcommServerClose(h);
+        System.out.println("broker: listener");
+    }
+
+    /** A process's death closes its sockets and listeners too, and a lost service ends the app's. */
+    static void death() throws Exception {
+        FakeRadio radio = new FakeRadio();
+        FakeCallers callers = new FakeCallers();
+        BluetoothBroker service = new BluetoothBroker(radio, callers);
+        HostProcess dying = new HostProcess(500, 10070);
+        callers.add(dying.pid, "fixture.dying", 34, BluetoothBroker.CONNECT, BluetoothBroker.SCAN);
+        Raw raw = new Raw(dying, service);
+        raw.attach();
+        long[] sock = raw.open(BluetoothBroker.KIND_RFCOMM, 7L, SPP, -1, false);
+        check(raw.collect(sock[0], sock[1])[2] == 1, "death: a socket");
+        long[] server = raw.open(BluetoothBroker.KIND_LISTENER, "x", SPP, false);
+        check(raw.collect(server[0], server[1])[2] == 1, "death: a listener");
+        long[] gatt = raw.open(BluetoothBroker.KIND_GATT, 8L, 0);
+        check(raw.collect(gatt[0], gatt[1])[2] == 1, "death: a GATT connection");
+        dying.kill();
+        await(() -> radio.sockets.values().stream().allMatch(x -> x.closed)
+                && radio.servers.values().stream().allMatch(x -> x.closed)
+                && radio.gatts.values().stream().allMatch(x -> x.closed),
+                "death: every native handle of the dead process closes");
+
+        // The app's process loses the service: its handles end as unknown ones.
+        callers.add(APP.pid, "fixture.app", 34, BluetoothBroker.CONNECT);
+        HostProcess system2 = new HostProcess(101, 1000);
+        synchronized (ServiceManager.SERVICES) {
+            ServiceManager.SERVICES.put(BluetoothBroker.NAME, system2.export(service, APP));
+        }
+        BluetoothBroker.Client.forget();
+        int[] hr = new int[1];
+        long s = BluetoothBroker.Client.rfcommOpen(9, SPP, -1, false, hr);
+        BluetoothBroker.Client.rfcommConnect(s, new int[1]);
+        int[] read = {7};
+        Thread blocked = new Thread(() -> read[0] = BluetoothBroker.Client.rfcommRead(s, new byte[8], 0, 8));
+        blocked.start();
+        Thread.sleep(200);
+        system2.kill();
+        blocked.join(5000);
+        check(!blocked.isAlive() && read[0] == 0, "death: the system server's death ends a blocked read");
+        check(BluetoothBroker.Client.rfcommWrite(s, new byte[1], 0, 1) == BluetoothBroker.WSAENOTCONN,
+                "death: and later writes");
+        System.out.println("broker: death");
     }
 
     /**
@@ -671,6 +980,9 @@ public final class BluetoothBrokerHostTest {
         if (which.equals("all") || which.equals("scan")) scan();
         if (which.equals("all") || which.equals("lifecycle")) lifecycle();
         if (which.equals("all") || which.equals("gatt")) gatt();
+        if (which.equals("all") || which.equals("rfcomm")) rfcomm();
+        if (which.equals("all") || which.equals("listener")) listener();
+        if (which.equals("all") || which.equals("death")) death();
         if (which.equals("all") || which.equals("concurrent")) concurrent();
         System.out.println("BluetoothBrokerHostTest passed: " + checks + " checks");
         System.exit(0);

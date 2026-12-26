@@ -18,7 +18,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 PRODUCTION = ('app/java/com/gesher/server/BluetoothBroker.java',
               'app/java/com/gesher/server/WindowsBluetooth.java')
-CASES = ('adapter', 'scan', 'lifecycle', 'gatt', 'concurrent')
+CASES = ('adapter', 'scan', 'lifecycle', 'gatt', 'rfcomm', 'listener', 'death', 'concurrent')
 
 
 def main() -> None:
