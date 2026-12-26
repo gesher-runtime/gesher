@@ -62,8 +62,13 @@ def host_test():
                        cwd=work, env=dict(os.environ, GESHER_CRASH_DIALOGS='0'), check=True, timeout=20)
         cache = work / 'cache-test'
         cache.mkdir()
-        subprocess.run([javac, '--release', '11', '-d', str(cache),
+        # WindowsBluetooth routes the installed device's apps through BluetoothBroker,
+        # which compiles against the broker harness's small android.* stand-ins.
+        stand_ins = sorted(str(p) for p in (ROOT / 'tests/bluetooth/broker-host/android').rglob('*.java'))
+        subprocess.run([javac, '--release', '11', '-encoding', 'UTF-8', '-d', str(cache),
                         str(ROOT / 'app/java/com/gesher/server/WindowsBluetooth.java'),
+                        str(ROOT / 'app/java/com/gesher/server/BluetoothBroker.java'),
+                        *stand_ins,
                         str(ROOT / 'tests/app-crash/BluetoothSnapshotTest.java')], check=True, timeout=60)
         subprocess.run([java, '-cp', str(cache), 'BluetoothSnapshotTest'], check=True, timeout=20)
 
