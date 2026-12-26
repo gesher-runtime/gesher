@@ -30,6 +30,7 @@ import android.os.ParcelUuid;
 import android.os.Parcelable;
 import android.os.ServiceManager;
 import android.os.SystemClock;
+import com.gesher.server.BluetoothBroker;
 import com.gesher.server.BluetoothManagerService;
 import com.gesher.server.PackageManagerService;
 import com.gesher.server.WindowsBluetooth;
@@ -156,6 +157,7 @@ public final class BluetoothHostTest {
         broadcastsAndDiscovery(adapter, service, broadcasts);
         bondedWithItsState();
         appSide(service);
+        brokered();
         System.out.println("BluetoothHostTest all passed: " + checks);
         System.exit(0);
     }
@@ -508,6 +510,81 @@ public final class BluetoothHostTest {
             from.setInt(null, savedFrom);
             if (savedService != null) registry.put(BluetoothManagerService.NAME, savedService);
             BluetoothManagerService.Client.forget();
+            forgetBonded();
+        }
+    }
+
+    /**
+     * The installed device's apps' adapter name, LE scans, GATT and RFCOMM through
+     * gesher.bluetooth.broker (WindowsBluetooth.radioFromSystemServer, set here by
+     * reflection): the scan, GATT and RFCOMM sections run again, with the broker installed in
+     * this process over the test radio, and must pass unchanged.
+     */
+    private static void brokered() throws Exception {
+        java.lang.reflect.Field from = WindowsBluetooth.class.getDeclaredField("sFromSystemServer");
+        from.setAccessible(true);
+        java.lang.reflect.Field cacheField = ServiceManager.class.getDeclaredField("sCache");
+        cacheField.setAccessible(true);
+        @SuppressWarnings("unchecked") Map<String, android.os.IBinder> registry =
+                (Map<String, android.os.IBinder>) cacheField.get(null);
+        int savedFrom = from.getInt(null);
+        WindowsBluetooth.invalidate();
+        String ownName = WindowsBluetooth.adapter(0).name;
+        BluetoothBroker broker = new BluetoothBroker(WindowsBluetooth.RADIO, null);
+        // The broker's transactions (BluetoothBroker): ADAPTER, ATTACH, OPEN, COLLECT, PULL,
+        // CLOSE, SUBMIT, QUERY, from FIRST_CALL_TRANSACTION on.
+        final int[] calls = new int[8];
+        android.os.Binder counting = new android.os.Binder() {
+            @Override protected boolean onTransact(int code, android.os.Parcel data,
+                    android.os.Parcel reply, int flags) throws android.os.RemoteException {
+                int i = code - android.os.IBinder.FIRST_CALL_TRANSACTION;
+                synchronized (calls) {
+                    if (i >= 0 && i < calls.length) calls[i]++;
+                }
+                return broker.transact(code, data, reply, flags);
+            }
+        };
+        try {
+            from.setInt(null, 1);
+            registry.put(BluetoothBroker.NAME, counting);
+            BluetoothBroker.Client.forget();
+            BluetoothManagerService.Client.forget();
+            WindowsBluetooth.invalidate();
+            forgetBonded();
+            check(WindowsBluetooth.radioFromSystemServer(), "brokered: the app-side branch is on");
+            App app = new App(34, "android.permission.BLUETOOTH_CONNECT",
+                    "android.permission.BLUETOOTH_SCAN", "android.permission.ACCESS_FINE_LOCATION");
+            BluetoothAdapter adapter = new BluetoothManager(app).getAdapter();
+            check(ownName != null && ownName.equals(adapter.getName()),
+                    "brokered: the adapter's name from the broker");
+            synchronized (calls) {
+                check(calls[0] > 0, "brokered: ADAPTER asked");
+            }
+            int[] before;
+            scan(adapter);
+            synchronized (calls) {
+                check(calls[1] == 1 && calls[2] > 0 && calls[4] > 0,
+                        "brokered: one ATTACH, the scans OPENed and PULLed: " + Arrays.toString(calls));
+                before = calls.clone();
+            }
+            gatt(adapter, app);
+            synchronized (calls) {
+                check(calls[2] > before[2] && calls[6] > before[6] && calls[3] > before[3],
+                        "brokered: GATT OPENed, SUBMITted and COLLECTed: " + Arrays.toString(calls));
+                before = calls.clone();
+            }
+            rfcomm(adapter);
+            synchronized (calls) {
+                check(calls[2] > before[2] && calls[6] > before[6] && calls[7] > before[7],
+                        "brokered: RFCOMM OPENed, written and asked available(): " + Arrays.toString(calls));
+            }
+            step("brokered: the adapter's name, LE scan, GATT and RFCOMM sections again through gesher.bluetooth.broker");
+        } finally {
+            from.setInt(null, savedFrom);
+            registry.remove(BluetoothBroker.NAME);
+            BluetoothBroker.Client.forget();
+            BluetoothManagerService.Client.forget();
+            WindowsBluetooth.invalidate();
             forgetBonded();
         }
     }
