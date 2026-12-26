@@ -18,6 +18,9 @@ _MAX_ELAPSED_SECONDS = 4 * 60 + sum(_BACKOFF_SECONDS)
 _MAX_RATE_WAIT_SECONDS = 61 * 60
 _RATE_HEADERS = ('date', 'retry-after', 'x-ratelimit-remaining', 'x-ratelimit-reset',
                  'x-ratelimit-limit', 'x-ratelimit-used', 'x-ratelimit-resource')
+# Kept only for get_json_page; it never decides a retry.
+_LINK_HEADER = 'link'
+_LINK_PART = re.compile(r'<(https://api\.github\.com/[!#-;=?-\[\]_a-z~]+)>; rel="([a-z]+)"')
 _HTTP_STATUS = re.compile(r'\(HTTP ([1-5][0-9]{2})\)')
 _GH_HTTP_STATUS = re.compile(r'^gh: HTTP ([1-5][0-9]{2})\r?$', re.MULTILINE)
 _STREAM_CANCEL = re.compile(
@@ -111,7 +114,10 @@ def _http_response(raw):
         if not separator or not re.fullmatch(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+", name):
             raise GitHubReadError('GitHub GET returned invalid HTTP headers')
         key = name.decode('ascii').lower()
-        if key in _RATE_HEADERS:
+        if key == _LINK_HEADER:
+            # Only get_json_page reads it; a repeated header cannot be parsed there.
+            headers[key] = '' if key in headers else value.decode('ascii', errors='replace').strip()
+        elif key in _RATE_HEADERS:
             if key in headers:
                 raise GitHubReadError('GitHub GET returned duplicate quota headers')
             headers[key] = value.decode('ascii', errors='replace').strip()
@@ -142,17 +148,7 @@ def _transient(stderr, http_status):
         _STREAM_CANCEL.search(line) for line in stderr.splitlines())
 
 
-def get_json(endpoint, *, retry_transient=True):
-    """GET endpoint verbatim, retrying only the observed transient failures.
-
-    There are at most four requests. Quota waits require GitHub's message and
-    valid headers and fit a 61-minute cumulative wait budget, enough for any
-    published hourly primary reset; time spent in
-    those waits does not consume the 247-second transport envelope. JSON parsing and all caller
-    identity/digest predicates are outside the retry decision. With
-    retry_transient=False an observed transient failure raises
-    GitHubTransientError at once, so the caller can choose a cheaper fallback.
-    """
+def _get(endpoint, retry_transient):
     if not isinstance(endpoint, str) or not endpoint:
         raise ValueError('An exact GitHub endpoint is required')
     # End option parsing: even an unusual endpoint cannot introduce a method,
@@ -187,7 +183,7 @@ def get_json(endpoint, *, retry_transient=True):
             if not 200 <= status < 300:
                 raise GitHubReadError('GitHub GET did not return a successful HTTP status')
             try:
-                return json.loads(body, parse_constant=_reject_json_constant)
+                return json.loads(body, parse_constant=_reject_json_constant), headers
             except (ValueError, UnicodeDecodeError) as error:
                 raise GitHubReadError('GitHub GET returned invalid JSON') from error
         quota = rate_limit_info(status, headers, body, rate_failures)
@@ -218,6 +214,41 @@ def get_json(endpoint, *, retry_transient=True):
         print(f'CI_GITHUB_READ_RETRY attempt={attempt + 1}/4 delay={delay}s',
               file=sys.stderr, flush=True)
         _sleep(delay)
+
+
+def get_json(endpoint, *, retry_transient=True):
+    """GET endpoint verbatim, retrying only the observed transient failures.
+
+    There are at most four requests. Quota waits require GitHub's message and
+    valid headers and fit a 61-minute cumulative wait budget, enough for any
+    published hourly primary reset; time spent in
+    those waits does not consume the 247-second transport envelope. JSON parsing and all caller
+    identity/digest predicates are outside the retry decision. With
+    retry_transient=False an observed transient failure raises
+    GitHubTransientError at once, so the caller can choose a cheaper fallback.
+    """
+    return _get(endpoint, retry_transient)[0]
+
+
+def get_json_page(endpoint):
+    """GET one page like get_json and return it with GitHub's rel="next" URL.
+
+    The URL is returned only as data, or None on the last page; this module
+    never follows it. A Link header that is not exactly GitHub's
+    comma-separated <https://api.github.com/...>; rel="name" list, or that
+    repeats a relation, fails the read.
+    """
+    value, headers = _get(endpoint, True)
+    link = headers.get(_LINK_HEADER)
+    if link is None:
+        return value, None
+    relations = {}
+    for part in link.split(', '):
+        match = _LINK_PART.fullmatch(part)
+        if match is None or match[2] in relations:
+            raise GitHubReadError('GitHub GET returned an invalid Link header')
+        relations[match[2]] = match[1]
+    return value, relations.get('next')
 
 
 def main(argv=None):

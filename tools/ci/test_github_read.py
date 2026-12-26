@@ -13,7 +13,7 @@ import unittest
 from unittest.mock import call, patch
 
 from artifact_candidates import main as select_batch_artifacts, read_artifacts
-from github_read import GitHubReadError, get_json, main
+from github_read import GitHubReadError, get_json, get_json_page, main
 from github_jobs import get_jobs, main as jobs_main
 from github_read import GitHubTransientError
 
@@ -278,6 +278,51 @@ class GitHubReadTest(unittest.TestCase):
         self.assertIn('gh exit 4', self.stderr.getvalue())
         self.assertIn('Forbidden (HTTP 403)', self.stderr.getvalue())
         self.sleep.assert_not_called()
+
+
+class GitHubPageTest(unittest.TestCase):
+    """get_json_page returns GitHub's next URL as data and never follows it."""
+
+    NEXT = ('https://api.github.com/repos/gesher-runtime/gesher/activity?ref=refs%2Fheads%2Fmain'
+            '&per_page=100&after=Y3Vyc29yOnYyOpK7MjAyNi0xMi0xNFQyMjowMjowMy4wMDAwMDBazwAAAAy9kEK5')
+    PREV = NEXT.replace('after=', 'before=')
+
+    def setUp(self):
+        self.enterContext(contextlib.redirect_stderr(io.StringIO()))
+        self.run = self.enterContext(patch('github_read.subprocess.run'))
+        self.sleep = self.enterContext(patch('github_read.time.sleep'))
+
+    def page(self, headers, value=([1],)):
+        framed = ('HTTP/2.0 200\r\nContent-Type: application/json\r\n' + headers + '\r\n').encode()
+        self.run.return_value = subprocess.CompletedProcess(COMMAND, 0, framed + json.dumps(value[0]).encode(), b'')
+        return get_json_page(ENDPOINT)
+
+    def test_next_url_is_returned_as_data_with_the_same_single_read(self):
+        for headers, expected in (('', None), (f'Link: <{self.NEXT}>; rel="next"\r\n', self.NEXT),
+                                  (f'Link: <{self.NEXT}>; rel="next", <{self.PREV}>; rel="prev"\r\n', self.NEXT),
+                                  (f'Link: <{self.PREV}>; rel="prev"\r\n', None)):
+            with self.subTest(headers=headers):
+                self.run.reset_mock()
+                self.assertEqual(self.page(headers), ([1], expected))
+                self.run.assert_called_once_with(COMMAND, capture_output=True, timeout=60)
+        self.sleep.assert_not_called()
+
+    def test_malformed_or_repeated_link_fails_the_read(self):
+        for link in (f'<{self.NEXT}>; rel=next', f'<{self.NEXT}>;rel="next"', f'{self.NEXT}; rel="next"',
+                     f'<{self.NEXT}>; rel="next",<{self.PREV}>; rel="prev"',
+                     f'<{self.NEXT}>; rel="next", <{self.PREV}>; rel="next"',
+                     f'<{self.NEXT.replace("https://api.github.com", "https://attacker.invalid")}>; rel="next"',
+                     f'<{self.NEXT.replace("https://", "http://")}>; rel="next"',
+                     f'<{self.NEXT} x>; rel="next"', f'<{self.NEXT}>; rel="next"; x="y"', ''):
+            with self.subTest(link=link), self.assertRaisesRegex(GitHubReadError, 'invalid Link header'):
+                self.page(f'Link: {link}\r\n')
+        with self.assertRaisesRegex(GitHubReadError, 'invalid Link header'):
+            self.page(f'Link: <{self.NEXT}>; rel="next"\r\nLink: <{self.PREV}>; rel="prev"\r\n')
+
+    def test_get_json_ignores_link_and_keeps_its_contract(self):
+        framed = (f'HTTP/2.0 200\r\nLink: <{self.NEXT}>; rel="next"\r\nLink: x\r\n\r\n').encode()
+        self.run.return_value = subprocess.CompletedProcess(COMMAND, 0, framed + b'[1]', b'')
+        self.assertEqual(get_json(ENDPOINT), [1])
 
 
 class ReceiptIntegrationTest(unittest.TestCase):
