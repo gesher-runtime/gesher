@@ -32,15 +32,17 @@ import java.util.concurrent.TimeUnit;
  * <p>The service checks its callers as the Bluetooth module does, by package and target SDK
  * ({@link Callers}); the app's own classes check them too, before they call.
  *
- * <p><b>Handles.</b> What an app opens here (an LE scan) is a handle of this service, owned
+ * <p><b>Handles.</b> What an app opens here (an LE scan, a GATT connection) is a handle of this service, owned
  * by the calling process (its pid and uid): no other process may use or close it, and all of
  * a process's handles close when it dies (the death of the sink binder it attached). A
- * process holds at most {@link #MAX_SCANS_PER_APP} scans.
+ * process holds at most {@link #MAX_SCANS_PER_APP} scans and {@link #MAX_GATT_PER_APP} GATT
+ * connections.
  *
  * <p><b>No waiting on binder threads.</b> The system server's binder threads serve every
  * system service, so no transaction here waits for the radio: an operation that may take
- * long (opening a scan) runs on the handle's own worker, in order, and the call answers a
- * ticket at once; what the radio reports by itself (advertisements) is read by the handle's
+ * long (opening a scan or a connection, a GATT request) runs on the handle's own worker, in
+ * order, and the call answers a ticket at once; what the radio reports by itself
+ * (advertisements, GATT notifications and connection events) is read by the handle's
  * own pump thread into a bounded queue. The app's process then collects the ticket's result
  * or pulls the queue. When a result or a report arrives and the app has looked since the
  * last one, the service rings the app's sink ({@code RING}, oneway): the app's process waits
@@ -67,15 +69,39 @@ public final class BluetoothBroker extends Binder {
     static final int PULL = IBinder.FIRST_CALL_TRANSACTION + 4;
     /** handle: closes it (and its native handle). */
     static final int CLOSE = IBinder.FIRST_CALL_TRANSACTION + 5;
-    static final int LAST = CLOSE;
+    /** handle, operation, its arguments: {known, ticket (0: too many waiting)}. */
+    static final int SUBMIT = IBinder.FIRST_CALL_TRANSACTION + 6;
+    /** handle, what: {known, the answer} for what the native answers at once (a GATT MTU). */
+    static final int QUERY = IBinder.FIRST_CALL_TRANSACTION + 7;
+    static final int LAST = QUERY;
 
     /** The sink's one call: handle (oneway). */
     static final int RING = IBinder.FIRST_CALL_TRANSACTION;
 
     static final int KIND_SCAN = 1;
+    static final int KIND_GATT = 2;
+
+    // GATT operations (SUBMIT), each one native call.
+    static final int OP_GATT_CONNECT = 1;
+    static final int OP_GATT_DISCOVER = 2;
+    static final int OP_GATT_READ = 3;
+    static final int OP_GATT_WRITE = 4;
+    static final int OP_GATT_NOTIFY = 5;
+    static final int OP_GATT_PHY = 6;
+
+    // QUERY's questions.
+    static final int QUERY_GATT_MTU = 1;
 
     /** Per process, as Android bounds an app's scanners. */
     static final int MAX_SCANS_PER_APP = 4;
+    /** Per process, as Android's GATT client registrations (GATT_MAX_APPS). */
+    static final int MAX_GATT_PER_APP = 32;
+    /** Operations waiting on one handle (an app runs one GATT request at a time). */
+    static final int MAX_PENDING_OPS = 16;
+    /** GATT events kept for a connection the app has not pulled, as the native queue. */
+    static final int GATT_QUEUE = 4096;
+    /** GATT events per PULL. */
+    static final int GATT_BATCH = 64;
     /** Every process's handles together. */
     static final int MAX_HANDLES = 512;
     /** Advertisements kept for a scan the app has not pulled (the oldest go), as the native queue. */
@@ -89,6 +115,20 @@ public final class BluetoothBroker extends Binder {
     static final int MAX_NAME_CHARS = 248;  // the Bluetooth name's 248 bytes
     static final int MAX_ADVERTISEMENT_BYTES = 1650;  // an extended advertisement's data
     static final int MAX_RESULT_INTS = 4;
+    /** Bytes in one transaction's data. */
+    static final int MAX_TRANSFER = 64 * 1024;
+    /** An attribute value (512 bytes at most in ATT, with room for a vendor's longer ones). */
+    static final int MAX_GATT_VALUE = 4096;
+    /** Discovered attributes, and the length of each one's line. */
+    static final int MAX_GATT_LINES = 4096;
+    static final int MAX_GATT_LINE = 128;
+    /** A GATT connection's wait for the device (BluetoothGatt asks 30 s). */
+    static final int MAX_GATT_CONNECT_MS = 120_000;
+
+    // GATT statuses (bluetooth.h).
+    static final int GATT_FAILURE = 0x101;
+    static final int GATT_MTU_DEFAULT = 23;
+    static final int EVENT_CLOSED = 5;
 
     // HRESULTs the app's process sees where Windows' would be.
     static final int E_HANDLE = 0x80070006;
@@ -135,6 +175,26 @@ public final class BluetoothBroker extends Binder {
         byte[] scanNext(long scan, int timeoutMs, long[] meta);
 
         void scanStop(long scan);
+
+        long gattOpen(long address, int addressType, int[] hr);
+
+        int gattConnect(long gatt, int timeoutMs, int[] mtu);
+
+        String[] gattDiscover(long gatt, int[] status);
+
+        byte[] gattRead(long gatt, int kind, int handle, int[] status);
+
+        int gattWrite(long gatt, int kind, int handle, byte[] value, boolean withResponse);
+
+        int gattNotify(long gatt, int handle, int mode);
+
+        int gattMtu(long gatt);
+
+        byte[] gattNext(long gatt, int timeoutMs, int[] meta);
+
+        int gattPhy(long gatt, int[] phy);
+
+        void gattClose(long gatt);
     }
 
     /**
@@ -160,16 +220,31 @@ public final class BluetoothBroker extends Binder {
     static final class Result {
         final int code;
         final int[] ints;
+        byte[] bytes;
+        String[] lines;
 
         Result(int code, int... ints) {
             this.code = code;
             this.ints = ints;
         }
 
+        Result with(byte[] value) {
+            bytes = value;
+            return this;
+        }
+
+        Result with(String[] value) {
+            lines = value;
+            return this;
+        }
+
         void write(Parcel out) {
             out.writeInt(code);
             out.writeInt(ints.length);
             for (int i : ints) out.writeInt(i);
+            out.writeByteArray(bytes);
+            out.writeInt(lines == null ? -1 : lines.length);
+            if (lines != null) for (String line : lines) out.writeString(line);
         }
 
         /** null when the reply is not one. */
@@ -179,7 +254,20 @@ public final class BluetoothBroker extends Binder {
             if (count < 0 || count > MAX_RESULT_INTS) return null;
             int[] ints = new int[count];
             for (int i = 0; i < count; i++) ints[i] = in.readInt();
-            return new Result(code, ints);
+            Result result = new Result(code, ints);
+            result.bytes = in.createByteArray();
+            if (result.bytes != null && result.bytes.length > MAX_TRANSFER) return null;
+            int lines = in.readInt();
+            if (lines < -1 || lines > MAX_GATT_LINES) return null;
+            if (lines >= 0) {
+                result.lines = new String[lines];
+                for (int i = 0; i < lines; i++) {
+                    String line = in.readString();
+                    if (line == null || line.length() > MAX_GATT_LINE) return null;
+                    result.lines[i] = line;
+                }
+            }
+            return result;
         }
     }
 
@@ -250,6 +338,21 @@ public final class BluetoothBroker extends Binder {
 
         Advertisement(long[] meta, byte[] data) {
             this.meta = meta;
+            this.data = data;
+        }
+    }
+
+    /** A GATT event as the native connection reports it. */
+    private static final class GattEvent {
+        final int type;
+        final int attribute;
+        final int value;
+        final byte[] data;
+
+        GattEvent(int type, int attribute, int value, byte[] data) {
+            this.type = type;
+            this.attribute = attribute;
+            this.value = value;
             this.data = data;
         }
     }
@@ -328,6 +431,45 @@ public final class BluetoothBroker extends Binder {
                     Entry e = entry(handle);
                     if (e != null) close(e);
                     reply.writeNoException();
+                    return true;
+                }
+                case SUBMIT: {
+                    long handle = data.readLong();
+                    int op = data.readInt();
+                    Entry e = entry(handle);
+                    if (e == null) {
+                        reply.writeNoException();
+                        reply.writeBoolean(false);
+                        return true;
+                    }
+                    long ticket = submit(e, operation(e, op, data));
+                    reply.writeNoException();
+                    reply.writeBoolean(ticket >= 0);
+                    reply.writeLong(Math.max(ticket, 0));
+                    return true;
+                }
+                case QUERY: {
+                    long handle = data.readLong();
+                    int what = data.readInt();
+                    if (what != QUERY_GATT_MTU) {
+                        throw new IllegalArgumentException("no such question: " + what);
+                    }
+                    Entry e = entry(handle);
+                    long nat;
+                    synchronized (mLock) {
+                        nat = e == null ? 0 : e.nat;
+                    }
+                    reply.writeNoException();
+                    if (e == null || nat == 0) {
+                        reply.writeBoolean(false);
+                        return true;
+                    }
+                    if (what == QUERY_GATT_MTU && e.kind == KIND_GATT) {
+                        reply.writeBoolean(true);
+                        reply.writeInt(mRadio.gattMtu(nat));
+                        return true;
+                    }
+                    reply.writeBoolean(false);  // a question for another kind of handle
                     return true;
                 }
                 default:
@@ -447,6 +589,22 @@ public final class BluetoothBroker extends Binder {
                 };
                 break;
             }
+            case KIND_GATT: {
+                long address = address(data.readLong());
+                int addressType = data.readInt();
+                if (addressType < 0 || addressType > 0xFFFF) {
+                    throw new IllegalArgumentException("address type " + addressType);
+                }
+                // As BluetoothDevice.connectGatt: BLUETOOTH_CONNECT, or BLUETOOTH below 31.
+                require(CONNECT, LEGACY);
+                limit = MAX_GATT_PER_APP;
+                opening = (e, nat) -> {
+                    int[] hr = new int[1];
+                    long gatt = mRadio.gattOpen(address, addressType, hr);
+                    return opened(e, gatt, new Result(hr[0], gatt != 0 ? 1 : 0));
+                };
+                break;
+            }
             default:
                 throw new IllegalArgumentException("no such kind: " + kind);
         }
@@ -467,7 +625,101 @@ public final class BluetoothBroker extends Binder {
             owner.entries.put(e.handle, e);
         }
         long ticket = submit(e, opening);
+        if (ticket <= 0) return new long[] {0, 0, E_ABORT};
         return new long[] {e.handle, ticket, 0};
+    }
+
+    private static long address(long address) {
+        if (address < 0 || address > 0xFFFFFFFFFFFFL) {
+            throw new IllegalArgumentException("not a Bluetooth address");
+        }
+        return address;
+    }
+
+    private static int attribute(int handle) {
+        if (handle < 0 || handle > 0xFFFF) throw new IllegalArgumentException("attribute " + handle);
+        return handle;
+    }
+
+    /** SUBMIT's operation on {@code e}, its arguments read and checked, the caller's too. */
+    private Op operation(Entry e, int op, Parcel data) {
+        switch (e.kind) {
+            case KIND_GATT:
+                // Each of BluetoothGatt's requests needs BLUETOOTH_CONNECT (BLUETOOTH below 31).
+                require(CONNECT, LEGACY);
+                return gattOperation(op, data);
+            default:
+                throw new IllegalArgumentException("no operation " + op + " on kind " + e.kind);
+        }
+    }
+
+    private Op gattOperation(int op, Parcel data) {
+        switch (op) {
+            case OP_GATT_CONNECT: {
+                int timeout = Math.max(0, Math.min(data.readInt(), MAX_GATT_CONNECT_MS));
+                return (e, nat) -> {
+                    if (nat == 0) return new Result(E_HANDLE, GATT_MTU_DEFAULT);
+                    int[] mtu = {GATT_MTU_DEFAULT};
+                    int hr = mRadio.gattConnect(nat, timeout, mtu);
+                    return new Result(hr, mtu[0]);
+                };
+            }
+            case OP_GATT_DISCOVER:
+                return (e, nat) -> {
+                    if (nat == 0) return new Result(GATT_FAILURE).with(new String[0]);
+                    int[] status = {GATT_FAILURE};
+                    String[] lines = mRadio.gattDiscover(nat, status);
+                    if (lines == null) lines = new String[0];
+                    if (lines.length > MAX_GATT_LINES) {
+                        Log.w(TAG, "a GATT database of " + lines.length + " attributes: the first "
+                                + MAX_GATT_LINES + " go to the app");
+                        lines = java.util.Arrays.copyOf(lines, MAX_GATT_LINES);
+                    }
+                    for (int i = 0; i < lines.length; i++) {
+                        if (lines[i] == null || lines[i].length() > MAX_GATT_LINE) lines[i] = "";
+                    }
+                    return new Result(status[0]).with(lines);
+                };
+            case OP_GATT_READ: {
+                int kind = data.readInt();
+                int handle = attribute(data.readInt());
+                return (e, nat) -> {
+                    if (nat == 0) return new Result(GATT_FAILURE);
+                    int[] status = {GATT_FAILURE};
+                    byte[] value = mRadio.gattRead(nat, kind, handle, status);
+                    if (value != null && value.length > MAX_GATT_VALUE) {
+                        return new Result(GATT_FAILURE);
+                    }
+                    return new Result(status[0]).with(status[0] == 0 ? value : null);
+                };
+            }
+            case OP_GATT_WRITE: {
+                int kind = data.readInt();
+                int handle = attribute(data.readInt());
+                byte[] value = data.createByteArray();
+                boolean withResponse = data.readBoolean();
+                if (value != null && value.length > MAX_GATT_VALUE) {
+                    throw new IllegalArgumentException("a value of " + value.length + " bytes");
+                }
+                return (e, nat) -> nat == 0 ? new Result(GATT_FAILURE)
+                        : new Result(mRadio.gattWrite(nat, kind, handle, value, withResponse));
+            }
+            case OP_GATT_NOTIFY: {
+                int handle = attribute(data.readInt());
+                int mode = data.readInt();
+                return (e, nat) -> nat == 0 ? new Result(GATT_FAILURE)
+                        : new Result(mRadio.gattNotify(nat, handle, mode));
+            }
+            case OP_GATT_PHY:
+                return (e, nat) -> {
+                    if (nat == 0) return new Result(GATT_FAILURE, 0, 0);
+                    int[] phy = new int[2];
+                    int status = mRadio.gattPhy(nat, phy);
+                    return new Result(status, phy[0], phy[1]);
+                };
+            default:
+                throw new IllegalArgumentException("no GATT operation " + op);
+        }
     }
 
     /**
@@ -489,12 +741,16 @@ public final class BluetoothBroker extends Binder {
         return result;
     }
 
-    /** Queues {@code op} on the entry's worker: its ticket, or 0 when the entry is closed. */
+    /**
+     * Queues {@code op} on the entry's worker: its ticket; 0 when the entry already has
+     * {@link #MAX_PENDING_OPS} waiting; -1 when it is closed.
+     */
     private long submit(Entry e, Op op) {
         long ticket;
         boolean start;
         synchronized (mLock) {
-            if (e.closed) return 0;
+            if (e.closed) return -1;
+            if (e.tickets.size() + (e.running != 0 ? 1 : 0) >= MAX_PENDING_OPS) return 0;
             ticket = e.nextTicket++;
             e.tickets.add(ticket);
             e.ops.add(op);
@@ -598,6 +854,28 @@ public final class BluetoothBroker extends Binder {
                 }
                 return;
             }
+            case KIND_GATT: {
+                List<GattEvent> batch = new ArrayList<>();
+                boolean over;
+                synchronized (mLock) {
+                    e.armed = true;
+                    while (batch.size() < GATT_BATCH && !e.reports.isEmpty()) {
+                        batch.add((GattEvent) e.reports.poll());
+                    }
+                    over = e.over && e.reports.isEmpty();
+                }
+                reply.writeNoException();
+                reply.writeBoolean(true);
+                reply.writeBoolean(over);
+                reply.writeInt(batch.size());
+                for (GattEvent g : batch) {
+                    reply.writeInt(g.type);
+                    reply.writeInt(g.attribute);
+                    reply.writeInt(g.value);
+                    reply.writeByteArray(g.data);
+                }
+                return;
+            }
             default:
                 reply.writeNoException();
                 reply.writeBoolean(false);
@@ -624,6 +902,9 @@ public final class BluetoothBroker extends Binder {
         switch (kind) {
             case KIND_SCAN:
                 mRadio.scanStop(nat);
+                break;
+            case KIND_GATT:
+                mRadio.gattClose(nat);
                 break;
             default:
                 break;
@@ -657,6 +938,9 @@ public final class BluetoothBroker extends Binder {
         switch (e.kind) {
             case KIND_SCAN:
                 pump = () -> scanPump(e, nat);
+                break;
+            case KIND_GATT:
+                pump = () -> gattPump(e, nat);
                 break;
             default:
                 return;
@@ -693,6 +977,25 @@ public final class BluetoothBroker extends Binder {
                 ring(e);
                 return;
             }
+        }
+    }
+
+    private void gattPump(Entry e, long nat) {
+        int[] meta = new int[3];
+        while (!closed(e)) {
+            meta[0] = 0;
+            byte[] data = mRadio.gattNext(nat, PUMP_WAIT_MS, meta);
+            if (meta[0] == 0) continue;  // the wait ended
+            if (data != null && data.length > MAX_GATT_VALUE) continue;
+            boolean last = meta[0] == EVENT_CLOSED;
+            synchronized (mLock) {
+                if (e.closed) return;
+                if (e.reports.size() >= GATT_QUEUE) e.reports.poll();
+                e.reports.add(new GattEvent(meta[0], meta[1], meta[2], data == null ? new byte[0] : data));
+                if (last) e.over = true;
+            }
+            ring(e);
+            if (last) return;
         }
     }
 
@@ -1104,6 +1407,201 @@ public final class BluetoothBroker extends Binder {
 
         public static void scanStop(long scan) {
             close(scan);
+        }
+
+        // --- operations -----------------------------------------------------------------
+
+        /** {@link #operate}'s answer when the handle already has too many operations waiting. */
+        private static final Result BUSY = new Result(0);
+
+        /**
+         * Runs one operation on the handle's worker in the system server and waits for its
+         * result; null when the handle is unknown, closed, or the service refused or could
+         * not be asked; {@link #BUSY} when too many operations wait on it.
+         */
+        private static Result operate(long handle, int op, Writer args) {
+            Stream s = stream(handle);
+            IBinder b = attachedService();
+            if (s == null || b == null) return null;
+            long ticket = call(b, SUBMIT, p -> {
+                p.writeLong(handle);
+                p.writeInt(op);
+                args.write(p);
+            }, r -> r.readBoolean() ? r.readLong() : -2L, -1L);
+            if (ticket == -2) {
+                ended(handle, s);
+                return null;
+            }
+            if (ticket < 0) return null;
+            if (ticket == 0) return BUSY;
+            return result(b, handle, s, ticket);
+        }
+
+        /** QUERY's answer; {@code unknown} for an unknown or closed handle. */
+        private static int query(long handle, int what, int unknown) {
+            Stream s = stream(handle);
+            IBinder b = attachedService();
+            if (s == null || b == null) return unknown;
+            return call(b, QUERY, p -> {
+                p.writeLong(handle);
+                p.writeInt(what);
+            }, r -> r.readBoolean() ? r.readInt() : unknown, unknown);
+        }
+
+        // --- GATT ---------------------------------------------------------------------------
+
+        public static long gattOpen(long address, int addressType, int[] hr) {
+            return open(KIND_GATT, p -> {
+                p.writeLong(address);
+                p.writeInt(addressType);
+            }, hr, null);
+        }
+
+        public static int gattConnect(long gatt, int timeoutMs, int[] mtu) {
+            Result r = operate(gatt, OP_GATT_CONNECT, p -> p.writeInt(timeoutMs));
+            if (r == null) return E_HANDLE;
+            if (r == BUSY) return E_ABORT;
+            if (mtu != null && mtu.length > 0 && r.ints.length > 0) mtu[0] = r.ints[0];
+            return r.code;
+        }
+
+        public static String[] gattDiscover(long gatt, int[] status) {
+            Result r = operate(gatt, OP_GATT_DISCOVER, p -> { });
+            if (r == null || r == BUSY) {
+                status[0] = GATT_FAILURE;
+                return new String[0];
+            }
+            status[0] = r.code;
+            return r.lines != null ? r.lines : new String[0];
+        }
+
+        public static byte[] gattRead(long gatt, int kind, int handle, int[] status) {
+            Result r = operate(gatt, OP_GATT_READ, p -> {
+                p.writeInt(kind);
+                p.writeInt(handle);
+            });
+            if (r == null || r == BUSY) {
+                status[0] = GATT_FAILURE;
+                return null;
+            }
+            status[0] = r.code;
+            if (r.code != 0) return null;
+            if (r.bytes != null && r.bytes.length > MAX_GATT_VALUE) {
+                status[0] = GATT_FAILURE;
+                return null;
+            }
+            return r.bytes != null ? r.bytes : new byte[0];
+        }
+
+        public static int gattWrite(long gatt, int kind, int handle, byte[] value,
+                boolean withResponse) {
+            if (value != null && value.length > MAX_GATT_VALUE) return GATT_FAILURE;
+            Result r = operate(gatt, OP_GATT_WRITE, p -> {
+                p.writeInt(kind);
+                p.writeInt(handle);
+                p.writeByteArray(value);
+                p.writeBoolean(withResponse);
+            });
+            return r == null || r == BUSY ? GATT_FAILURE : r.code;
+        }
+
+        public static int gattNotify(long gatt, int handle, int mode) {
+            Result r = operate(gatt, OP_GATT_NOTIFY, p -> {
+                p.writeInt(handle);
+                p.writeInt(mode);
+            });
+            return r == null || r == BUSY ? GATT_FAILURE : r.code;
+        }
+
+        public static int gattMtu(long gatt) {
+            return query(gatt, QUERY_GATT_MTU, GATT_MTU_DEFAULT);
+        }
+
+        /**
+         * As nativeGattNext: the next event's data (meta: type, attribute, value), null with
+         * type 0 when none came within {@code timeoutMs}, and EVENT_CLOSED once the
+         * connection is closed or unknown.
+         */
+        public static byte[] gattNext(long gatt, int timeoutMs, int[] meta) {
+            Stream s = stream(gatt);
+            long end = System.nanoTime() / 1_000_000 + Math.max(timeoutMs, 0);
+            for (;;) {
+                long seen;
+                if (s != null) {
+                    synchronized (s) {
+                        Object next = s.local.poll();
+                        if (next != null) {
+                            GattEvent g = (GattEvent) next;
+                            meta[0] = g.type;
+                            meta[1] = g.attribute;
+                            meta[2] = g.value;
+                            return g.data;
+                        }
+                        if (s.over || s.closed) s = null;
+                        seen = s == null ? 0 : s.gen;
+                    }
+                } else {
+                    seen = 0;
+                }
+                if (s == null) {
+                    meta[0] = EVENT_CLOSED;
+                    meta[1] = 0;
+                    meta[2] = 0;
+                    return new byte[0];
+                }
+                final Stream stream = s;
+                IBinder b = attachedService();
+                Boolean known = b == null ? Boolean.FALSE : call(b, PULL, p -> p.writeLong(gatt), r -> {
+                    if (!r.readBoolean()) return Boolean.FALSE;
+                    boolean over = r.readBoolean();
+                    int count = r.readInt();
+                    if (count < 0 || count > GATT_BATCH) return null;
+                    List<GattEvent> got = new ArrayList<>(count);
+                    for (int i = 0; i < count; i++) {
+                        int type = r.readInt();
+                        int attribute = r.readInt();
+                        int value = r.readInt();
+                        byte[] data = r.createByteArray();
+                        if (type < 1 || type > EVENT_CLOSED || data == null
+                                || data.length > MAX_GATT_VALUE) {
+                            return null;
+                        }
+                        got.add(new GattEvent(type, attribute, value, data));
+                    }
+                    synchronized (stream) {
+                        stream.local.addAll(got);
+                        if (over) stream.over = true;
+                    }
+                    return Boolean.TRUE;
+                }, Boolean.FALSE);
+                if (!known) {
+                    ended(gatt, stream);
+                    continue;
+                }
+                synchronized (stream) {
+                    if (!stream.local.isEmpty() || stream.over) continue;
+                }
+                long left = end - System.nanoTime() / 1_000_000;
+                if (left <= 0) {
+                    meta[0] = 0;
+                    return null;
+                }
+                await(stream, seen, Math.min(left, LOOK_AGAIN_MS));
+            }
+        }
+
+        public static int gattPhy(long gatt, int[] phy) {
+            Result r = operate(gatt, OP_GATT_PHY, p -> { });
+            if (r == null || r == BUSY) return GATT_FAILURE;
+            if (r.ints.length >= 2) {
+                phy[0] = r.ints[0];
+                phy[1] = r.ints[1];
+            }
+            return r.code;
+        }
+
+        public static void gattClose(long gatt) {
+            close(gatt);
         }
     }
 }

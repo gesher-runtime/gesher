@@ -424,6 +424,182 @@ public final class BluetoothBrokerHostTest {
         System.out.println("broker: lifecycle");
     }
 
+    // --- GATT -------------------------------------------------------------------------------
+
+    static void gatt() throws Exception {
+        FakeRadio radio = new FakeRadio();
+        FakeCallers callers = new FakeCallers();
+        FakeCallers.App app = callers.add(APP.pid, "fixture.app", 34, BluetoothBroker.CONNECT);
+        BluetoothBroker service = publish(radio, callers);
+        int[] hr = new int[1];
+        long g = BluetoothBroker.Client.gattOpen(0xC0FFEE000001L, 1, hr);
+        check(g > 0 && hr[0] == 0, "gatt: opened through the broker");
+        long nat = radio.onlyGatt();
+        check(radio.gatts.get(nat).address == 0xC0FFEE000001L && radio.gatts.get(nat).addressType == 1,
+                "gatt: the device and its address type");
+        int[] mtu = {23};
+        check(BluetoothBroker.Client.gattConnect(g, 30000, mtu) == 0 && mtu[0] == 247, "gatt: connected, MTU");
+        int[] status = {-1};
+        String[] lines = BluetoothBroker.Client.gattDiscover(g, status);
+        check(status[0] == 0 && java.util.Arrays.equals(lines, FakeRadio.DATABASE), "gatt: discovery's attributes");
+        byte[] v = BluetoothBroker.Client.gattRead(g, 1, 3, status);
+        check(status[0] == 0 && v != null && v.length == 1 && v[0] == 42, "gatt: a read");
+        check(BluetoothBroker.Client.gattRead(g, 1, 9, status) == null && status[0] == 0x0a,
+                "gatt: a read's ATT error");
+        check(BluetoothBroker.Client.gattWrite(g, 1, 3, new byte[] {1, 2}, false) == 0
+                && radio.gatts.get(nat).writes.get(0).equals("1:3:[1, 2]:false"), "gatt: a write without response");
+        check(BluetoothBroker.Client.gattWrite(g, 2, 4, new byte[0], true) == 0
+                && radio.gatts.get(nat).writes.get(1).equals("2:4:[]:true"), "gatt: an empty write with response");
+        check(BluetoothBroker.Client.gattWrite(g, 1, 3, new byte[BluetoothBroker.MAX_GATT_VALUE + 1], true)
+                == BluetoothBroker.GATT_FAILURE && radio.gatts.get(nat).writes.size() == 2,
+                "gatt: an over-long value never leaves the app");
+        check(BluetoothBroker.Client.gattNotify(g, 3, 1) == 0 && radio.gatts.get(nat).notifyMode == 1,
+                "gatt: notifications on");
+        check(BluetoothBroker.Client.gattMtu(g) == 247, "gatt: MTU query");
+        int[] phy = new int[2];
+        check(BluetoothBroker.Client.gattPhy(g, phy) == 0 && phy[0] == 2 && phy[1] == 1, "gatt: PHY");
+
+        // Events: notifications in order, rung to a waiting reader.
+        int[] meta = new int[3];
+        check(BluetoothBroker.Client.gattNext(g, 50, meta) == null && meta[0] == 0, "gatt: no event yet");
+        long[] waited = new long[1];
+        byte[][] got = new byte[1][];
+        int[] gotMeta = new int[3];
+        Thread reader = new Thread(() -> {
+            long t0 = System.nanoTime();
+            got[0] = BluetoothBroker.Client.gattNext(g, 5000, gotMeta);
+            waited[0] = (System.nanoTime() - t0) / 1_000_000;
+        });
+        reader.start();
+        Thread.sleep(100);
+        radio.gatts.get(nat).event(1, 3, 0, (byte) 7);
+        reader.join(6000);
+        check(got[0] != null && got[0].length == 1 && got[0][0] == 7 && gotMeta[0] == 1 && gotMeta[1] == 3,
+                "gatt: a notification");
+        check(waited[0] < 900, "gatt: a waiting reader is rung (" + waited[0] + " ms)");
+        for (int i = 0; i < 300; i++) radio.gatts.get(nat).event(1, 3, 0, (byte) i);
+        radio.gatts.get(nat).event(3, 0, 185);
+        radio.gatts.get(nat).event(2, 0, 0);
+        for (int i = 0; i < 300; i++) {
+            byte[] d = BluetoothBroker.Client.gattNext(g, 2000, meta);
+            check(d != null && meta[0] == 1 && d[0] == (byte) i, "gatt: notification " + i + " in order");
+        }
+        check(BluetoothBroker.Client.gattNext(g, 2000, meta) != null && meta[0] == 3 && meta[2] == 185,
+                "gatt: an MTU event");
+        check(BluetoothBroker.Client.gattNext(g, 2000, meta) != null && meta[0] == 2 && meta[2] == 0,
+                "gatt: the link went down");
+
+        // Another process may not use the app's connection.
+        Raw other = new Raw(OTHER, service);
+        callers.add(OTHER.pid, "fixture.other", 34, BluetoothBroker.CONNECT);
+        other.attach();
+        Parcel r = call(other.broker, BluetoothBroker.SUBMIT, g, BluetoothBroker.OP_GATT_READ, 1, 3);
+        r.readException();
+        check(!r.readBoolean(), "gatt: another process's SUBMIT does not know the handle");
+        r = call(other.broker, BluetoothBroker.QUERY, g, BluetoothBroker.QUERY_GATT_MTU);
+        r.readException();
+        check(!r.readBoolean(), "gatt: nor its QUERY");
+
+        // The service checks BLUETOOTH_CONNECT for each request.
+        app.granted.remove(BluetoothBroker.CONNECT);
+        check(BluetoothBroker.Client.gattRead(g, 1, 3, status) == null && status[0] == BluetoothBroker.GATT_FAILURE,
+                "gatt: a read is refused without BLUETOOTH_CONNECT");
+        check(BluetoothBroker.Client.gattOpen(1, 0, hr) == 0 && hr[0] == BluetoothBroker.E_ACCESSDENIED,
+                "gatt: a connection is refused without BLUETOOTH_CONNECT");
+        app.target = 30;
+        app.granted.add(BluetoothBroker.LEGACY);
+        check(BluetoothBroker.Client.gattRead(g, 1, 3, status) != null && status[0] == 0,
+                "gatt: BLUETOOTH below API 31");
+        app.target = 34;
+        app.granted.add(BluetoothBroker.CONNECT);
+
+        BluetoothBroker.Client.gattClose(g);
+        check(radio.gatts.get(nat).closed, "gatt: close closes the native connection");
+        check(BluetoothBroker.Client.gattNext(g, 1000, meta) != null && meta[0] == 5, "gatt: closed reads closed");
+        check(BluetoothBroker.Client.gattMtu(g) == 23 && BluetoothBroker.Client.gattConnect(g, 1, mtu)
+                == BluetoothBroker.E_HANDLE, "gatt: a closed handle answers as an unknown one");
+
+        // A connection waits for the device on the worker: the service's calls answer
+        // meanwhile, and close() from another thread ends the wait.
+        radio.holdConnect = new java.util.concurrent.CountDownLatch(1);
+        long g2 = BluetoothBroker.Client.gattOpen(2, 0, hr);
+        long nat2 = radio.gatts.keySet().stream().filter(k -> k != nat).findFirst().get();
+        int[] result = {1};
+        Thread connecting = new Thread(() -> result[0] = BluetoothBroker.Client.gattConnect(g2, 30000, new int[1]));
+        connecting.start();
+        Thread.sleep(200);
+        long t0 = System.nanoTime();
+        check(BluetoothBroker.Client.gattMtu(g2) == 247 && BluetoothBroker.Client.gattNext(g2, 0, meta) == null,
+                "gatt: the service answers while a connection waits");
+        check((System.nanoTime() - t0) / 1_000_000 < 500, "gatt: at once");
+        Raw raw = new Raw(APP, service);
+        int accepted = 0;
+        for (int i = 0; i < BluetoothBroker.MAX_PENDING_OPS + 2; i++) {
+            r = call(raw.broker, BluetoothBroker.SUBMIT, g2, BluetoothBroker.OP_GATT_PHY);
+            r.readException();
+            check(r.readBoolean(), "gatt: SUBMIT knows the handle");
+            if (r.readLong() > 0) accepted++;
+        }
+        check(accepted == BluetoothBroker.MAX_PENDING_OPS - 1,
+                "gatt: at most " + BluetoothBroker.MAX_PENDING_OPS + " operations wait on a handle (" + accepted + ")");
+        t0 = System.nanoTime();
+        BluetoothBroker.Client.gattClose(g2);
+        connecting.join(5000);
+        check(!connecting.isAlive() && result[0] != 0, "gatt: close ends a waiting connect");
+        check((System.nanoTime() - t0) / 1_000_000 < 1000, "gatt: promptly");
+        check(radio.gatts.get(nat2).closed, "gatt: and closes the native connection");
+        radio.holdConnect = null;
+
+        // Windows cannot open the device.
+        radio.gattOpenHr = 0x8007048F;
+        check(BluetoothBroker.Client.gattOpen(3, 0, hr) == 0 && hr[0] == 0x8007048F, "gatt: Windows' HRESULT");
+        radio.gattOpenHr = 1;
+        long g3 = BluetoothBroker.Client.gattOpen(3, 1, hr);
+        check(g3 != 0 && hr[0] == 1, "gatt: an opening's success code (found with the other type)");
+        BluetoothBroker.Client.gattClose(g3);
+        radio.gattOpenHr = 0;
+
+        // A process's limit.
+        long[] all = new long[BluetoothBroker.MAX_GATT_PER_APP];
+        for (int i = 0; i < all.length; i++) {
+            all[i] = BluetoothBroker.Client.gattOpen(100 + i, 0, hr);
+            check(all[i] != 0, "gatt: connection " + i + " within the limit");
+        }
+        check(BluetoothBroker.Client.gattOpen(99, 0, hr) == 0 && hr[0] == BluetoothBroker.E_TOO_MANY,
+                "gatt: one more is refused");
+        for (long h : all) BluetoothBroker.Client.gattClose(h);
+        check(BluetoothBroker.Client.gattOpen(99, 0, hr) != 0, "gatt: closed ones free their places");
+
+        // QUERY: a question about another kind of handle is unknown; no such question is
+        // refused, with the exception alone.
+        app.granted.add(BluetoothBroker.SCAN);
+        long scan = BluetoothBroker.Client.scanStart(true, hr);
+        app.granted.remove(BluetoothBroker.SCAN);
+        r = call(raw.broker, BluetoothBroker.QUERY, scan, BluetoothBroker.QUERY_GATT_MTU);
+        r.readException();
+        check(!r.readBoolean() && r.dataAvail() == 0, "gatt: an MTU question about a scan");
+        BluetoothBroker.Client.scanStop(scan);
+        long g4 = BluetoothBroker.Client.gattOpen(98, 0, hr);
+        r = call(raw.broker, BluetoothBroker.QUERY, g4, 99);
+        try {
+            r.readException();
+            check(false, "gatt: no such question");
+        } catch (IllegalArgumentException expected) {
+            check(r.dataAvail() == 0, "gatt: no such question: the exception alone");
+        }
+        BluetoothBroker.Client.gattClose(g4);
+
+        // Malformed arguments are refused.
+        r = call(raw.broker, BluetoothBroker.OPEN, BluetoothBroker.KIND_GATT, 1L << 48, 0);
+        try {
+            r.readException();
+            check(false, "gatt: a 49-bit address");
+        } catch (IllegalArgumentException expected) {
+            checks++;
+        }
+        System.out.println("broker: gatt");
+    }
+
     /**
      * Threads of a fresh process that open handles at once attach once, and keep them all
      * (a later ATTACH would replace the process's sink and close the earlier handles).
@@ -494,6 +670,7 @@ public final class BluetoothBrokerHostTest {
         if (which.equals("all") || which.equals("adapter")) adapter();
         if (which.equals("all") || which.equals("scan")) scan();
         if (which.equals("all") || which.equals("lifecycle")) lifecycle();
+        if (which.equals("all") || which.equals("gatt")) gatt();
         if (which.equals("all") || which.equals("concurrent")) concurrent();
         System.out.println("BluetoothBrokerHostTest passed: " + checks + " checks");
         System.exit(0);

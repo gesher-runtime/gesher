@@ -191,6 +191,56 @@ public final class WindowsBluetooth {
         public void scanStop(long scan) {
             rawScanStop(scan);
         }
+
+        @Override
+        public long gattOpen(long address, int addressType, int[] hr) {
+            return rawGattOpen(address, addressType, hr);
+        }
+
+        @Override
+        public int gattConnect(long gatt, int timeoutMs, int[] mtu) {
+            return rawGattConnect(gatt, timeoutMs, mtu);
+        }
+
+        @Override
+        public String[] gattDiscover(long gatt, int[] status) {
+            return rawGattDiscover(gatt, status);
+        }
+
+        @Override
+        public byte[] gattRead(long gatt, int kind, int handle, int[] status) {
+            return rawGattRead(gatt, kind, handle, status);
+        }
+
+        @Override
+        public int gattWrite(long gatt, int kind, int handle, byte[] value, boolean withResponse) {
+            return rawGattWrite(gatt, kind, handle, value, withResponse);
+        }
+
+        @Override
+        public int gattNotify(long gatt, int handle, int mode) {
+            return rawGattNotify(gatt, handle, mode);
+        }
+
+        @Override
+        public int gattMtu(long gatt) {
+            return rawGattMtu(gatt);
+        }
+
+        @Override
+        public byte[] gattNext(long gatt, int timeoutMs, int[] meta) {
+            return rawGattNext(gatt, timeoutMs, meta);
+        }
+
+        @Override
+        public int gattPhy(long gatt, int[] phy) {
+            return rawGattPhy(gatt, phy);
+        }
+
+        @Override
+        public void gattClose(long gatt) {
+            rawGattClose(gatt);
+        }
     };
 
     /** Forgets the cached adapter (after turning the radio on or off). */
@@ -396,17 +446,73 @@ public final class WindowsBluetooth {
         }
     }
 
-    public static native long nativeGattOpen(long address, int addressType, int[] hr);
-    public static native int nativeGattConnect(long gatt, int timeoutMs, int[] mtu);
-    public static native String[] nativeGattDiscover(long gatt, int[] status);
-    public static native byte[] nativeGattRead(long gatt, int kind, int handle, int[] status);
-    public static native int nativeGattWrite(long gatt, int kind, int handle, byte[] value,
+    public static long nativeGattOpen(long address, int addressType, int[] hr) {
+        if (radioFromSystemServer()) return BluetoothBroker.Client.gattOpen(address, addressType, hr);
+        return rawGattOpen(address, addressType, hr);
+    }
+
+    public static int nativeGattConnect(long gatt, int timeoutMs, int[] mtu) {
+        if (radioFromSystemServer()) return BluetoothBroker.Client.gattConnect(gatt, timeoutMs, mtu);
+        return rawGattConnect(gatt, timeoutMs, mtu);
+    }
+
+    public static String[] nativeGattDiscover(long gatt, int[] status) {
+        if (radioFromSystemServer()) return BluetoothBroker.Client.gattDiscover(gatt, status);
+        return rawGattDiscover(gatt, status);
+    }
+
+    public static byte[] nativeGattRead(long gatt, int kind, int handle, int[] status) {
+        if (radioFromSystemServer()) return BluetoothBroker.Client.gattRead(gatt, kind, handle, status);
+        return rawGattRead(gatt, kind, handle, status);
+    }
+
+    public static int nativeGattWrite(long gatt, int kind, int handle, byte[] value,
+            boolean withResponse) {
+        if (radioFromSystemServer()) {
+            return BluetoothBroker.Client.gattWrite(gatt, kind, handle, value, withResponse);
+        }
+        return rawGattWrite(gatt, kind, handle, value, withResponse);
+    }
+
+    public static int nativeGattNotify(long gatt, int handle, int mode) {
+        if (radioFromSystemServer()) return BluetoothBroker.Client.gattNotify(gatt, handle, mode);
+        return rawGattNotify(gatt, handle, mode);
+    }
+
+    public static int nativeGattMtu(long gatt) {
+        if (radioFromSystemServer()) return BluetoothBroker.Client.gattMtu(gatt);
+        return rawGattMtu(gatt);
+    }
+
+    public static byte[] nativeGattNext(long gatt, int timeoutMs, int[] meta) {
+        if (radioFromSystemServer()) return BluetoothBroker.Client.gattNext(gatt, timeoutMs, meta);
+        return rawGattNext(gatt, timeoutMs, meta);
+    }
+
+    public static int nativeGattPhy(long gatt, int[] phy) {
+        if (radioFromSystemServer()) return BluetoothBroker.Client.gattPhy(gatt, phy);
+        return rawGattPhy(gatt, phy);
+    }
+
+    public static void nativeGattClose(long gatt) {
+        if (radioFromSystemServer()) {
+            BluetoothBroker.Client.gattClose(gatt);
+        } else {
+            rawGattClose(gatt);
+        }
+    }
+
+    static native long rawGattOpen(long address, int addressType, int[] hr);
+    static native int rawGattConnect(long gatt, int timeoutMs, int[] mtu);
+    static native String[] rawGattDiscover(long gatt, int[] status);
+    static native byte[] rawGattRead(long gatt, int kind, int handle, int[] status);
+    static native int rawGattWrite(long gatt, int kind, int handle, byte[] value,
             boolean withResponse);
-    public static native int nativeGattNotify(long gatt, int handle, int mode);
-    public static native int nativeGattMtu(long gatt);
-    public static native byte[] nativeGattNext(long gatt, int timeoutMs, int[] meta);
-    public static native int nativeGattPhy(long gatt, int[] phy);
-    public static native void nativeGattClose(long gatt);
+    static native int rawGattNotify(long gatt, int handle, int mode);
+    static native int rawGattMtu(long gatt);
+    static native byte[] rawGattNext(long gatt, int timeoutMs, int[] meta);
+    static native int rawGattPhy(long gatt, int[] phy);
+    static native void rawGattClose(long gatt);
 
     public static native long nativeRfcommOpen(long address, String uuid, int channel,
             boolean secure, int[] hr);
