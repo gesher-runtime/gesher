@@ -392,7 +392,7 @@ void WindowsBluetooth_gattClose(JNIEnv*, jclass, jlong handle) {
 
 // --- RFCOMM -------------------------------------------------------------------------------
 
-// An RFCOMM socket, not connected yet (nativeRfcommConnect connects it); out: HRESULT.
+// An RFCOMM socket, not connected yet (rawRfcommConnect connects it); out: HRESULT.
 jlong WindowsBluetooth_rfcommOpen(JNIEnv* env, jclass, jlong address, jstring uuid, jint channel,
                                   jboolean secure, jintArray out) {
   GUID g = {};
@@ -417,7 +417,7 @@ jlong WindowsBluetooth_rfcommOpen(JNIEnv* env, jclass, jlong address, jstring uu
   return handle;
 }
 
-// Connects (blocks; nativeRfcommClose from another thread ends it). out: channel.
+// Connects (blocks; rawRfcommClose from another thread ends it). out: channel.
 jint WindowsBluetooth_rfcommConnect(JNIEnv* env, jclass, jlong handle, jintArray out) {
   std::shared_ptr<SocketHandle> entry = Sockets().Get(handle);
   if (!entry) return E_ABORT;
@@ -548,29 +548,29 @@ const JNINativeMethod gMethods[] = {
     {"nativePair", "(JZ[I)I", GESHER_JNI(WindowsBluetooth_pair)},
     {"nativeUnpair", "(J[I)I", GESHER_JNI(WindowsBluetooth_unpair)},
     {"nativeWaitForChange", "(I)Z", GESHER_JNI(WindowsBluetooth_waitForChange)},
-    {"nativeScanStart", "(Z[I)J", GESHER_JNI(WindowsBluetooth_scanStart)},
-    {"nativeScanNext", "(JI[J)[B", GESHER_JNI(WindowsBluetooth_scanNext)},
-    {"nativeScanStop", "(J)V", GESHER_JNI(WindowsBluetooth_scanStop)},
-    {"nativeGattOpen", "(JI[I)J", GESHER_JNI(WindowsBluetooth_gattOpen)},
-    {"nativeGattConnect", "(JI[I)I", GESHER_JNI(WindowsBluetooth_gattConnect)},
-    {"nativeGattDiscover", "(J[I)[Ljava/lang/String;", GESHER_JNI(WindowsBluetooth_gattDiscover)},
-    {"nativeGattRead", "(JII[I)[B", GESHER_JNI(WindowsBluetooth_gattRead)},
-    {"nativeGattWrite", "(JII[BZ)I", GESHER_JNI(WindowsBluetooth_gattWrite)},
-    {"nativeGattNotify", "(JII)I", GESHER_JNI(WindowsBluetooth_gattNotify)},
-    {"nativeGattMtu", "(J)I", GESHER_JNI(WindowsBluetooth_gattMtu)},
-    {"nativeGattNext", "(JI[I)[B", GESHER_JNI(WindowsBluetooth_gattNext)},
-    {"nativeGattPhy", "(J[I)I", GESHER_JNI(WindowsBluetooth_gattPhy)},
-    {"nativeGattClose", "(J)V", GESHER_JNI(WindowsBluetooth_gattClose)},
-    {"nativeRfcommOpen", "(JLjava/lang/String;IZ[I)J", GESHER_JNI(WindowsBluetooth_rfcommOpen)},
-    {"nativeRfcommConnect", "(J[I)I", GESHER_JNI(WindowsBluetooth_rfcommConnect)},
-    {"nativeRfcommRead", "(J[BII)I", GESHER_JNI(WindowsBluetooth_rfcommRead)},
-    {"nativeRfcommWrite", "(J[BII)I", GESHER_JNI(WindowsBluetooth_rfcommWrite)},
-    {"nativeRfcommAvailable", "(J)I", GESHER_JNI(WindowsBluetooth_rfcommAvailable)},
-    {"nativeRfcommClose", "(J)V", GESHER_JNI(WindowsBluetooth_rfcommClose)},
-    {"nativeRfcommListen", "(Ljava/lang/String;Ljava/lang/String;Z[I)J",
+    {"rawScanStart", "(Z[I)J", GESHER_JNI(WindowsBluetooth_scanStart)},
+    {"rawScanNext", "(JI[J)[B", GESHER_JNI(WindowsBluetooth_scanNext)},
+    {"rawScanStop", "(J)V", GESHER_JNI(WindowsBluetooth_scanStop)},
+    {"rawGattOpen", "(JI[I)J", GESHER_JNI(WindowsBluetooth_gattOpen)},
+    {"rawGattConnect", "(JI[I)I", GESHER_JNI(WindowsBluetooth_gattConnect)},
+    {"rawGattDiscover", "(J[I)[Ljava/lang/String;", GESHER_JNI(WindowsBluetooth_gattDiscover)},
+    {"rawGattRead", "(JII[I)[B", GESHER_JNI(WindowsBluetooth_gattRead)},
+    {"rawGattWrite", "(JII[BZ)I", GESHER_JNI(WindowsBluetooth_gattWrite)},
+    {"rawGattNotify", "(JII)I", GESHER_JNI(WindowsBluetooth_gattNotify)},
+    {"rawGattMtu", "(J)I", GESHER_JNI(WindowsBluetooth_gattMtu)},
+    {"rawGattNext", "(JI[I)[B", GESHER_JNI(WindowsBluetooth_gattNext)},
+    {"rawGattPhy", "(J[I)I", GESHER_JNI(WindowsBluetooth_gattPhy)},
+    {"rawGattClose", "(J)V", GESHER_JNI(WindowsBluetooth_gattClose)},
+    {"rawRfcommOpen", "(JLjava/lang/String;IZ[I)J", GESHER_JNI(WindowsBluetooth_rfcommOpen)},
+    {"rawRfcommConnect", "(J[I)I", GESHER_JNI(WindowsBluetooth_rfcommConnect)},
+    {"rawRfcommRead", "(J[BII)I", GESHER_JNI(WindowsBluetooth_rfcommRead)},
+    {"rawRfcommWrite", "(J[BII)I", GESHER_JNI(WindowsBluetooth_rfcommWrite)},
+    {"rawRfcommAvailable", "(J)I", GESHER_JNI(WindowsBluetooth_rfcommAvailable)},
+    {"rawRfcommClose", "(J)V", GESHER_JNI(WindowsBluetooth_rfcommClose)},
+    {"rawRfcommListen", "(Ljava/lang/String;Ljava/lang/String;Z[I)J",
      GESHER_JNI(WindowsBluetooth_rfcommListen)},
-    {"nativeRfcommAccept", "(JI[J)J", GESHER_JNI(WindowsBluetooth_rfcommAccept)},
-    {"nativeRfcommServerClose", "(J)V", GESHER_JNI(WindowsBluetooth_rfcommServerClose)},
+    {"rawRfcommAccept", "(JI[J)J", GESHER_JNI(WindowsBluetooth_rfcommAccept)},
+    {"rawRfcommServerClose", "(J)V", GESHER_JNI(WindowsBluetooth_rfcommServerClose)},
 };
 
 }  // namespace
