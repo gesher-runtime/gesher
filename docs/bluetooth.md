@@ -12,6 +12,7 @@ Design: [0085](decisions/0085-bluetooth-host-radio.md). Tests:
 | Backend interface | `compat/devices/bluetooth.h` (adapter, paired devices, inquiry, SDP service classes, LE scan, GATT client, RFCOMM client and listener) |
 | Windows backend | `compat/devices/bluetooth_win.cc`: Windows.Devices.Bluetooth, .Advertisement, .GenericAttributeProfile, Windows.Devices.Radios and Windows.Devices.Enumeration through their ABI (winrt.h); BluetoothApis.dll (inquiry, loaded at run time); Winsock AF_BTH (RFCOMM, WSASetService) |
 | Radio broker (installed device) | `compat/devices/brokered_bluetooth_radio.{h,cc}` and `brokered_bluetooth_radio_wire.h`: the private system server's radio state and switch through `binderd` and the desktop-user media host (`gesher-media-host.exe`, Kind `kBluetoothRadio`) |
+| Apps' operations broker (installed device) | `app/java/com/gesher/server/BluetoothBroker.java` (`gesher.bluetooth.broker`, in `Services.create`): the adapter's name and LE features, LE scans, GATT and RFCOMM of the apps, run in the system server; `WindowsBluetooth`'s `native*` methods dispatch to it, its natives are `raw*` |
 | Test radio | `compat/devices/bluetooth_test.cc`, chosen by `GESHER_BLUETOOTH_TEST=1` |
 | JNI | `compat/devices/bluetooth_jni.cc` (`com.gesher.server.WindowsBluetooth`, registered by `register_gesher_devices`) |
 | Java bridge | `app/java/com/gesher/server/WindowsBluetooth.java` |
@@ -78,11 +79,105 @@ Design: [0085](decisions/0085-bluetooth-host-radio.md). Tests:
   through the system server (its consent and the host), and an app never switches the
   radio itself there. A change made in Windows Settings reaches apps when the watch next
   looks (within its 10 s poll unless Windows signals it). The developer device, portable
-  runs and the test radio are unchanged: there apps read Windows themselves. The
-  adapter's name and LE features, LE scans (`BluetoothLeScanner`), GATT
-  (`BluetoothGatt`) and RFCOMM sockets run in the app's own process on every device,
-  and on the installed device, in an isolated app's AppContainer without the `bluetooth`
-  capability, Windows may refuse them; they are not brokered.
+  runs and the test radio are unchanged: there apps read Windows themselves.
+- **Apps' Bluetooth operations on the installed device**: the adapter's name and LE
+  features, LE scans (`BluetoothLeScanner`), GATT (`BluetoothGatt`) and RFCOMM sockets
+  and listeners (`BluetoothSocket`, `BluetoothServerSocket`) run in the system server,
+  whose AppContainer has the `bluetooth` capability, through `gesher.bluetooth.broker`
+  (`BluetoothBroker`). Apps are not given the capability. With `radioFromSystemServer()`,
+  `WindowsBluetooth`'s `native*` calls go to the broker, which makes the same native
+  calls (`raw*`) and answers with the natives' own values (HRESULTs, GATT statuses,
+  bytes, the negated Winsock error at a stream's end), so the android.bluetooth classes
+  are unchanged. Classic discovery, bonding and SDP refreshes already ran in the system
+  server (`gesher.bluetooth`); `fetchUuidsWithSdp()` without that service answers false
+  there instead of asking Windows. Elsewhere apps call their natives, as before.
+  - *Handles* are the broker's, owned by the calling process (pid and uid): another
+    process's PULL, SUBMIT, QUERY or CLOSE treats them as unknown. A process attaches a
+    sink binder once (`ATTACH`); its death closes all its handles. A process holds at
+    most 4 scans, 32 GATT connections, 32 RFCOMM sockets (connected or accepted) and 8
+    listeners; an app (a uid, all its processes) at most 128 handles, so that a
+    multi-process app cannot take them all; and 512 handles exist at most. One more is
+    refused (`HRESULT_FROM_WIN32(ERROR_TOO_MANY_OPEN_FILES)`); a connection a listener
+    would accept past them is closed. A closed handle counts against all three until its
+    native close (and an opening or request still running on its worker) has finished.
+    When only such closing handles hold the place, `OPEN` answers "ask again"
+    (`E_PENDING`, never passed to the app): the app's process asks again every 10 ms for
+    up to 1 s, then answers `ERROR_TOO_MANY_OPEN_FILES`; a listener's pump waits for the
+    place before it adds a connection, for up to 30 s, then closes that connection as one
+    past the limits. So a scan stopped at the limit frees its place for the next start
+    once its watcher has stopped.
+  - *No transaction calls the radio*, since the system server's binder threads serve
+    every service: an opening and each GATT request, RFCOMM connect and write run on the
+    handle's own worker, in order, and the call answers a ticket (`OPEN`/`SUBMIT`, then
+    `COLLECT`). A handle holds at most 16 operations waiting, running, or done and not
+    collected yet, so an app that never collects cannot pile results up; one more is
+    refused (`SUBMIT`'s ticket 0) until it collects. `CLOSE` answers at once and the
+    native close runs on one of 4 closing threads (WinRT's GATT `Close()` under the
+    connection's lock, a watcher's stop, a listener's SDP record); it still ends a
+    waiting connect or read. A new GATT connection to a device (its opening and its
+    connect) and a new listener of a UUID wait on their worker until a closing handle of
+    the same device or UUID has closed, so that its GATT session or SDP record goes
+    first; after 30 s they give up and answer `E_ABORT`, as on a busy radio, so that a
+    close the radio never ends does not hold them for good. `ADAPTER` answers from a
+    reading a worker takes: a reading is fresh for a second; an older one still answers
+    at once while a worker reads the adapter again; a failed reading is tried again a
+    second later, not at every ask. Only before the first reading does `ADAPTER` answer
+    "ask again", and the app's thread asks every 10 ms (up to 5 s, then it reads its own
+    adapter, as without the service). `QUERY` answers what the broker knows: a GATT
+    connection's MTU, the newest its connect and its MTU events reported (23 until it
+    connects; an MTU event taken while the connect ran is newer than the connect's; a
+    failed connect's is never kept; an MTU event the native queue dropped is missed),
+    and a socket's bytes read ahead (`available()`). Binder threads still take the
+    broker's own lock and ask the package manager for permissions.
+  - *What the radio reports by itself* is read by the handle's pump thread into a
+    bounded queue that the app pulls (`PULL`): advertisements (2048, the oldest
+    dropped), GATT events (4096, the oldest dropped), each pull at most 64 of them and
+    64 KiB (a report's data and 48 bytes), a socket's bytes (read ahead up to 64 KiB,
+    then the pump waits for the app, so the peer's flow control holds), and a listener's
+    connections. A listener's pump accepts up to 4 connections in the service; the
+    app's process pulls them all at its `accept()`, so up to 3 more wait in its own
+    queue (7 accepted before `accept()` takes them), and Winsock's `listen` backlog of 4
+    holds those not accepted yet; the connections the app never took close with the
+    listener. When something arrives after the app's last look, the broker rings the
+    app's sink (`RING`, oneway, once per look); the app waits on its own thread and
+    looks again every second regardless, so a lost ring or a dead system server costs at
+    most that (the latter ends the app's handles). `close()` from another thread still
+    ends a waiting connect or a blocked read. As the natives' waits, the app's do not
+    end for a Java interrupt (`BluetoothGatt.close()` interrupts its connect's thread):
+    a waiting call still looks once a second (one that asks again, every 10 ms), and
+    the interrupt stays set when it returns.
+  - *Failures*: only the system server's death ends all of an app's handles: a failed
+    transaction on a binder that is no longer alive, or a `DeadObjectException` when the
+    service does not answer a ping either. Another failed transaction
+    (`TransactionTooLargeException`, a full buffer, a `DeadObjectException` while the
+    service still answers) fails that call alone, and a `PULL` without a valid answer
+    ends that handle in the app and closes it at the broker. A lost reply can leave what
+    the call made at the broker: an `OPEN`'s handle the app never learnt (it counts
+    against the limits) or a `SUBMIT`'s result never collected (it counts against the
+    handle's 16); both go when the app's process dies or attaches again (or the handle
+    closes). When a `COLLECT` of an opening fails, the app closes that handle. A ring
+    that fails without the app's death is lost. RFCOMM connect on a socket already
+    connected or accepted answers `S_OK` and its channel, as Windows' `Connect()` does,
+    and starts nothing; a UUID the natives cannot parse (and a listener without one) is
+    `E_INVALIDARG`, as there.
+  - *Permissions* are checked at the broker too, by package and target SDK: a scan
+    needs BLUETOOTH_SCAN (BLUETOOTH_ADMIN below 31), and its results reach the app only
+    with ACCESS_FINE_LOCATION (either location permission below 29) or BLUETOOTH_SCAN
+    `neverForLocation` (31+; read from the package's requested-permission flags);
+    connecting GATT, each GATT request, opening a socket and listening need
+    BLUETOOTH_CONNECT (BLUETOOTH below 31); a socket's own reads and writes need none, as
+    an Android socket's descriptor. The adapter's name needs BLUETOOTH_CONNECT
+    (BLUETOOTH below 31); its address is not passed on.
+  - Values are bounded on both ends: GATT values 4096 bytes, discovery 4096
+    attributes and 64 KiB of lines as the reply lays them out (UTF-16 with each line's
+    length and terminator; about 700 attributes of the usual 45-character lines; the
+    attributes past either bound are cut), advertisements 1650 bytes, one transaction's
+    bytes 64 KiB, a PULL's reports 64 KiB.
+  - Whether the system server's AppContainer is enough for Winsock AF_BTH RFCOMM (and
+    for BluetoothApis' inquiry, which it already ran) is not verified: Microsoft
+    documents the `bluetooth` capability for WinRT's GATT, advertisement and RFCOMM
+    (StreamSocket) APIs, not for Winsock's AF_BTH. If Windows refuses it there, RFCOMM
+    needs the media host or WinRT's RFCOMM API.
 - **Permissions**: BLUETOOTH_CONNECT / BLUETOOTH_SCAN for apps targeting API 31+,
   BLUETOOTH / BLUETOOTH_ADMIN below, else SecurityException. Scan results need
   ACCESS_FINE_LOCATION (API 29+, either location permission below) unless BLUETOOTH_SCAN
@@ -235,7 +330,9 @@ physical controller offload, GATT on real devices, or completion of issue #56 B0
   setPairingConfirmation): Windows' own UI does it. ACTION_REQUEST_ENABLE /
   REQUEST_DISCOVERABLE have no activity.
 - Reliable writes, PHY selection (declined), connection priority (accepted only).
-- In device mode each app process has its own scan watcher and GATT sessions; Windows
+- On the developer device and in portable runs each app process has its own scan
+  watcher and GATT sessions (on the installed device the system server holds them for
+  all apps); Windows
   shares the radio between them.
 
 ## The Soundcore app (com.oceanwing.soundcore)
@@ -269,7 +366,37 @@ application class.
   sent), and runs the installed device's app-side path with
   `WindowsBluetooth.radioFromSystemServer()` set by reflection: state, presence and paired
   devices from the service through the radio off and on, none without BLUETOOTH_CONNECT
-  at the service, and no switch of the app's own without the service.
+  at the service, and no switch of the app's own without the service. It then runs its
+  LE scan, GATT and RFCOMM sections again with that path set and
+  `gesher.bluetooth.broker` installed in the process over the test radio.
+- The broker: `tools/test_bluetooth_broker.py` (ci.yml) runs the production
+  `BluetoothBroker` and `WindowsBluetooth` on a host JVM over a fake radio, across a
+  simulated binder process boundary (calling pid and uid, oneway calls, death, a
+  transaction limit of 192 KiB, unlinkToDeath after death throwing as Android's): the
+  adapter, scans, GATT, RFCOMM sockets and listeners as the natives answer them, rings,
+  permissions and location filtering at their API boundaries, another process's use of a
+  handle (another app's process, another process of the same app, or the same pid with
+  another uid), the per-process, per-app and global limits, the queues' bounds, CLOSE
+  and ADAPTER while the radio waits, process death, a lost system server, a transaction
+  too large, close() during a connect or a read, and concurrent first use. With the
+  radio's closes held: each limit still counts the closing handles, the closes run on 4
+  threads, an app's start at its limit waits for the close (and is refused after 1 s),
+  and a reopened listener UUID or GATT device (and a connect to it) waits for the close
+  of the same; with the service's 30 s shortened, those give up with `E_ABORT` and a
+  listener's connection at its process's limit is closed (one log line each), and the
+  pump goes on. A thread whose interrupt is set: an opening, `scanNext`, a GATT connect
+  and `gattNext`, an RFCOMM read and accept still wait, at a few transactions a second
+  (the harness counts each process's), the adapter's first reading and a place held by a
+  closing scan are asked for every 10 ms, and the interrupt stays set. Also: results
+  never collected hold a handle's bound; ADAPTER's fresh second, an older reading
+  served while it is read again, a failing read tried again once a second, an Error in
+  a read, and the app's 5 s deadline; an MTU event taken during the connect, and a
+  failed connect's MTU; the app's own checks of PULL's bytes and discovery's bytes; a
+  `DeadObjectException` answered by a ping (the call fails alone) or not (the handles
+  end), and another failure of a binder no longer alive; a listener's connection that
+  arrives while its process is being dropped; and death recipients that throw (the
+  harness rethrows them). Not verified: the broker in the real installed device (binderd
+  between AppContainers) and a real radio there.
 - Verified once on a PC with a real radio and paired Soundcore Liberty 4 Pro earbuds:
   `bluetooth_probe.exe --hw "<name>"` finds the adapter and the paired device and its
   services (read-only), and `--query-state` opens RFCOMM to the vendor service, sends

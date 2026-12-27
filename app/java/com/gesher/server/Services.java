@@ -324,8 +324,12 @@ public final class Services {
         services.put(com.gesher.net.IWindowsWifi.NAME,
                 new WifiService(am, atm, pm, location::isLocationEnabled));
         // Bluetooth (docs/bluetooth.md): Windows' radio, its broadcasts and discovery. The
-        // android.bluetooth classes run scans, GATT and sockets in the app's process.
-        services.put(BluetoothManagerService.NAME, new BluetoothManagerService(am, pm));
+        // android.bluetooth classes run scans, GATT and sockets in the app's process, except
+        // on the installed device, where the broker runs them here for the apps.
+        BluetoothManagerService bluetooth = new BluetoothManagerService(am, pm);
+        services.put(BluetoothManagerService.NAME, bluetooth);
+        services.put(BluetoothBroker.NAME, new BluetoothBroker(WindowsBluetooth.RADIO,
+                bluetooth.policy()));
         services.put(Context.LOCALE_SERVICE, StandIn.of(android.app.ILocaleManager.class, new LocaleManagerService(am, atm, pm)).asBinder());  // locale track, ADR 0049
         // Apps on API 34+ expect this manager to exist even when no grammatical
         // gender is configured. Windows supplies no system-wide preference;

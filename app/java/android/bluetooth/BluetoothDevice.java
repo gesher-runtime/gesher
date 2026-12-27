@@ -275,6 +275,9 @@ public final class BluetoothDevice implements Parcelable, Attributable {
         if (BluetoothManagerService.Client.available()) {
             return BluetoothManagerService.Client.fetchUuids(mAddress);
         }
+        // The installed device's apps ask the system server only (an isolated app's
+        // AppContainer has no bluetooth capability), as for discovery and bonds.
+        if (WindowsBluetooth.radioFromSystemServer()) return false;
         // No system server: refresh what this process knows; no broadcast to send.
         BluetoothHost.sawUuids(mAddress, WindowsBluetooth.remoteUuids(value(), true));
         return true;

@@ -139,6 +139,20 @@ public final class WindowsBluetooth {
     }
 
     private static Adapter readAdapter() {
+        if (radioFromSystemServer()) {
+            // The installed device's apps: the name and LE features as the system server reads
+            // them (its AppContainer has the bluetooth capability; an isolated app's has not).
+            BluetoothBroker.AdapterInfo a = BluetoothBroker.Client.adapter();
+            if (a != null) {
+                return new Adapter(a.present, a.on, 0, a.name, a.flags,
+                        a.maxAdvertisingDataLength, "gesher.bluetooth.broker", 0);
+            }
+            // No system server to ask: this process's own reading, as STATE's fallback.
+        }
+        return readOwnAdapter();
+    }
+
+    private static Adapter readOwnAdapter() {
         String line;
         try {
             line = nativeAdapter();
@@ -150,6 +164,120 @@ public final class WindowsBluetooth {
         return new Adapter("1".equals(f[0]), "1".equals(f[1]), Long.parseLong(f[2]), f[3],
                 Integer.parseInt(f[4]), Integer.parseInt(f[5]), f[6], (int) Long.parseLong(f[7]));
     }
+
+    /** The system server's radio for {@link BluetoothBroker}: this process's own natives. */
+    public static final BluetoothBroker.Radio RADIO = new BluetoothBroker.Radio() {
+        @Override
+        public BluetoothBroker.AdapterInfo adapter() {
+            // This process's own natives, never the broker: in the system server a fresh
+            // reading through adapter() (which keeps it for the system server's own uses; the
+            // broker keeps its reading a second); where a test runs the broker in an app-side
+            // process, the natives themselves (adapter() would ask the broker again there).
+            Adapter a = radioFromSystemServer() ? readOwnAdapter() : WindowsBluetooth.adapter(0);
+            return new BluetoothBroker.AdapterInfo(a.present, a.on, a.name, a.flags,
+                    a.maxAdvertisingDataLength);
+        }
+
+        @Override
+        public long scanStart(boolean active, int[] hr) {
+            return rawScanStart(active, hr);
+        }
+
+        @Override
+        public byte[] scanNext(long scan, int timeoutMs, long[] meta) {
+            return rawScanNext(scan, timeoutMs, meta);
+        }
+
+        @Override
+        public void scanStop(long scan) {
+            rawScanStop(scan);
+        }
+
+        @Override
+        public long gattOpen(long address, int addressType, int[] hr) {
+            return rawGattOpen(address, addressType, hr);
+        }
+
+        @Override
+        public int gattConnect(long gatt, int timeoutMs, int[] mtu) {
+            return rawGattConnect(gatt, timeoutMs, mtu);
+        }
+
+        @Override
+        public String[] gattDiscover(long gatt, int[] status) {
+            return rawGattDiscover(gatt, status);
+        }
+
+        @Override
+        public byte[] gattRead(long gatt, int kind, int handle, int[] status) {
+            return rawGattRead(gatt, kind, handle, status);
+        }
+
+        @Override
+        public int gattWrite(long gatt, int kind, int handle, byte[] value, boolean withResponse) {
+            return rawGattWrite(gatt, kind, handle, value, withResponse);
+        }
+
+        @Override
+        public int gattNotify(long gatt, int handle, int mode) {
+            return rawGattNotify(gatt, handle, mode);
+        }
+
+        @Override
+        public byte[] gattNext(long gatt, int timeoutMs, int[] meta) {
+            return rawGattNext(gatt, timeoutMs, meta);
+        }
+
+        @Override
+        public int gattPhy(long gatt, int[] phy) {
+            return rawGattPhy(gatt, phy);
+        }
+
+        @Override
+        public void gattClose(long gatt) {
+            rawGattClose(gatt);
+        }
+
+        @Override
+        public long rfcommOpen(long address, String uuid, int channel, boolean secure, int[] hr) {
+            return rawRfcommOpen(address, uuid, channel, secure, hr);
+        }
+
+        @Override
+        public int rfcommConnect(long socket, int[] channel) {
+            return rawRfcommConnect(socket, channel);
+        }
+
+        @Override
+        public int rfcommRead(long socket, byte[] buffer, int offset, int length) {
+            return rawRfcommRead(socket, buffer, offset, length);
+        }
+
+        @Override
+        public int rfcommWrite(long socket, byte[] buffer, int offset, int length) {
+            return rawRfcommWrite(socket, buffer, offset, length);
+        }
+
+        @Override
+        public void rfcommClose(long socket) {
+            rawRfcommClose(socket);
+        }
+
+        @Override
+        public long rfcommListen(String name, String uuid, boolean secure, int[] out) {
+            return rawRfcommListen(name, uuid, secure, out);
+        }
+
+        @Override
+        public long rfcommAccept(long server, int timeoutMs, long[] out) {
+            return rawRfcommAccept(server, timeoutMs, out);
+        }
+
+        @Override
+        public void rfcommServerClose(long server) {
+            rawRfcommServerClose(server);
+        }
+    };
 
     /** Forgets the cached adapter (after turning the radio on or off). */
     public static void invalidate() {
@@ -327,31 +455,167 @@ public final class WindowsBluetooth {
     static native int nativeUnpair(long address, int[] result);
     static native boolean nativeWaitForChange(int timeoutMs);
 
-    public static native long nativeScanStart(boolean active, int[] hr);
-    public static native byte[] nativeScanNext(long scan, int timeoutMs, long[] meta);
-    public static native void nativeScanStop(long scan);
+    static native long rawScanStart(boolean active, int[] hr);
+    static native byte[] rawScanNext(long scan, int timeoutMs, long[] meta);
+    static native void rawScanStop(long scan);
 
-    public static native long nativeGattOpen(long address, int addressType, int[] hr);
-    public static native int nativeGattConnect(long gatt, int timeoutMs, int[] mtu);
-    public static native String[] nativeGattDiscover(long gatt, int[] status);
-    public static native byte[] nativeGattRead(long gatt, int kind, int handle, int[] status);
-    public static native int nativeGattWrite(long gatt, int kind, int handle, byte[] value,
+    // --- what the android.bluetooth classes call ---------------------------------------------
+    //
+    // This process's natives; for the installed device's apps (radioFromSystemServer) the
+    // same calls run in the system server (BluetoothBroker), whose handles they then are.
+
+    public static long nativeScanStart(boolean active, int[] hr) {
+        if (radioFromSystemServer()) return BluetoothBroker.Client.scanStart(active, hr);
+        return rawScanStart(active, hr);
+    }
+
+    public static byte[] nativeScanNext(long scan, int timeoutMs, long[] meta) {
+        if (radioFromSystemServer()) return BluetoothBroker.Client.scanNext(scan, timeoutMs, meta);
+        return rawScanNext(scan, timeoutMs, meta);
+    }
+
+    public static void nativeScanStop(long scan) {
+        if (radioFromSystemServer()) {
+            BluetoothBroker.Client.scanStop(scan);
+        } else {
+            rawScanStop(scan);
+        }
+    }
+
+    public static long nativeGattOpen(long address, int addressType, int[] hr) {
+        if (radioFromSystemServer()) return BluetoothBroker.Client.gattOpen(address, addressType, hr);
+        return rawGattOpen(address, addressType, hr);
+    }
+
+    public static int nativeGattConnect(long gatt, int timeoutMs, int[] mtu) {
+        if (radioFromSystemServer()) return BluetoothBroker.Client.gattConnect(gatt, timeoutMs, mtu);
+        return rawGattConnect(gatt, timeoutMs, mtu);
+    }
+
+    public static String[] nativeGattDiscover(long gatt, int[] status) {
+        if (radioFromSystemServer()) return BluetoothBroker.Client.gattDiscover(gatt, status);
+        return rawGattDiscover(gatt, status);
+    }
+
+    public static byte[] nativeGattRead(long gatt, int kind, int handle, int[] status) {
+        if (radioFromSystemServer()) return BluetoothBroker.Client.gattRead(gatt, kind, handle, status);
+        return rawGattRead(gatt, kind, handle, status);
+    }
+
+    public static int nativeGattWrite(long gatt, int kind, int handle, byte[] value,
+            boolean withResponse) {
+        if (radioFromSystemServer()) {
+            return BluetoothBroker.Client.gattWrite(gatt, kind, handle, value, withResponse);
+        }
+        return rawGattWrite(gatt, kind, handle, value, withResponse);
+    }
+
+    public static int nativeGattNotify(long gatt, int handle, int mode) {
+        if (radioFromSystemServer()) return BluetoothBroker.Client.gattNotify(gatt, handle, mode);
+        return rawGattNotify(gatt, handle, mode);
+    }
+
+    public static int nativeGattMtu(long gatt) {
+        if (radioFromSystemServer()) return BluetoothBroker.Client.gattMtu(gatt);
+        return rawGattMtu(gatt);
+    }
+
+    public static byte[] nativeGattNext(long gatt, int timeoutMs, int[] meta) {
+        if (radioFromSystemServer()) return BluetoothBroker.Client.gattNext(gatt, timeoutMs, meta);
+        return rawGattNext(gatt, timeoutMs, meta);
+    }
+
+    public static int nativeGattPhy(long gatt, int[] phy) {
+        if (radioFromSystemServer()) return BluetoothBroker.Client.gattPhy(gatt, phy);
+        return rawGattPhy(gatt, phy);
+    }
+
+    public static void nativeGattClose(long gatt) {
+        if (radioFromSystemServer()) {
+            BluetoothBroker.Client.gattClose(gatt);
+        } else {
+            rawGattClose(gatt);
+        }
+    }
+
+    public static long nativeRfcommOpen(long address, String uuid, int channel, boolean secure,
+            int[] hr) {
+        if (radioFromSystemServer()) {
+            return BluetoothBroker.Client.rfcommOpen(address, uuid, channel, secure, hr);
+        }
+        return rawRfcommOpen(address, uuid, channel, secure, hr);
+    }
+
+    public static int nativeRfcommConnect(long socket, int[] channel) {
+        if (radioFromSystemServer()) return BluetoothBroker.Client.rfcommConnect(socket, channel);
+        return rawRfcommConnect(socket, channel);
+    }
+
+    public static int nativeRfcommRead(long socket, byte[] buffer, int offset, int length) {
+        if (radioFromSystemServer()) {
+            return BluetoothBroker.Client.rfcommRead(socket, buffer, offset, length);
+        }
+        return rawRfcommRead(socket, buffer, offset, length);
+    }
+
+    public static int nativeRfcommWrite(long socket, byte[] buffer, int offset, int length) {
+        if (radioFromSystemServer()) {
+            return BluetoothBroker.Client.rfcommWrite(socket, buffer, offset, length);
+        }
+        return rawRfcommWrite(socket, buffer, offset, length);
+    }
+
+    public static int nativeRfcommAvailable(long socket) {
+        if (radioFromSystemServer()) return BluetoothBroker.Client.rfcommAvailable(socket);
+        return rawRfcommAvailable(socket);
+    }
+
+    public static void nativeRfcommClose(long socket) {
+        if (radioFromSystemServer()) {
+            BluetoothBroker.Client.rfcommClose(socket);
+        } else {
+            rawRfcommClose(socket);
+        }
+    }
+
+    public static long nativeRfcommListen(String name, String uuid, boolean secure, int[] out) {
+        if (radioFromSystemServer()) return BluetoothBroker.Client.rfcommListen(name, uuid, secure, out);
+        return rawRfcommListen(name, uuid, secure, out);
+    }
+
+    public static long nativeRfcommAccept(long server, int timeoutMs, long[] out) {
+        if (radioFromSystemServer()) return BluetoothBroker.Client.rfcommAccept(server, timeoutMs, out);
+        return rawRfcommAccept(server, timeoutMs, out);
+    }
+
+    public static void nativeRfcommServerClose(long server) {
+        if (radioFromSystemServer()) {
+            BluetoothBroker.Client.rfcommServerClose(server);
+        } else {
+            rawRfcommServerClose(server);
+        }
+    }
+
+    static native long rawGattOpen(long address, int addressType, int[] hr);
+    static native int rawGattConnect(long gatt, int timeoutMs, int[] mtu);
+    static native String[] rawGattDiscover(long gatt, int[] status);
+    static native byte[] rawGattRead(long gatt, int kind, int handle, int[] status);
+    static native int rawGattWrite(long gatt, int kind, int handle, byte[] value,
             boolean withResponse);
-    public static native int nativeGattNotify(long gatt, int handle, int mode);
-    public static native int nativeGattMtu(long gatt);
-    public static native byte[] nativeGattNext(long gatt, int timeoutMs, int[] meta);
-    public static native int nativeGattPhy(long gatt, int[] phy);
-    public static native void nativeGattClose(long gatt);
+    static native int rawGattNotify(long gatt, int handle, int mode);
+    static native int rawGattMtu(long gatt);
+    static native byte[] rawGattNext(long gatt, int timeoutMs, int[] meta);
+    static native int rawGattPhy(long gatt, int[] phy);
+    static native void rawGattClose(long gatt);
 
-    public static native long nativeRfcommOpen(long address, String uuid, int channel,
-            boolean secure, int[] hr);
-    public static native int nativeRfcommConnect(long socket, int[] channel);
-    public static native int nativeRfcommRead(long socket, byte[] buffer, int offset, int length);
-    public static native int nativeRfcommWrite(long socket, byte[] buffer, int offset, int length);
-    public static native int nativeRfcommAvailable(long socket);
-    public static native void nativeRfcommClose(long socket);
-    public static native long nativeRfcommListen(String name, String uuid, boolean secure,
-            int[] out);
-    public static native long nativeRfcommAccept(long server, int timeoutMs, long[] out);
-    public static native void nativeRfcommServerClose(long server);
+    static native long rawRfcommOpen(long address, String uuid, int channel, boolean secure,
+            int[] hr);
+    static native int rawRfcommConnect(long socket, int[] channel);
+    static native int rawRfcommRead(long socket, byte[] buffer, int offset, int length);
+    static native int rawRfcommWrite(long socket, byte[] buffer, int offset, int length);
+    static native int rawRfcommAvailable(long socket);
+    static native void rawRfcommClose(long socket);
+    static native long rawRfcommListen(String name, String uuid, boolean secure, int[] out);
+    static native long rawRfcommAccept(long server, int timeoutMs, long[] out);
+    static native void rawRfcommServerClose(long server);
 }
