@@ -5,9 +5,12 @@
 // (gesher.ico, next to this DLL) until that is drawn.
 //
 // It parses no APK: Explorer loads it in its own process, for every .apk it
-// shows. Gesher records APK files and their icons in
-// %LOCALAPPDATA%\Gesher\data\system\apk-icons.list (AppShell.rememberApkQuietly for
-// the ones it installs, AppShell.apkIcon for any other), a line per file: its
+// shows. Gesher records APK files and their icons in two lists under
+// %LOCALAPPDATA%\Gesher, read in this order: data\system\apk-icons.list
+// (AppShell.rememberApkQuietly, for the ones a device of this desktop installs)
+// and public-shell\desktop\apk-icon-data\system\apk-icons.list (AppShell.apkIcon,
+// for any other: `gesher-app apk-icon` runs with that desktop data directory, so
+// it draws also when a protected device has sealed data). A line per file: its
 // size, its last write time (milliseconds since 1970), the app's .ico and the
 // package, tab-separated, UTF-8. A file is the one recorded when its size and
 // time are; a copy or a move keeps both.
@@ -20,7 +23,8 @@
 // this process, at most kQueued waiting; at most two runs at once in the
 // session (two named mutexes, shared by every process that loads this DLL);
 // not for an empty file or one written in the last seconds (still being
-// written).
+// written). A run, and every process it starts, is in a job of its own: one
+// still running after kRunTimeoutMs is ended, so none is left behind.
 //
 // In-process COM server, apartment threaded: IPersistFile::Load gets the file,
 // IExtractIconW::GetIconLocation names the icon, and the shell extracts it.
@@ -76,13 +80,20 @@ unsigned long long ParseUnsigned(const char*& p, const char* end) {
   return v;
 }
 
-// The .ico recorded for a file of `size` bytes last written at `millis`.
-bool RecordedIcon(unsigned long long size, unsigned long long millis, wchar_t* out, UINT cch) {
+// The lists, under %LOCALAPPDATA%, in the order they are read (see the top).
+const wchar_t* const kApkIconLists[] = {
+    L"\\Gesher\\data\\system\\apk-icons.list",
+    L"\\Gesher\\public-shell\\desktop\\apk-icon-data\\system\\apk-icons.list"};
+
+// The .ico the list `suffix` (one of kApkIconLists) records for a file of `size`
+// bytes last written at `millis`.
+bool RecordedIconIn(const wchar_t* suffix, unsigned long long size, unsigned long long millis,
+                    wchar_t* out, UINT cch) {
   if (cch < 2) return false;
   wchar_t list[MAX_PATH];
   DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", list, MAX_PATH);
-  if (n == 0 || n + 40 >= MAX_PATH) return false;
-  lstrcatW(list, L"\\Gesher\\data\\system\\apk-icons.list");
+  if (n == 0 || n + static_cast<DWORD>(lstrlenW(suffix)) >= MAX_PATH) return false;
+  lstrcatW(list, suffix);
   HANDLE f = CreateFileW(list, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                          nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
   if (f == INVALID_HANDLE_VALUE) return false;
@@ -122,6 +133,14 @@ bool RecordedIcon(unsigned long long size, unsigned long long millis, wchar_t* o
   }
   CloseHandle(f);
   return found;
+}
+
+// The .ico recorded for a file of `size` bytes last written at `millis`, in either list.
+bool RecordedIcon(unsigned long long size, unsigned long long millis, wchar_t* out, UINT cch) {
+  for (const wchar_t* suffix : kApkIconLists) {
+    if (RecordedIconIn(suffix, size, millis, out, cch)) return true;
+  }
+  return false;
 }
 
 // --- drawing a missing icon in the background ----------------------------------
@@ -270,18 +289,42 @@ void DrawIcon(const IconRequest& r) {
     si.hStdOutput = nullptr;
     si.hStdError = nullptr;
     PROCESS_INFORMATION pi = {};
+    // The run and what it starts (gesher-app, PowerShell, the runtime): ended
+    // together when the run outlives kRunTimeoutMs, or when this job's last
+    // handle closes with one of them still there.
+    HANDLE job = CreateJobObjectW(nullptr, nullptr);
+    if (job != nullptr) {
+      JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits = {};
+      limits.BasicLimitInformation.LimitFlags =
+          JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+      if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits,
+                                   sizeof(limits))) {
+        CloseHandle(job);
+        job = nullptr;
+      }
+    }
     if (CreateProcessW(exe, command, nullptr, nullptr, FALSE,
-                       CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS, nullptr, dir, &si, &pi)) {
+                       CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS | CREATE_SUSPENDED,
+                       nullptr, dir, &si, &pi)) {
+      if (job != nullptr && !AssignProcessToJobObject(job, pi.hProcess)) {
+        CloseHandle(job);
+        job = nullptr;
+      }
+      ResumeThread(pi.hThread);
       CloseHandle(pi.hThread);
       DWORD code = 1;
-      if (WaitForSingleObject(pi.hProcess, kRunTimeoutMs) == WAIT_OBJECT_0 &&
-          GetExitCodeProcess(pi.hProcess, &code) && code == 0) {
+      if (WaitForSingleObject(pi.hProcess, kRunTimeoutMs) != WAIT_OBJECT_0) {
+        // Hung: not left behind for the next file's run.
+        if (job != nullptr) TerminateJobObject(job, 1);
+        else TerminateProcess(pi.hProcess, 1);
+      } else if (GetExitCodeProcess(pi.hProcess, &code) && code == 0) {
         // The command tells the shell too; this notice cannot be lost with the
         // process that sent it.
         NotifyShell(r.path);
       }
       CloseHandle(pi.hProcess);
     }
+    if (job != nullptr) CloseHandle(job);
   }
   if (slot != nullptr) ReleaseMutex(slot);
   CloseHandle(slots[0]);

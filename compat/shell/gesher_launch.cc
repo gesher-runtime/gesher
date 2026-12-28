@@ -23,6 +23,10 @@
 // gesher-app.ps1 ends (with an error), or after two minutes. Closing it (its X)
 // cancels the launch and ends its processes. GESHER_SPLASH=0 turns it off.
 //
+// `apk-icon` without standard handles (what gesher_shellext.dll runs in the
+// background, hidden) shows no message box: its failure is a line of the
+// profile's logs\apk-icons.log, and it exits with the failing exit code.
+//
 // Its exit code is gesher-app.ps1's. Standard handles it was given (a redirected
 // output, as CI reads it) are passed on, and then the launch waits, as on a
 // console, until the app's process ends (its output streamed). Without them (a
@@ -480,21 +484,10 @@ std::wstring AppUserModelId(const std::wstring& package) {
   return id;
 }
 
-// The .ico and package apk-icons.list records for the APK file (its size and
-// last write time, as gesher_shellext.cc looks it up); package "-" is unknown.
-bool ApkRecord(const std::wstring& data, const std::wstring& apk, std::wstring* icon,
-               std::wstring* package) {
-  WIN32_FILE_ATTRIBUTE_DATA attributes;
-  if (!GetFileAttributesExW(apk.c_str(), GetFileExInfoStandard, &attributes)) return false;
-  unsigned long long size =
-      (static_cast<unsigned long long>(attributes.nFileSizeHigh) << 32) | attributes.nFileSizeLow;
-  unsigned long long ft = (static_cast<unsigned long long>(attributes.ftLastWriteTime.dwHighDateTime) << 32) |
-                          attributes.ftLastWriteTime.dwLowDateTime;
-  // FILETIME (100 ns since 1601) as java.io.File.lastModified's milliseconds.
-  unsigned long long millis = ft >= 116444736000000000ULL ? (ft - 116444736000000000ULL) / 10000ULL : 0;
-  std::string text;
-  if (!ReadBytes(data + L"\\system\\apk-icons.list", &text)) return false;
-  const std::string want = std::to_string(size) + "\t" + std::to_string(millis) + "\t";
+// The .ico and package of the line of an apk-icons.list's `text` that starts with
+// `want` (the file's size and time, each followed by a tab).
+bool ApkRecordIn(const std::string& text, const std::string& want, std::wstring* icon,
+                 std::wstring* package) {
   size_t p = 0;
   while (p < text.size()) {
     size_t end = text.find('\n', p);
@@ -509,6 +502,30 @@ bool ApkRecord(const std::wstring& data, const std::wstring& apk, std::wstring* 
     std::wstring name = tab == std::string::npos ? std::wstring() : Widen(rest.substr(tab + 1));
     *package = name == L"-" ? std::wstring() : name;
     return true;
+  }
+  return false;
+}
+
+// The .ico and package apk-icons.list records for the APK file (its size and
+// last write time, as gesher_shellext.cc looks it up, in the same two lists:
+// the device's under `data`, then the one `apk-icon` keeps beside it under
+// public-shell\desktop\apk-icon-data); package "-" is unknown.
+bool ApkRecord(const std::wstring& data, const std::wstring& apk, std::wstring* icon,
+               std::wstring* package) {
+  WIN32_FILE_ATTRIBUTE_DATA attributes;
+  if (!GetFileAttributesExW(apk.c_str(), GetFileExInfoStandard, &attributes)) return false;
+  unsigned long long size =
+      (static_cast<unsigned long long>(attributes.nFileSizeHigh) << 32) | attributes.nFileSizeLow;
+  unsigned long long ft = (static_cast<unsigned long long>(attributes.ftLastWriteTime.dwHighDateTime) << 32) |
+                          attributes.ftLastWriteTime.dwLowDateTime;
+  // FILETIME (100 ns since 1601) as java.io.File.lastModified's milliseconds.
+  unsigned long long millis = ft >= 116444736000000000ULL ? (ft - 116444736000000000ULL) / 10000ULL : 0;
+  const std::string want = std::to_string(size) + "\t" + std::to_string(millis) + "\t";
+  for (const std::wstring& list : {data + L"\\system\\apk-icons.list",
+                                   Directory(data.c_str()) +
+                                       L"\\public-shell\\desktop\\apk-icon-data\\system\\apk-icons.list"}) {
+    std::string text;
+    if (ReadBytes(list, &text) && ApkRecordIn(text, want, icon, package)) return true;
   }
   return false;
 }
@@ -1106,9 +1123,12 @@ bool StartChild(const Runner& runner, const std::wstring& arguments, bool error_
 
 // Runs `launch ...` or another command of gesher-app.ps1 as Explorer starts it:
 // the splash while the app starts (`args` are the arguments as the splash reads
-// them), then waits for the script and shows its failure. Returns its exit code.
+// them), then waits for the script and shows its failure, or, with `failure`,
+// leaves that text there instead (nobody is there to answer a message box).
+// Returns its exit code.
 int RunLaunch(const Runner& runner, const std::wstring& arguments,
-              const std::vector<std::wstring>& args, bool detached, bool error_file) {
+              const std::vector<std::wstring>& args, bool detached, bool error_file,
+              std::wstring* failure = nullptr) {
   Child child;
   if (!StartChild(runner, arguments, error_file, true, &child)) {
     EndHandover();
@@ -1142,10 +1162,54 @@ int RunLaunch(const Runner& runner, const std::wstring& arguments,
   GetExitCodeProcess(child.pi.hProcess, &code);
   CloseHandle(child.pi.hProcess);
   if (!child.error_file.empty()) {
-    std::wstring failure = TakeErrorText(child.error_file);
-    if (code != 0) ShowLaunchFailure(failure);
+    std::wstring reason = TakeErrorText(child.error_file);
+    if (code != 0) {
+      if (failure != nullptr) *failure = reason;
+      else ShowLaunchFailure(reason);
+    }
   }
   return static_cast<int>(code);
+}
+
+// `apk-icon`'s failure, as a line of the profile's apk-icons.log (where
+// AppShell.apkIcon logs each file it draws), the file emptied first past 256 KiB
+// as AppShell does. Only a log: nothing is shown, and a failure to write is ignored.
+void LogApkIconFailure(const std::wstring& here, const std::vector<std::wstring>& args, int code,
+                       const std::wstring& reason) {
+  const std::wstring data = GetDataDirectory(here);
+  if (data.empty()) return;
+  const std::wstring logs = Directory(data.c_str()) + L"\\logs";
+  CreateDirectoryW(logs.c_str(), nullptr);
+  const std::wstring path = logs + L"\\apk-icons.log";
+  WIN32_FILE_ATTRIBUTE_DATA attributes;
+  const bool large = GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &attributes) &&
+                     (attributes.nFileSizeHigh != 0 || attributes.nFileSizeLow > 256 * 1024);
+  HANDLE f = CreateFileW(path.c_str(), large ? GENERIC_WRITE : FILE_APPEND_DATA,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                         large ? CREATE_ALWAYS : OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (f == INVALID_HANDLE_VALUE) return;
+  SYSTEMTIME now;
+  GetLocalTime(&now);
+  wchar_t stamp[32];
+  swprintf(stamp, 32, L"%04u-%02u-%02u %02u:%02u:%02u", unsigned{now.wYear}, unsigned{now.wMonth},
+           unsigned{now.wDay}, unsigned{now.wHour}, unsigned{now.wMinute}, unsigned{now.wSecond});
+  std::wstring line = std::wstring(stamp) + L" apk-icon: " + (args.size() > 1 ? args[1] : L"") +
+                      L": not drawn (exit code " + std::to_wstring(code) + L")";
+  if (!reason.empty()) line += L": " + reason;
+  for (wchar_t& c : line) {
+    if (c == L'\r' || c == L'\n') c = L' ';
+  }
+  line += L"\n";
+  const int bytes = WideCharToMultiByte(CP_UTF8, 0, line.data(), static_cast<int>(line.size()), nullptr, 0,
+                                        nullptr, nullptr);
+  if (bytes > 0) {
+    std::string utf8(static_cast<size_t>(bytes), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, line.data(), static_cast<int>(line.size()), utf8.data(), bytes, nullptr,
+                        nullptr);
+    DWORD written = 0;
+    WriteFile(f, utf8.data(), static_cast<DWORD>(utf8.size()), &written, nullptr);
+  }
+  CloseHandle(f);
 }
 
 // --- the bare-file flow: confirmation before installing (see the top) -------------
@@ -1874,6 +1938,16 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     if (!StartChild(runner, command_args, false, false, &child)) return 1;
     CloseHandle(child.pi.hProcess);
     return 0;
+  }
+  // `apk-icon` is what the .apk icon handler (gesher_shellext.dll) runs in the
+  // background, hidden, for files Explorer shows: nobody is there to answer a
+  // message box, and a hidden one would keep this process (and the handler's run
+  // slot) waiting for good. Its failure goes to apk-icons.log, and it ends.
+  if (!runner.inherit && !args.empty() && Lower(args[0]) == L"apk-icon") {
+    std::wstring failure;
+    const int code = RunLaunch(runner, command_args, args, detached, true, &failure);
+    if (code != 0) LogApkIconFailure(here, args, code, failure);
+    return code;
   }
   // Nobody reads the output: a failure is shown in a message box (ShowLaunchFailure).
   return RunLaunch(runner, command_args, args, detached, !control_panel);

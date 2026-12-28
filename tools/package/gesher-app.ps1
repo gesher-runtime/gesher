@@ -272,9 +272,17 @@ function UserPath([string] $p) {
 # Explorer inspects the snapshot on the desktop before the native launcher
 # queries installed versions from the private device. Its ART and property
 # bootstrap cannot write to the profile's sealed data directory after migration.
+# Explorer's .apk icon handler draws icons on the desktop too: apk-icon keeps its
+# drawn icons and their apk-icons.list in a desktop directory of its own (the
+# handler reads them there), and its apk-icons.log in the profile's logs.
 $dataDirectory = 'data'
 if ($command -eq 'apk-info') {
   $dataDirectory = 'public-shell/desktop/apk-info-data'
+} elseif ($command -eq 'apk-icon') {
+  $dataDirectory = 'public-shell/desktop/apk-icon-data'
+  if (-not $env:GESHER_LOGS) { $env:GESHER_LOGS = NoDrive "$root/logs" }
+}
+if ($command -in 'apk-info', 'apk-icon') {
   $env:GESHER_PROPERTY_ROOT = $null
   $env:GESHER_PROPERTY_ROOT_SESSION = $null
 }

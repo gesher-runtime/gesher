@@ -37,12 +37,16 @@ background through `gesher-launch.exe`, for an APK it has no icon of: the
 app's launcher icon is drawn as for its Start menu shortcut (`AppIcon`, the
 framework's drawables, adaptive icons included) without installing the app or
 starting the device, written to
-`%LOCALAPPDATA%\Gesher\data\system\apk-icons\<size>-<time>.ico`, recorded in
-`apk-icons.list` (a file that is no APK, or has no drawable icon, is recorded
+`%LOCALAPPDATA%\Gesher\public-shell\desktop\apk-icon-data\system\apk-icons\<size>-<time>.ico`
+(`gesher-app.ps1` gives `apk-icon` that desktop `ANDROID_DATA`, so it works while
+a protected device keeps the profile's `data` sealed), recorded in the
+`apk-icons.list` beside it (a file that is no APK, or has no drawable icon, is recorded
 with `gesher.ico`, so it is not tried again until it changes; so is
 framework-res.apk, the platform package `android`, which is no app), and the shell
 is told the file changed. Each run appends a line to
-`%LOCALAPPDATA%\Gesher\logs\apk-icons.log`.
+`%LOCALAPPDATA%\Gesher\logs\apk-icons.log` (`GESHER_LOGS`); a run that fails
+before it reads the file is logged there by `gesher-launch`, which shows no
+dialog for it.
 
 ## Where it runs from
 

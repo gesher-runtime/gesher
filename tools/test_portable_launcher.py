@@ -33,8 +33,10 @@ def main() -> None:
     if 'std::wstring PackageShellDirectory(' in production:
         signatures.append('std::wstring PackageShellDirectory(')
     signatures += ['bool IsCommand(', 'std::wstring Widen(', 'int HexDigit(', 'size_t Unescape(',
-                   'std::wstring PropertiesValue(', 'std::wstring AppUserModelId(',
-                   'bool ApkRecord(', 'std::wstring GesherIcon(', 'bool SplashFor(',
+                   'std::wstring PropertiesValue(', 'std::wstring AppUserModelId(']
+    if 'bool ApkRecordIn(' in production:
+        signatures.append('bool ApkRecordIn(')
+    signatures += ['bool ApkRecord(', 'std::wstring GesherIcon(', 'bool SplashFor(',
                    'bool DesktopLinkRecorded(']
     exact = method(production, 'const wchar_t* const kCommands[] =') + ';\n'
     exact += '\n'.join(method(production, signature) for signature in signatures)

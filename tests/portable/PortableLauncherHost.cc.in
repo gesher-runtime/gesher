@@ -204,6 +204,17 @@ static void apk_presentation() {
   expect_splash(kInstalled, L"ui app", cache_icon, "unknown APK retains file label and cached icon", {L"launch", apk}, L"");
   file(index, "18\t1000\tC:\\icon.ico\tcom.gesher.uiapp\n");
   expect_splash(kInstalled, L"ui app", kInstalled + L"\\gesher.ico", "mismatched APK index is ignored", {L"launch", apk}, L"");
+  // `apk-icon` keeps its own list in the profile's desktop data, readable when
+  // a protected device has sealed the profile's data (issue 990).
+  const auto drawn = kProfile + L"\\public-shell\\desktop\\apk-icon-data\\system\\apk-icons.list";
+  attributes.erase(index); contents.erase(index);
+  file(drawn, "17\t1000\tC:\\icon.ico\tcom.gesher.uiapp\n");
+  expect_splash(kInstalled, L"Gesher UI", published + L"\\icon.ico", "known APK from apk-icon's desktop list", {L"launch", apk});
+  file(index, "18\t1000\tC:\\icon.ico\t-\n");
+  expect_splash(kInstalled, L"Gesher UI", published + L"\\icon.ico", "a device list without the file falls back to apk-icon's list", {L"launch", apk});
+  file(drawn, "17\t1000\tC:\\icon.ico\t-\n");
+  attributes.erase(published + L"\\metadata.properties"); contents.erase(published + L"\\metadata.properties");
+  expect_splash(kInstalled, L"ui app", cache_icon, "unknown APK keeps apk-icon's drawn icon", {L"launch", apk}, L"");
 }
 static void desktop_receipts() {
   reset();
