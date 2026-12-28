@@ -576,6 +576,11 @@ The Control Center reads and writes them with
 `gesher-app special-access PACKAGE [OP allow|deny]`, a `gesher` service transaction that
 only the host shell may call (an attached app is refused). The device checks the package,
 the op and eligibility, and the dialog reads and changes switches in the background.
+On the protected runtime the read is a fixed, read-only operator command (operation 19)
+that returns its rows to the Control Center without administrator approval (issue #992:
+Aurora Store's Install unknown apps request showed App info without its switch). A change
+is still an elevated command; when the elevated run returns only a successful exit code,
+the Control Center reads the switches once more to show the device's answer.
 
 A per-app Settings visit pauses the originating activity while the Control Center covers it.
 A `startActivityForResult` answers on close. Install unknown apps returns `RESULT_OK` when the

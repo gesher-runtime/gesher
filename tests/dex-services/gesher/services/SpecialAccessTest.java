@@ -460,6 +460,10 @@ public final class SpecialAccessTest {
             // Launcher special-access: exit codes and the protocol rows on standard output.
             Method launcher = Class.forName("com.gesher.app.Launcher").getDeclaredMethod("specialAccess",
                     type("GesherService$Client"), List.class, java.io.PrintStream.class);
+            // The protected device's read-only operator command (operation 19) calls it from
+            // com.gesher.server.PrivateDeviceOperator.
+            check(java.lang.reflect.Modifier.isPublic(launcher.getModifiers()),
+                    "the private operator can call the launcher's special-access rows");
             launcher.setAccessible(true);
             java.io.ByteArrayOutputStream printed = new java.io.ByteArrayOutputStream();
             java.io.PrintStream out = new java.io.PrintStream(printed, true, "UTF-8");

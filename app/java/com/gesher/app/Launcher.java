@@ -684,7 +684,7 @@ public final class Launcher {
      * The device's part of {@code special-access}: 0 and the rows; 1 when the device refuses
      * the request (its message logged); 4 when the running device predates the command.
      */
-    static int specialAccess(GesherService.Client gesher, List<String> args,
+    public static int specialAccess(GesherService.Client gesher, List<String> args,
             java.io.PrintStream out) throws Exception {
         String[] rows;
         try {

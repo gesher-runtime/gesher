@@ -264,6 +264,13 @@ public final class PrivateDeviceOperator {
                     result = com.gesher.app.ViewTargets.run(packages(), args.get(0), System.out);
                     break;
                 }
+                case 19: {
+                    if (args.size() != 1) throw new IllegalArgumentException("Expected one special access package");
+                    // Read-only: the same rows as Launcher.specialAccess (App info's switches);
+                    // a change (OP allow|deny) stays an elevated command.
+                    result = com.gesher.app.Launcher.specialAccess(service, List.of(packageName(args.get(0))), System.out);
+                    break;
+                }
                 default: throw new IllegalArgumentException("Unknown private command");
             }
         } catch (Throwable failure) {
