@@ -1944,6 +1944,10 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
   // message box, and a hidden one would keep this process (and the handler's run
   // slot) waiting for good. Its failure goes to apk-icons.log, and it ends.
   if (!runner.inherit && !args.empty() && Lower(args[0]) == L"apk-icon") {
+    // A crash under it must not raise a hidden Windows error box either; the
+    // processes it starts inherit this mode.
+    SetErrorMode(GetErrorMode() | SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX |
+                 SEM_NOOPENFILEERRORBOX);
     std::wstring failure;
     const int code = RunLaunch(runner, command_args, args, detached, true, &failure);
     if (code != 0) LogApkIconFailure(here, args, code, failure);
