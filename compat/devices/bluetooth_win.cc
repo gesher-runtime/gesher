@@ -980,6 +980,7 @@ struct AdapterCache {
   IRadio* radio = nullptr;
   EventRegistrationToken radioToken{};
   bool radioWatched = false;
+  bool radioAsked = false;  // whether `radio` was asked for with `adapter`
   ULONGLONG fetchedAt = 0;
   HRESULT hr = S_OK;
 };
@@ -989,14 +990,23 @@ AdapterCache& Cache() {
   return *cache;
 }
 
-// Takes the default adapter and its radio again when the cached ones are older
-// than a few seconds (a USB radio can come and go). Holds cache.mu.
-void RefreshAdapterLocked(AdapterCache& cache) {
+// Takes the default adapter again when the cached one is older than a few seconds
+// (a USB radio can come and go), and with `withRadio` its radio too
+// (Windows.Devices.Radios, through BluetoothAdapter.GetRadioAsync). The installed
+// device's system server never asks for the radio: its AppContainer may not
+// activate the radio's broker, which Windows refused and logged (DCOM event
+// 10016) at every look (#991), and the media host reads the radio for it.
+// Holds cache.mu.
+void RefreshAdapterLocked(AdapterCache& cache, bool withRadio) {
   ULONGLONG now = GetTickCount64();
-  if (cache.adapter != nullptr && now - cache.fetchedAt < 5000) return;
+  if (cache.adapter != nullptr && now - cache.fetchedAt < 5000 &&
+      (cache.radioAsked || !withRadio)) {
+    return;
+  }
   if (cache.adapter == nullptr && cache.fetchedAt != 0 && now - cache.fetchedAt < 2000) return;
   if (cache.radio != nullptr) cache.radio->remove_StateChanged(cache.radioToken);
   cache.radioWatched = false;
+  cache.radioAsked = false;
   Release(cache.radio);
   Release(cache.adapter);
   cache.fetchedAt = now;
@@ -1014,6 +1024,9 @@ void RefreshAdapterLocked(AdapterCache& cache) {
     return;
   }
   cache.adapter = adapter;
+  cache.hr = S_OK;
+  if (!withRadio) return;
+  cache.radioAsked = true;
   IAsyncOperation<IRadio*>* radioOp = nullptr;
   if (SUCCEEDED(adapter->GetRadioAsync(&radioOp))) {
     IRadio* radio = nullptr;
@@ -1025,7 +1038,6 @@ void RefreshAdapterLocked(AdapterCache& cache) {
       handler->Release();
     }
   }
-  cache.hr = S_OK;
 }
 
 std::string ComputerName() {
@@ -1085,8 +1097,10 @@ bool ClassicRadioOn() {
 }
 
 // The radio's state from the cached adapter (present): its Radio object's
-// State, or without one (Windows.Devices.Radios unavailable or denied)
-// BluetoothApis, which lists a local radio only while it is on. Holds cache.mu.
+// State, or without one (Windows.Devices.Radios unavailable or denied, or not
+// asked for: the installed device's system server when the host cannot be
+// asked) BluetoothApis, which lists a local radio only while it is on. Holds
+// cache.mu.
 void RadioStateLocked(AdapterCache& cache, radio_broker::State* s) {
   s->present = true;
   s->hr = S_OK;
@@ -2153,8 +2167,15 @@ class Windows final : public Backend {
     Adapter a;
     a.via = "Windows.Devices.Bluetooth";
     AdapterCache& cache = Cache();
+#ifdef GESHER_BLUETOOTH_RADIO_BROKER_CLIENT
+    const bool brokered = radio_broker::Brokered();
+#else
+    const bool brokered = false;
+#endif
     std::unique_lock<std::mutex> lock(cache.mu);
-    RefreshAdapterLocked(cache);
+    // The installed device's system server takes the radio from the host (below),
+    // never from Windows.Devices.Radios here (#991).
+    RefreshAdapterLocked(cache, !brokered);
     a.hr = cache.hr;
     if (cache.adapter == nullptr) return a;
     a.present = true;
@@ -2186,7 +2207,7 @@ class Windows final : public Backend {
     // The installed device's system server may neither read nor switch the radio:
     // the desktop-user media host reads it. The adapter's other properties are
     // still this process's. The cache is not held while the host answers.
-    if (radio_broker::Brokered()) {
+    if (brokered) {
       lock.unlock();
       radio_broker::State s;
       HRESULT failure = S_OK;
@@ -2203,7 +2224,8 @@ class Windows final : public Backend {
       a.via += "; gesher-media-host failed (" + HresultText(failure) + "), here: ";
       radio_broker::State here;
       lock.lock();
-      RefreshAdapterLocked(cache);
+      // Still without the radio: the state comes from BluetoothApis (RadioStateLocked).
+      RefreshAdapterLocked(cache, false);
       if (cache.adapter == nullptr) {
         a.via += "no adapter";
         return a;
@@ -2745,7 +2767,7 @@ radio_broker::State ReadLocalRadio() {
   radio_broker::State s;
   AdapterCache& cache = Cache();
   std::lock_guard<std::mutex> lock(cache.mu);
-  RefreshAdapterLocked(cache);
+  RefreshAdapterLocked(cache, true);
   if (cache.adapter == nullptr) {
     s.hr = FAILED(cache.hr) ? cache.hr : HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED);
     return s;
@@ -2775,7 +2797,7 @@ radio_broker::Switch SwitchLocalRadio(bool on) {
   {
     AdapterCache& cache = Cache();
     std::lock_guard<std::mutex> lock(cache.mu);
-    RefreshAdapterLocked(cache);
+    RefreshAdapterLocked(cache, true);
     if (cache.radio == nullptr) {
       s.hr = HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED);
       return s;

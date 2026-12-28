@@ -48,13 +48,18 @@ Design: [0085](decisions/0085-bluetooth-host-radio.md). Tests:
   runs the backend's own calls (`ReadLocalRadio`, `SwitchLocalRadio`) as the desktop
   user and checks every request and its own answers strictly; the system server checks
   each reply again. Every Android permission check, the API 33 rule and the user's
-  consent stay in `BluetoothManagerService` and `BluetoothRequests`. The connection
-  opens on first use and is kept while the service polls; the host ends after 30 s
-  without a request. A state query is sent again once, on a new connection, only when
+  consent stay in `BluetoothManagerService` and `BluetoothRequests`. The system server
+  never asks Windows.Devices.Radios for the radio itself, not even through
+  `BluetoothAdapter.GetRadioAsync` when it reads the adapter: its AppContainer may not
+  activate the radio's broker (`PerAppRuntimeBroker`), and Windows logged each refusal
+  as DCOM event 10016 in the System log, about every 10 s while the watch polled (#991).
+  The connection opens on first use and is kept while the service polls; the host ends
+  after 30 s without a request. A state query is sent again once, on a new connection, only when
   the kept one turned out dead; a timeout or a malformed answer is not retried, and a
   switch never is. When the host cannot be asked, a state read falls back to the system
-  server's own reading (which sees the radio off), and a switch's log line says that the
-  host could not be reached, did not answer in time or gave no valid answer. In the
+  server's own reading through BluetoothApis (a local radio is listed only while it is
+  on; from the AppContainer it may see none, and so the radio off), and a switch's log
+  line says that the host could not be reached, did not answer in time or gave no valid answer. In the
   system server the adapter's other properties, its paired devices and classic inquiry
   (discovery) are still its own calls.
 - **Apps on the installed device**: an isolated app's AppContainer has no `bluetooth`
@@ -252,7 +257,8 @@ Design: [0085](decisions/0085-bluetooth-host-radio.md). Tests:
 - **Profiles**: `getProfileProxy` gives BluetoothA2dp and BluetoothHeadset proxies listing
   the paired devices Windows has connected that offer an A2DP sink / hands-free service.
 - **Broadcasts** (BluetoothManagerService, from the first app call on): the watch looks at
-  Windows when Windows announces a change (Radio.StateChanged, the paired devices'
+  Windows when Windows announces a change (Radio.StateChanged where the process reads the
+  radio itself, not the installed device's system server; the paired devices'
   ConnectionStatusChanged, a pairing made here) and at least every 10 s (pairings made in
   Settings):
   ACTION_STATE_CHANGED (TURNING_ON/ON, TURNING_OFF/OFF), ACL_CONNECTED/DISCONNECTED,
@@ -358,8 +364,13 @@ application class.
   the radio, but only by hand: its target `bluetooth_radio_broker_windows_test` is
   EXCLUDE_FROM_ALL, and CI neither builds nor runs it;
   `tests/native/desktop_media_host_test.cc` checks that the host does nothing before
-  binderd's live answer. The end-to-end path (binderd, the authority's launch, the
-  AppContainer system server and a real radio) still needs a PC with a radio.
+  binderd's live answer. `tools/test_bluetooth_adapter_contracts.py` (ci.yml,
+  `--sanitize`) runs the backend's production adapter reading (`RefreshAdapterLocked`,
+  `GetAdapter` with the broker's client, `ReadLocalRadio`) over COM stand-ins: the
+  system server never asks Windows.Devices.Radios for the radio, with the host or
+  without it (then BluetoothApis), while other processes still read and watch it
+  (#991). The end-to-end path (binderd, the authority's launch, the AppContainer system
+  server and a real radio) still needs a PC with a radio.
 - Built and run by ci.yml's tests: BluetoothHostTest (61-bluetooth.ps1), which also
   checks `gesher.bluetooth`'s `STATE` and `BONDED` answers that the installed device's
   apps use (`BONDED` before the watch's first look, and as each OFF/ON broadcast is

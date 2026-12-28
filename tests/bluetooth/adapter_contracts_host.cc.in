@@ -1,0 +1,391 @@
+// Windows/COM stand-ins for the Windows backend's adapter reading (bluetooth_win.cc's
+// AdapterCache, RefreshAdapterLocked, RadioStateLocked, GetAdapter and ReadLocalRadio,
+// extracted unchanged by tools/test_bluetooth_adapter_contracts.py). No radio is used.
+//
+// The installed device's system server (radio_broker::Brokered()) runs in an
+// AppContainer whose activation of the radio's broker Windows refuses and logs as DCOM
+// event 10016 (#991). It must never ask Windows.Devices.Radios for the radio itself
+// (BluetoothAdapter.GetRadioAsync or Radio's factory): the radio's state comes from the
+// media host, or from BluetoothApis when the host cannot be asked.
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <functional>
+#include <map>
+#include <memory>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <cwchar>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+using HRESULT = int32_t;
+using ULONG = uint32_t;
+using UINT32 = uint32_t;
+using UINT64 = uint64_t;
+using UINT16 = uint16_t;
+using INT16 = int16_t;
+using BYTE = uint8_t;
+using DWORD = uint32_t;
+using ULONGLONG = uint64_t;
+#define STDMETHODCALLTYPE
+struct GUID { uint32_t Data1; uint16_t Data2, Data3; uint8_t Data4[8]; };
+using IID = GUID;
+using REFIID = const IID&;
+bool operator==(const GUID& a, const GUID& b) { return std::memcmp(&a, &b, sizeof(a)) == 0; }
+constexpr IID IID_IUnknown{};
+constexpr HRESULT S_OK = 0, E_FAIL = -1, E_POINTER = -2, E_NOINTERFACE = -3,
+                  E_ABORT = -4, E_NOTIMPL = -5, E_INVALIDARG = -6,
+                  E_ACCESSDENIED = static_cast<HRESULT>(0x80070005u);
+constexpr int ERROR_TIMEOUT = 1460, ERROR_DEVICE_NOT_CONNECTED = 1167,
+              ERROR_PIPE_NOT_CONNECTED = 233;
+bool SUCCEEDED(HRESULT hr) { return hr >= 0; }
+bool FAILED(HRESULT hr) { return hr < 0; }
+HRESULT HRESULT_FROM_WIN32(int error) { return error == 0 ? 0 : -error; }
+// A clock the checks move: the adapter cache's age decides when Windows is asked again.
+std::atomic<ULONGLONG> fakeNow{1000000};
+ULONGLONG GetTickCount64() { return fakeNow.load(); }
+void Sleep(DWORD) { std::this_thread::yield(); }
+struct IUnknown {
+  virtual HRESULT QueryInterface(REFIID, void**) = 0;
+  virtual ULONG AddRef() = 0;
+  virtual ULONG Release() = 0;
+};
+
+namespace gesher::devices::winrt {
+using HSTRING = void*;
+@WINRT_API@
+const IID IID_IAsyncInfo{1, 0, 0, {}};
+const IID IID_IClosable{2, 0, 0, {}};
+template <typename T> void Release(T*& p) { if (p) { p->Release(); p = nullptr; } }
+HRESULT EnsureApartment() { return S_OK; }
+HRESULT GetActivationFactory(const wchar_t*, const IID&, void**);
+std::wstring StringOf(HSTRING) { return {}; }
+void DeleteString(HSTRING) {}
+HRESULT Wait(IUnknown* object, int64_t) {
+  IAsyncInfo* info = nullptr;
+  HRESULT hr = object->QueryInterface(IID_IAsyncInfo, reinterpret_cast<void**>(&info));
+  if (FAILED(hr)) return hr;
+  int state = 0;
+  hr = info->get_Status(&state);  // the stand-ins' operations have always completed
+  if (SUCCEEDED(hr)) hr = state == 1 ? S_OK : E_ABORT;
+  info->Release();
+  return hr;
+}
+}  // namespace gesher::devices::winrt
+
+#include "brokered_bluetooth_radio_wire.h"
+
+namespace gesher::devices::bluetooth {
+@BLUETOOTH_API@
+std::string Utf8(const std::wstring&) { return {}; }
+
+// The system server's client of the media host, as the checks set it.
+namespace radio_broker {
+bool brokered = false;
+bool hostAnswers = true;
+State hostState;
+int hostAsked = 0;
+bool Brokered() { return brokered; }
+bool QueryState(State* out, HRESULT* failure) {
+  ++hostAsked;
+  if (!hostAnswers) {
+    *failure = HRESULT_FROM_WIN32(ERROR_PIPE_NOT_CONNECTED);
+    return false;
+  }
+  *out = hostState;
+  return true;
+}
+}  // namespace radio_broker
+
+radio_broker::State ReadLocalRadio();  // extracted below the checks, as in the source
+
+namespace {
+using winrt::HSTRING;
+using winrt::IAsyncOperation;
+using winrt::IInspectable;
+using winrt::IReference;
+using winrt::Release;
+@ABI@
+@HELPERS@
+
+struct ChangeSignal {
+  int signals = 0;
+  void Signal() { ++signals; }
+};
+ChangeSignal& Changes() {
+  static ChangeSignal signal;
+  return signal;
+}
+
+@ADAPTER@
+std::string ComputerName() { return "PC"; }
+
+// BluetoothApis' radio listing, as the checks set it.
+bool classicOn = false;
+int classicAsked = 0;
+bool ClassicRadioOn() {
+  ++classicAsked;
+  return classicOn;
+}
+
+@RADIO_STATE@
+
+struct GetAdapterHost {
+@GET_ADAPTER@
+};
+
+int failures = 0;
+void Check(bool result, const char* text) {
+  std::printf("bluetooth-adapter: %s %s\n", result ? "PASS" : "FAIL", text);
+  if (!result) ++failures;
+}
+
+#define FAKE_INSPECTABLE \
+  std::atomic<ULONG> refs{1}; \
+  ULONG AddRef() override { return ++refs; } \
+  ULONG Release() override { return --refs; } \
+  HRESULT GetIids(ULONG*, IID**) override { return E_NOTIMPL; } \
+  HRESULT GetRuntimeClassName(HSTRING*) override { return E_NOTIMPL; } \
+  HRESULT GetTrustLevel(int*) override { return E_NOTIMPL; }
+
+// An operation that has completed with `result`; deleted with its last reference, so
+// that --sanitize also finds an operation the production code never released.
+template <typename T>
+class Done final : public IAsyncOperation<T>, public winrt::IAsyncInfo {
+ public:
+  explicit Done(T value) : result(value) {}
+  std::atomic<ULONG> refs{1};
+  ULONG AddRef() override { return ++refs; }
+  ULONG Release() override {
+    ULONG left = --refs;
+    if (left == 0) delete this;
+    return left;
+  }
+  HRESULT GetIids(ULONG*, IID**) override { return E_NOTIMPL; }
+  HRESULT GetRuntimeClassName(HSTRING*) override { return E_NOTIMPL; }
+  HRESULT GetTrustLevel(int*) override { return E_NOTIMPL; }
+  T result;
+  HRESULT QueryInterface(REFIID iid, void** out) override {
+    *out = nullptr;
+    if (iid == winrt::IID_IAsyncInfo) *out = static_cast<winrt::IAsyncInfo*>(this);
+    else if (iid == IID_IUnknown) *out = static_cast<IAsyncOperation<T>*>(this);
+    if (!*out) return E_NOINTERFACE;
+    AddRef();
+    return S_OK;
+  }
+  HRESULT put_Completed(IUnknown*) override { return E_NOTIMPL; }
+  HRESULT get_Completed(IUnknown**) override { return E_NOTIMPL; }
+  HRESULT GetResults(T* out) override {
+    *out = result;
+    if (result) result->AddRef();
+    return S_OK;
+  }
+  HRESULT get_Id(UINT32* id) override { *id = 1; return S_OK; }
+  HRESULT get_Status(int* value) override { *value = 1; return S_OK; }
+  HRESULT get_ErrorCode(HRESULT* value) override { *value = S_OK; return S_OK; }
+  HRESULT Cancel() override { return S_OK; }
+  HRESULT Close() override { return S_OK; }
+};
+
+class FakeRadio final : public IRadio {
+ public:
+  FAKE_INSPECTABLE
+  int state = 1;  // RadioState On
+  int handlers = 0;
+  HRESULT QueryInterface(REFIID, void** out) override { *out = nullptr; return E_NOINTERFACE; }
+  HRESULT SetStateAsync(int, IAsyncOperation<int>**) override { return E_NOTIMPL; }
+  HRESULT add_StateChanged(IUnknown*, EventRegistrationToken* token) override {
+    ++handlers;
+    *token = {};
+    return S_OK;
+  }
+  HRESULT remove_StateChanged(EventRegistrationToken) override { --handlers; return S_OK; }
+  HRESULT get_State(int* value) override { *value = state; return S_OK; }
+  HRESULT get_Name(HSTRING* value) override { *value = nullptr; return S_OK; }
+  HRESULT get_Kind(int* value) override { *value = 3; return S_OK; }
+};
+FakeRadio radio;
+int radioAsked = 0;        // BluetoothAdapter.GetRadioAsync
+int radioActivations = 0;  // Windows.Devices.Radios.Radio's factory
+int adapterAsked = 0;      // BluetoothAdapter.GetDefaultAsync
+
+class FakeAdapter final : public IBluetoothAdapter {
+ public:
+  FAKE_INSPECTABLE
+  HRESULT QueryInterface(REFIID, void** out) override { *out = nullptr; return E_NOINTERFACE; }
+  HRESULT get_DeviceId(HSTRING* value) override { *value = nullptr; return S_OK; }
+  HRESULT get_BluetoothAddress(UINT64* value) override { *value = 0x001122334455; return S_OK; }
+  HRESULT get_IsClassicSupported(uint8_t* value) override { *value = 1; return S_OK; }
+  HRESULT get_IsLowEnergySupported(uint8_t* value) override { *value = 1; return S_OK; }
+  HRESULT get_IsPeripheralRoleSupported(uint8_t* value) override { *value = 0; return S_OK; }
+  HRESULT get_IsCentralRoleSupported(uint8_t* value) override { *value = 1; return S_OK; }
+  HRESULT get_IsAdvertisementOffloadSupported(uint8_t* value) override { *value = 0; return S_OK; }
+  HRESULT GetRadioAsync(IAsyncOperation<IRadio*>** op) override {
+    ++radioAsked;
+    *op = new Done<IRadio*>(&radio);
+    return S_OK;
+  }
+};
+FakeAdapter adapter;
+
+class FakeAdapterStatics final : public IBluetoothAdapterStatics {
+ public:
+  FAKE_INSPECTABLE
+  HRESULT QueryInterface(REFIID iid, void** out) override {
+    *out = nullptr;
+    if (!(iid == IID_IBluetoothAdapterStatics)) return E_NOINTERFACE;
+    *out = static_cast<IBluetoothAdapterStatics*>(this);
+    AddRef();
+    return S_OK;
+  }
+  HRESULT unused1() override { return E_NOTIMPL; }
+  HRESULT unused2() override { return E_NOTIMPL; }
+  HRESULT GetDefaultAsync(IAsyncOperation<IBluetoothAdapter*>** op) override {
+    ++adapterAsked;
+    *op = new Done<IBluetoothAdapter*>(&adapter);
+    return S_OK;
+  }
+};
+FakeAdapterStatics adapterStatics;
+
+// A fresh process: nothing cached, nothing asked.
+void Reset(bool brokered, bool hostAnswers) {
+  {
+    AdapterCache& cache = Cache();
+    std::lock_guard<std::mutex> lock(cache.mu);
+    if (cache.radio != nullptr) cache.radio->remove_StateChanged(cache.radioToken);
+    Release(cache.radio);
+    Release(cache.adapter);
+    cache.radioWatched = false;
+    cache.fetchedAt = 0;
+    cache.hr = S_OK;
+  }
+  radio_broker::brokered = brokered;
+  radio_broker::hostAnswers = hostAnswers;
+  radio_broker::hostState = {};
+  radio_broker::hostState.present = true;
+  radio_broker::hostState.on = true;
+  radio_broker::hostState.path = radio_broker::kPathRadios;
+  radio_broker::hostState.radio_state = radio_broker::kRadioStateOn;
+  radio_broker::hostAsked = 0;
+  radioAsked = radioActivations = adapterAsked = classicAsked = 0;
+  classicOn = false;
+  radio.state = 1;
+}
+
+// The system server's watch: a look every 10 s for a minute, as BluetoothManagerService.
+std::vector<Adapter> Polls(int count) {
+  std::vector<Adapter> seen;
+  GetAdapterHost backend;
+  for (int i = 0; i < count; ++i) {
+    seen.push_back(backend.GetAdapter());
+    fakeNow += 10000;
+  }
+  return seen;
+}
+
+void BrokeredPollsNeverAskForTheRadio() {
+  Reset(true, true);
+  std::vector<Adapter> seen = Polls(6);
+  bool fromHost = true;
+  for (const Adapter& a : seen) {
+    fromHost = fromHost && a.present && a.on && a.address == 0x001122334455 && a.le &&
+               a.via.find("gesher-media-host: radio state 1") != std::string::npos;
+  }
+  Check(radioAsked == 0 && radioActivations == 0,
+        "the installed device's system server never asks Windows.Devices.Radios for the radio");
+  Check(fromHost && radio_broker::hostAsked == 6 && classicAsked == 0,
+        "its radio's state comes from the media host at every look");
+  Check(adapterAsked == 6, "the adapter's other properties are still read in the process");
+  radio_broker::hostState.on = false;
+  radio_broker::hostState.radio_state = 2;
+  Adapter off = GetAdapterHost().GetAdapter();
+  Check(off.present && !off.on && radioAsked == 0, "the host's off is the adapter's off");
+}
+
+void BrokeredFallbackUsesBluetoothApis() {
+  Reset(true, false);
+  classicOn = true;
+  std::vector<Adapter> seen = Polls(3);
+  bool classic = true;
+  for (const Adapter& a : seen) {
+    classic = classic && a.present && a.on &&
+              a.via.find("gesher-media-host failed") != std::string::npos &&
+              a.via.find("(BluetoothApis)") != std::string::npos;
+  }
+  Check(radioAsked == 0 && radioActivations == 0,
+        "without the media host the system server still never asks for the radio");
+  Check(classic && classicAsked == 3, "its fallback reads BluetoothApis' radio listing");
+  classicOn = false;
+  Adapter off = GetAdapterHost().GetAdapter();
+  Check(off.present && !off.on, "BluetoothApis listing no radio is off");
+}
+
+void UnbrokeredProcessesReadTheRadio() {
+  Reset(false, true);
+  std::vector<Adapter> seen = Polls(3);
+  bool radios = true;
+  for (const Adapter& a : seen) {
+    radios = radios && a.present && a.on &&
+             a.via.find("radio state 1 (Windows.Devices.Radios)") != std::string::npos;
+  }
+  Check(radios && radioAsked == 3 && radio_broker::hostAsked == 0,
+        "the developer device and portable runs still read the radio themselves");
+  bool watched = false;
+  {
+    AdapterCache& cache = Cache();
+    std::lock_guard<std::mutex> lock(cache.mu);
+    watched = cache.radioWatched;
+  }
+  Check(watched && radio.handlers == 1, "and still watch its StateChanged");
+  GetAdapterHost().GetAdapter();  // takes the adapter and its radio again (10 s on)
+  int asked = radioAsked;
+  radio.state = 2;
+  fakeNow += 1000;  // within the cache's 5 s: the cached Radio answers
+  Adapter off = GetAdapterHost().GetAdapter();
+  Check(asked == 4 && !off.on && radioAsked == 4,
+        "the cached Radio's state is read again without asking");
+}
+
+void HostReadsTheRadioAfterAnAdapterWithoutIt() {
+  // The media host's ReadLocalRadio never shares a process with the brokered client,
+  // but a cache filled without the radio must not stand in for one that needs it.
+  Reset(true, true);
+  GetAdapterHost().GetAdapter();
+  int before = radioAsked;
+  radio_broker::State s = ReadLocalRadio();
+  Check(before == 0 && radioAsked == 1 && s.present && s.on &&
+            s.path == radio_broker::kPathRadios,
+        "ReadLocalRadio asks for the radio even when the adapter was cached without it");
+}
+}  // namespace
+
+@READ_LOCAL@
+}  // namespace gesher::devices::bluetooth
+
+namespace gesher::devices::winrt {
+HRESULT GetActivationFactory(const wchar_t* className, const IID& iid, void** out) {
+  using namespace gesher::devices::bluetooth;
+  *out = nullptr;
+  if (std::wcscmp(className, kRadioClass) == 0) {
+    ++radioActivations;
+    return E_ACCESSDENIED;  // the AppContainer's activation of the radio's broker
+  }
+  if (std::wcscmp(className, kAdapterClass) == 0) return adapterStatics.QueryInterface(iid, out);
+  return E_NOTIMPL;
+}
+}  // namespace gesher::devices::winrt
+
+int main() {
+  using namespace gesher::devices::bluetooth;
+  BrokeredPollsNeverAskForTheRadio();
+  BrokeredFallbackUsesBluetoothApis();
+  UnbrokeredProcessesReadTheRadio();
+  HostReadsTheRadioAfterAnAdapterWithoutIt();
+  std::printf("bluetooth-adapter: %d failure(s)\n", failures);
+  return failures == 0 ? 0 : 1;
+}

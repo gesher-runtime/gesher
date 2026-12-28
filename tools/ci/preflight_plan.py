@@ -97,6 +97,7 @@ SCRIPT_GROUPS = {
     'tools/test_bionic_system_contracts.py': {'native'},
     'tools/test_bionic_wait_contracts.py': {'native'},
     'tools/test_bitmap_shared.py': {'media'},
+    'tools/test_bluetooth_adapter_contracts.py': {'java'},
     'tools/test_bluetooth_gatt_contracts.py': {'java'},
     'tools/test_bluetooth_native_contracts.py': {'java'},
     'tools/test_bluetooth_scan_contracts.py': {'java'},
