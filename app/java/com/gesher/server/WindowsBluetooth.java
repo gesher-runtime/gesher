@@ -121,15 +121,36 @@ public final class WindowsBluetooth {
         return a != null && age >= 0 && age <= maxAgeMs ? a : null;
     }
 
-    /** The adapter, asked again after {@code maxAgeMs}. */
+    /** Guards the reading's store against {@link #invalidate}; counts invalidations. */
+    private static final Object sAdapterLock = new Object();
+    private static long sAdapterGeneration;
+
+    /**
+     * The adapter, asked again after {@code maxAgeMs}; {@code 0} always asks now. The watch
+     * (BluetoothManagerService.poll) reads with 0 when Windows signals a change: a reading
+     * that another thread kept within the same millisecond, before the switch, would give it
+     * the radio's old state with the paired devices of the new one, and the change's signal
+     * would be spent.
+     */
     public static Adapter adapter(long maxAgeMs) {
-        Adapter a = sAdapter;
         // System.nanoTime, not SystemClock: host-JVM tests load the system server's classes.
         long now = System.nanoTime() / 1_000_000;
-        if (a != null && now - sAdapterAt <= maxAgeMs) return a;
-        a = readAdapter();
-        sAdapter = a;
-        sAdapterAt = now;
+        long generation;
+        synchronized (sAdapterLock) {
+            Adapter a = sAdapter;
+            if (maxAgeMs > 0 && a != null && now - sAdapterAt <= maxAgeMs) return a;
+            generation = sAdapterGeneration;
+        }
+        Adapter a = readAdapter();
+        synchronized (sAdapterLock) {
+            // A switch (invalidate) while this read ran: the reading may be from before it,
+            // so it answers this caller only and is never kept for the next one. Nor does it
+            // replace a reading that started after it.
+            if (generation == sAdapterGeneration && now >= sAdapterAt) {
+                sAdapter = a;
+                sAdapterAt = now;
+            }
+        }
         return a;
     }
 
@@ -281,7 +302,10 @@ public final class WindowsBluetooth {
 
     /** Forgets the cached adapter (after turning the radio on or off). */
     public static void invalidate() {
-        sAdapter = null;
+        synchronized (sAdapterLock) {
+            sAdapterGeneration++;
+            sAdapter = null;
+        }
     }
 
     private static volatile int sFromSystemServer = -1;  // -1: not asked yet
