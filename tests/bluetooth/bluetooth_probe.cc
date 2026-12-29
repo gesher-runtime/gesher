@@ -370,6 +370,30 @@ void CheckTestRadio(bt::Backend& backend) {
           "unpairing the speaker");
     backend.WaitForChange(0);
     Check(!backend.WaitForChange(100), "no change without an event");
+
+    // Every watch sees every change: a test process runs several BluetoothManagerServices,
+    // each waiting on its own thread, and one must not take another's change.
+    std::atomic<int> saw{0};
+    std::atomic<int> waiting{0};
+    std::vector<std::thread> watches;
+    for (int i = 0; i < 3; ++i) {
+      watches.emplace_back([&backend, &saw, &waiting] {
+        backend.WaitForChange(0);  // this watch's earlier changes
+        waiting.fetch_add(1);
+        if (backend.WaitForChange(5000)) saw.fetch_add(1);
+      });
+    }
+    ULONGLONG ready = GetTickCount64() + 5000;
+    while (waiting.load() < 3 && GetTickCount64() < ready) Sleep(10);
+    Sleep(50);  // into their waits
+    Check(SUCCEEDED(backend.Pair(0x00025B00B0B0ULL, false, &result)) && result == 0,
+          "pairing the speaker again");
+    for (std::thread& t : watches) t.join();
+    Check(saw.load() == 3, "one change wakes each of 3 waiting watches");
+    Check(backend.WaitForChange(1000), "and the probe's own thread still sees it");
+    Check(SUCCEEDED(backend.Unpair(0x00025B00B0B0ULL, &result)) && result == 0,
+          "unpairing the speaker again");
+    backend.WaitForChange(0);
   }
   std::vector<GUID> uuids;
   Check(SUCCEEDED(backend.RemoteUuids(0x00025B00A5A5ULL, true, &uuids)) && uuids.size() == 4 &&

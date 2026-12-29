@@ -1,0 +1,163 @@
+/* Copyright (C) 2026 The Gesher Authors. SPDX-License-Identifier: Apache-2.0 */
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Deque;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * BluetoothManagerService's poll/pollLocked, copied unchanged, over a scripted Windows: the
+ * radio switches while Windows lists the paired devices (it lists none while off). A look
+ * that publishes ON must publish ON's paired devices, never BOND_NONE for every one of them.
+ */
+public final class BluetoothPollHost {
+    static final long HEADSET = 0x00025B00A5A5L;
+
+    private static final class Service {
+        private final Object mLock = new Object();
+        private final Object mPollLock = new Object();
+        private int mState = -1;
+        private boolean mPresent;
+        private Map<Long, WindowsBluetooth.Device> mDevices = new HashMap<>();
+        private final java.util.Set<Long> mPairing = new java.util.HashSet<>();
+        final List<String> events = new ArrayList<>();
+
+        private void broadcastState(int state, int previous) {
+            events.add("STATE " + previous + ">" + state);
+        }
+        private void bond(WindowsBluetooth.Device d, int state, int previous) {
+            events.add("BOND " + Long.toHexString(d.address) + " " + previous + ">" + state);
+        }
+        private void connection(WindowsBluetooth.Device d, boolean connected) {
+            events.add("ACL " + Long.toHexString(d.address) + " " + connected);
+        }
+        // PRODUCTION_POLL_METHODS
+    }
+
+    private static int checks;
+
+    private static void check(boolean value, String message) {
+        if (!value) throw new AssertionError(message);
+        checks++;
+    }
+
+    /** A service whose baseline is the radio on with the headset. */
+    private static Service baseline() {
+        WindowsBluetooth.script(true);
+        WindowsBluetooth.lists(true);
+        Service s = new Service();
+        s.poll();
+        check(s.mState == BluetoothAdapter.STATE_ON && s.mDevices.containsKey(HEADSET),
+                "baseline: on, the headset paired");
+        s.events.clear();
+        WindowsBluetooth.reset();
+        return s;
+    }
+
+    public static void main(String[] args) throws Exception {
+        // Switched off while Windows listed the paired devices: the look is off, with no
+        // paired devices; the bonds are kept (Android keeps them across off/on).
+        Service s = baseline();
+        WindowsBluetooth.script(true, false, false);
+        WindowsBluetooth.lists(false);
+        s.poll();
+        check(s.mState == BluetoothAdapter.STATE_OFF && s.mDevices.isEmpty(),
+                "switched off under the list: off, no paired devices: " + s.mState + " " + s.mDevices.keySet());
+        check(!s.events.toString().contains("BOND"), "no BOND_NONE for the paired devices: " + s.events);
+        check(s.events.contains("STATE 12>13") && s.events.contains("STATE 13>10"),
+                "and the radio's switch off is broadcast: " + s.events);
+
+        // Off and on again under the list: the next look lists ON's devices; nothing changed.
+        s = baseline();
+        WindowsBluetooth.script(true, false, true, true);
+        WindowsBluetooth.lists(false, true);
+        s.poll();
+        check(s.mState == BluetoothAdapter.STATE_ON && s.mDevices.containsKey(HEADSET),
+                "back on: the headset is listed again: " + s.mState + " " + s.mDevices.keySet());
+        check(s.events.isEmpty(), "and nothing is broadcast: " + s.events);
+        check(WindowsBluetooth.reads == 4 && WindowsBluetooth.listings == 2,
+                "two looks: " + WindowsBluetooth.reads + " reading(s), " + WindowsBluetooth.listings + " list(s)");
+
+        // A radio that keeps switching: LOOK_TRIES looks, then off as last read.
+        java.lang.reflect.Field triesField = Service.class.getDeclaredField("LOOK_TRIES");
+        triesField.setAccessible(true);
+        int tries = triesField.getInt(null);
+        check(tries == 3, "LOOK_TRIES " + tries);
+        s = baseline();
+        WindowsBluetooth.script(true, false, true, false, true, false, true, true);
+        WindowsBluetooth.lists(false, false, false, true);
+        s.poll();
+        check(WindowsBluetooth.listings == tries && WindowsBluetooth.reads == 2 * tries,
+                "bounded: " + WindowsBluetooth.listings + " list(s), " + WindowsBluetooth.reads + " reading(s)");
+        check(s.mState == BluetoothAdapter.STATE_OFF && s.mDevices.isEmpty()
+                && !s.events.toString().contains("BOND"),
+                "still switching: off, no paired devices, no BOND_NONE: " + s.events);
+
+        // A steady radio: one look, two readings, one list.
+        s = baseline();
+        WindowsBluetooth.script(true, true);
+        WindowsBluetooth.lists(true);
+        s.poll();
+        check(s.mState == BluetoothAdapter.STATE_ON && s.mDevices.containsKey(HEADSET)
+                && s.events.isEmpty() && WindowsBluetooth.reads == 2 && WindowsBluetooth.listings == 1,
+                "steady: one look: " + WindowsBluetooth.reads + " reading(s), " + s.events);
+
+        // Off: no list, one reading.
+        s = baseline();
+        WindowsBluetooth.script(false);
+        s.poll();
+        check(s.mState == BluetoothAdapter.STATE_OFF && WindowsBluetooth.reads == 1
+                && WindowsBluetooth.listings == 0, "off: one reading, no list");
+        System.out.println("BluetoothPollHost passed: " + checks
+                + " checks (a switch under the list: no BOND_NONE, bounded looks)");
+    }
+}
+class BluetoothAdapter {
+    static final int STATE_OFF = 10, STATE_TURNING_ON = 11, STATE_ON = 12, STATE_TURNING_OFF = 13;
+}
+class BluetoothDevice { static final int BOND_NONE = 10, BOND_BONDING = 11, BOND_BONDED = 12; }
+class WindowsBluetooth {
+    static final class Adapter {
+        final boolean present = true;
+        final boolean on;
+        Adapter(boolean on) { this.on = on; }
+        String describe() { return "scripted radio " + (on ? "on" : "off"); }
+    }
+    static final class Device {
+        final long address;
+        final boolean connected = true;
+        Device(long address) { this.address = address; }
+    }
+    private static final Deque<Boolean> sStates = new ArrayDeque<>();
+    private static final Deque<Boolean> sLists = new ArrayDeque<>();
+    static int reads, listings;
+
+    /** The radio's state at each reading, in order (the last one stays). */
+    static void script(Boolean... on) {
+        sStates.clear();
+        for (Boolean b : on) sStates.add(b);
+    }
+    /** Whether each listing finds the radio on (with the headset) or off (none). */
+    static void lists(Boolean... on) {
+        sLists.clear();
+        for (Boolean b : on) sLists.add(b);
+    }
+    static void reset() {
+        reads = 0;
+        listings = 0;
+    }
+    static Adapter adapter(long maxAgeMs) {
+        if (maxAgeMs != 0) throw new AssertionError("the watch reads the radio now");
+        reads++;
+        return new Adapter(sStates.size() > 1 ? sStates.poll() : sStates.peek());
+    }
+    static List<Device> bonded() {
+        listings++;
+        boolean on = sLists.size() > 1 ? sLists.poll() : sLists.peek();
+        List<Device> out = new ArrayList<>();
+        if (on) out.add(new Device(BluetoothPollHost.HEADSET));
+        return out;
+    }
+}
+class SystemServer { static void log(String text) {} }

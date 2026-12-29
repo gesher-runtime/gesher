@@ -478,16 +478,37 @@ public final class BluetoothManagerService extends Binder {
         }
     }
 
+    /** Looks at Windows at most this many times in one poll while the radio switches. */
+    static final int LOOK_TRIES = 3;
+
     private void pollLocked() {
-        WindowsBluetooth.Adapter adapter = WindowsBluetooth.adapter(0);
-        int state = stateOf(adapter);
         // The paired devices before anything is published: the state and its devices change
         // together, so that an app that reads ON (STATE, or on ACTION_STATE_CHANGED) also
         // gets ON's paired devices from BONDED, never the empty list of the radio off or of
         // no look yet.
+        WindowsBluetooth.Adapter adapter;
+        int state;
         Map<Long, WindowsBluetooth.Device> now = new HashMap<>();
-        if (state == BluetoothAdapter.STATE_ON) {
+        for (int look = 1; ; look++) {
+            adapter = WindowsBluetooth.adapter(0);
+            state = stateOf(adapter);
+            now.clear();
+            if (state != BluetoothAdapter.STATE_ON) break;
             for (WindowsBluetooth.Device d : WindowsBluetooth.bonded()) now.put(d.address, d);
+            // Windows lists no paired devices while its radio is off: if it switched off
+            // while they were listed, ON with that list would broadcast BOND_NONE for every
+            // paired device. Still on: the list is ON's. Otherwise look again; after
+            // LOOK_TRIES the radio as last read, off, with no paired devices. (Off and on
+            // again between the two readings is not seen here: Windows signals both
+            // switches, and the watch looks again at once.)
+            WindowsBluetooth.Adapter after = WindowsBluetooth.adapter(0);
+            if (stateOf(after) == BluetoothAdapter.STATE_ON) break;
+            if (look == LOOK_TRIES) {
+                adapter = after;
+                state = stateOf(after);
+                now.clear();
+                break;
+            }
         }
         int before;
         Map<Long, WindowsBluetooth.Device> old;

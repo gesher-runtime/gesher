@@ -125,6 +125,17 @@ public final class BluetoothHostTest {
     }
 
     public static void main(String[] args) throws Exception {
+        try {
+            run(args);
+        } catch (Throwable failure) {
+            // The watches, the broker's and the radio's threads must not keep a failed run
+            // alive until the track's timeout: report the failure and exit now.
+            failure.printStackTrace();
+            System.exit(1);
+        }
+    }
+
+    private static void run(String[] args) throws Exception {
         System.loadLibrary("android_runtime");
         if (args.length > 0 && args[0].equals("--no-radio")) {
             noRadio();
@@ -443,6 +454,16 @@ public final class BluetoothHostTest {
                 return service.transact(code, data, reply, flags);
             }
         };
+        // This service on the radio as it is now: bondedWithItsState switched it off and on
+        // through another service, and this service's watch may still hold a look from
+        // between the switches until its next one.
+        service.poll();
+        boolean headset = false;
+        for (WindowsBluetooth.Device d : service.devices()) {
+            headset |= d.address == WindowsBluetooth.address(HEADSET);
+        }
+        check(service.state() == BluetoothAdapter.STATE_ON && headset,
+                "the service sees the radio on and the headset paired");
         try {
             from.setInt(null, 1);
             registry.put(BluetoothManagerService.NAME, counting);

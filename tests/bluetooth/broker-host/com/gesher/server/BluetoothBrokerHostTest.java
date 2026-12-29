@@ -225,7 +225,80 @@ public final class BluetoothBrokerHostTest {
         } finally {
             appSide(false);
         }
+        adapterCache();
         System.out.println("broker: adapter");
+    }
+
+    /** A broker that answers {@code name}'s adapter, running {@code during} as it reads. */
+    static void publishAdapter(String name, Runnable during) {
+        synchronized (ServiceManager.SERVICES) {
+            ServiceManager.SERVICES.put(BluetoothBroker.NAME, SYSTEM.export(new android.os.Binder() {
+                @Override protected boolean onTransact(int code, Parcel data, Parcel reply, int flags) {
+                    during.run();
+                    reply.writeNoException();
+                    reply.writeBoolean(true);
+                    reply.writeBoolean(true);
+                    reply.writeBoolean(true);
+                    reply.writeString(name);
+                    reply.writeInt(0);
+                    reply.writeInt(31);
+                    return true;
+                }
+            }, APP));
+        }
+        BluetoothBroker.Client.forget();
+    }
+
+    /**
+     * WindowsBluetooth.adapter(0), as the watch reads the radio on Windows' change signal:
+     * never another thread's reading kept within the same millisecond; never a reading that
+     * a switch (invalidate) overtook, or that started before the kept one, kept for the next
+     * caller.
+     */
+    static void adapterCache() throws Exception {
+        java.lang.reflect.Field kept = WindowsBluetooth.class.getDeclaredField("sAdapter");
+        java.lang.reflect.Field keptAt = WindowsBluetooth.class.getDeclaredField("sAdapterAt");
+        kept.setAccessible(true);
+        keptAt.setAccessible(true);
+        // Another thread's reading of this very millisecond (the radio on, before a switch).
+        kept.set(null, new WindowsBluetooth.Adapter(true, true, 0, "before", 0, 31, "before", 0));
+        keptAt.setLong(null, System.nanoTime() / 1_000_000);
+        check(WindowsBluetooth.adapter(60_000).via.equals("before"), "adapter(60 s) answers a kept reading");
+        kept.set(null, new WindowsBluetooth.Adapter(true, true, 0, "before", 0, 31, "before", 0));
+        keptAt.setLong(null, System.nanoTime() / 1_000_000);
+        check(WindowsBluetooth.adapter(0).via.equals("no natives"),
+                "adapter(0) reads now, never a reading kept within the same millisecond");
+        // A reading that started before the kept one does not replace it.
+        kept.set(null, new WindowsBluetooth.Adapter(true, true, 0, "later", 0, 31, "later", 0));
+        keptAt.setLong(null, System.nanoTime() / 1_000_000 + 60_000);
+        check(WindowsBluetooth.adapter(0).via.equals("no natives")
+                && ((WindowsBluetooth.Adapter) kept.get(null)).via.equals("later"),
+                "an earlier reading answers its caller and keeps the later one");
+        keptAt.setLong(null, 0);
+
+        // The radio switched while the reading ran: that reading answers its caller, and the
+        // next caller reads again.
+        appSide(true);
+        try {
+            WindowsBluetooth.invalidate();
+            publishAdapter("OVERTAKEN", WindowsBluetooth::invalidate);
+            check(WindowsBluetooth.adapter(0).name.equals("OVERTAKEN"), "the reading answers its caller");
+            check(WindowsBluetooth.cachedAdapter(60_000) == null,
+                    "a reading that a switch overtook is not kept");
+            publishAdapter("STEADY", () -> { });
+            check(WindowsBluetooth.adapter(60_000).name.equals("STEADY")
+                    && WindowsBluetooth.cachedAdapter(60_000) != null
+                    && WindowsBluetooth.cachedAdapter(60_000).name.equals("STEADY"),
+                    "without a switch the reading is kept");
+        } finally {
+            appSide(false);
+            synchronized (ServiceManager.SERVICES) {
+                ServiceManager.SERVICES.remove(BluetoothBroker.NAME);
+            }
+            BluetoothBroker.Client.forget();
+            WindowsBluetooth.invalidate();
+        }
+        System.out.println("broker: adapter cache");
     }
 
     // --- raw transactions, as another (or a hostile) process makes them -----------------------
