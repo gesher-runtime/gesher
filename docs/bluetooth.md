@@ -69,7 +69,10 @@ Design: [0085](decisions/0085-bluetooth-host-radio.md). Tests:
   `isEnabled()` agrees with them) and the paired devices too (`BONDED`: the watch's
   list, BLUETOOTH_CONNECT or BLUETOOTH below API 31, as the module's
   `getBondedDevices`). The watch publishes a state together with its paired devices,
-  before it broadcasts the change, and `BONDED` before the watch's first look lists
+  before it broadcasts the change (it reads the radio again after Windows lists them, and
+  a radio switched off meanwhile is looked at again, at most 3 times, so on is never
+  published with the empty list of the radio off; `tools/test_bluetooth_watch_contracts.py`),
+  and `BONDED` before the watch's first look lists
   Windows' paired devices itself, so an app that reads the radio on never gets an empty
   list only because the watch has not looked yet. The app's process keeps the service's
   binder, and `STATE`'s answer for 100 ms: there is no hook in the app's broadcast

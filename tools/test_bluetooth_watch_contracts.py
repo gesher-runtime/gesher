@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
-"""Exercise production watch startup/state methods with a blocked polling boundary.
+"""Exercise production watch startup/state methods with a blocked polling boundary,
+and the watch's look (poll/pollLocked) over a radio that switches under it.
 
 The background watcher is a real Java thread. Only the Windows device-enumeration
 boundary is delayed; production startWatch and state/stateOf are copied unchanged.
---source-ref proves the caller blocked before the asynchronous-start repair.
+pollLocked is copied unchanged too, over a scripted Windows whose radio switches off
+(and on) while it lists the paired devices.
+--source-ref proves the caller blocked before the asynchronous-start repair, and that a
+look published ON with the list of the radio off before the look was read again.
 """
 from __future__ import annotations
 import argparse
@@ -31,15 +35,24 @@ def main() -> None:
                                      cwd=ROOT, text=True) if args.source_ref else (ROOT / relative).read_text())
     methods = section(source, '    public static int stateOf(', '    public boolean setEnabled(')
     methods += section(source, '    private void startWatch()', '    /** Looks at Windows once')
+    poll = section(source, '    public static int stateOf(', '    public boolean setEnabled(')
+    poll += section(source, '    /** Looks at Windows once', '    /** The paired devices the watch saw last.')
     print('Bluetooth watch methods SHA256', hashlib.sha256(methods.encode()).hexdigest(), flush=True)
-    template = (ROOT / 'tests/bluetooth/BluetoothWatchHost.java.in').read_text()
-    with tempfile.TemporaryDirectory(prefix='gesher-bluetooth-watch-') as tmp:
-        work = Path(tmp)
-        java = work / 'BluetoothWatchHost.java'
-        java.write_text(template.replace('// PRODUCTION_WATCH_METHODS', methods))
-        subprocess.run([str(args.java_home / 'bin/javac'), '-d', str(work), str(java)], check=True, timeout=60)
-        subprocess.run([str(args.java_home / 'bin/java'), '-cp', str(work), 'BluetoothWatchHost'],
-                       check=True, timeout=30)
+    print('Bluetooth poll methods SHA256', hashlib.sha256(poll.encode()).hexdigest(), flush=True)
+    failed = []
+    for name, marker, copied in (('BluetoothWatchHost', '// PRODUCTION_WATCH_METHODS', methods),
+                                 ('BluetoothPollHost', '// PRODUCTION_POLL_METHODS', poll)):
+        template = (ROOT / 'tests/bluetooth' / (name + '.java.in')).read_text()
+        with tempfile.TemporaryDirectory(prefix='gesher-bluetooth-watch-') as tmp:
+            work = Path(tmp)
+            java = work / (name + '.java')
+            java.write_text(template.replace(marker, copied))
+            subprocess.run([str(args.java_home / 'bin/javac'), '-d', str(work), str(java)], check=True, timeout=60)
+            if subprocess.run([str(args.java_home / 'bin/java'), '-cp', str(work), name],
+                              timeout=30).returncode != 0:
+                failed.append(name)
+    if failed:
+        raise SystemExit('failed: ' + ', '.join(failed))
 
 
 if __name__ == '__main__':
