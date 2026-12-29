@@ -77,6 +77,12 @@ function Invoke-PanelSpecialAccess([string[]] $arguments,
                 $process.ExitCode -eq 0 -and [string]::IsNullOrWhiteSpace($output.Result)) {
             return Invoke-PanelSpecialAccess @($arguments[0]) 'open-by-default'
         }
+        # And for a special access switch (App info; Install unknown apps among them):
+        # the switch then shows what the device answers, not "Could not change".
+        if ($command -eq 'special-access' -and $arguments.Count -ge 3 -and
+                $process.ExitCode -eq 0 -and [string]::IsNullOrWhiteSpace($output.Result)) {
+            return Invoke-PanelSpecialAccess @($arguments[0]) 'special-access'
+        }
         return [PSCustomObject]@{ ExitCode = $process.ExitCode; Lines = @($output.Result -split "`r?`n") }
     } finally { $process.Dispose() }
 }

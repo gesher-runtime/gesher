@@ -824,6 +824,10 @@ std::optional<int> RoutePrivateDevice(int argc, wchar_t** argv) {
   // the user's choices (allow, deny, select, unselect) are.
   else if (command == L"open-by-default" && argc == start + 2)
     request.operation = PrivateDeviceOperation::kOpenByDefaultStatus;
+  // And for an app's special access switches (App info, Install unknown apps): the
+  // read returns its rows to the caller; a change (OP allow|deny) stays sensitive.
+  else if (command == L"special-access" && argc == start + 2)
+    request.operation = PrivateDeviceOperation::kSpecialAccessStatus;
   // Which installed apps open a link (the Control Center's "Open a link in an app") is a
   // read as well; opening it in one of them stays the sensitive view command.
   else if (command == L"view-targets") {

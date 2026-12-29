@@ -22,6 +22,18 @@ $package = 'com.gesher.lifecycle'
         throw 'Missing package returned a device admin state'
     }
     Write-Host 'PASS  installed panel reads device admin status and rejects an absent package'
+    # App info's special access switches (#992), through the read-only operator command:
+    # a success whose every line is a switch row (the lifecycle fixture requests none).
+    $access = Invoke-PanelSpecialAccess @($pkg)
+    $lines = @($access.Lines | Where-Object { $_ -ne '' })
+    if ($access.ExitCode -ne 0 -or @($lines | Where-Object { $_ -cnotmatch '^special-access\t' }).Count) {
+        throw "Expected the installed lifecycle fixture's special access rows ($($access.ExitCode): $($lines -join ' / '))"
+    }
+    $missing = Invoke-PanelSpecialAccess @('com.gesher.absentadminfixture')
+    if ($missing.ExitCode -eq 0 -or ($missing.Lines -cmatch '^special-access\t')) {
+        throw 'Missing package returned special access switches'
+    }
+    Write-Host 'PASS  installed panel reads special access and rejects an absent package'
 } $app $package
 # The clean installed profile has one active view. Check the real lowbox
 # writer's output, including files beyond MAX_PATH.

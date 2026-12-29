@@ -186,6 +186,34 @@ switch ($Arguments -join '|') {
     Assert-Access ($result.ExitCode -eq 1) 'A failed revocation keeps its exit status'
     $adminCalls = [IO.File]::ReadAllLines((Join-Path $here 'admin.log'))
     Assert-Access (($adminCalls -join ',') -ceq 'device-admin|com.example.app|revoke,device-admin|com.example.app,device-admin|com.example.denied|revoke') 'Only successful silent revocation triggers one read, never a repeated mutation'
+    # The same for a special access switch (#992: Install unknown apps on a protected
+    # device): a silent elevated change is followed by one read of the switches.
+    [IO.File]::WriteAllText((Join-Path $here 'gesher-app.ps1'), @'
+param([Parameter(ValueFromRemainingArguments)] [string[]] $Arguments = @())
+[IO.File]::AppendAllText((Join-Path $PSScriptRoot 'access.log'), ($Arguments -join '|') + [Environment]::NewLine)
+switch -regex ($Arguments -join '|') {
+    '^special-access\|com\.example\.app\|android:request_install_packages\|allow(\||$)' { exit 0 }
+    '^special-access\|com\.example\.app\|android:system_alert_window\|deny$' { exit 0 }
+    '^special-access\|com\.example\.app$' {
+        Write-Output "special-access`tandroid:system_alert_window`tallowed"
+        Write-Output "special-access`tandroid:request_install_packages`tallowed"
+        exit 0
+    }
+    default { exit 1 }
+}
+'@)
+    $visit = @('com.example.app', 'android:request_install_packages', 'allow', '7', '123', '0123456789abcdef0123456789abcdef')
+    $worker = Start-PanelSpecialAccess $visit
+    $result = Receive-PanelSpecialAccess $worker
+    Assert-Access ($result.ExitCode -eq 0 -and (Read-SetSpecialAccessResult $result 'android:request_install_packages') -eq $true) 'The worker reads the switch after a silent elevated change'
+    # The device's answer, not the choice: the switch shows it still on.
+    Assert-Access ((Set-AppSpecialAccess 'com.example.app' 'android:system_alert_window' $false) -eq $true) 'A silent change shows what the device answers afterwards'
+    Assert-Access ($null -eq (Set-AppSpecialAccess 'com.example.denied' 'android:system_alert_window' $true)) 'A failed change keeps its failure'
+    Assert-Access ((Get-AppSpecialAccess 'com.example.app').Count -eq 2) 'A read is never repeated'
+    $accessCalls = [IO.File]::ReadAllLines((Join-Path $here 'access.log'))
+    Assert-Access (($accessCalls -join ',') -ceq ('special-access|' + ($visit -join '|') + ',special-access|com.example.app,' +
+        'special-access|com.example.app|android:system_alert_window|deny,special-access|com.example.app,' +
+        'special-access|com.example.denied|android:system_alert_window|allow,special-access|com.example.app')) "Only a successful silent change triggers one read, never a repeated change: $($accessCalls -join ',')"
     [IO.File]::WriteAllText((Join-Path $here 'gesher-app.ps1'), @'
 param([Parameter(ValueFromRemainingArguments)] [string[]] $Arguments = @())
 Start-Sleep -Milliseconds 1500

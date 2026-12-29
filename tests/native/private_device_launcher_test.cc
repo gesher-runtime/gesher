@@ -2293,6 +2293,28 @@ int wmain(int argc, wchar_t** argv) {
   Check(Route({L"view", L"org.example.app", L"https://links.example/"}) == ERROR_ACCESS_DENIED &&
       captured.operation == PrivateDeviceOperation::kCommand && private_device_wire::Sensitive(captured.operation),
       "opening the link in an app still requires elevation");
+  // App info's special access switches (#992): the read returns its rows on the
+  // caller's console; every change keeps the elevated command.
+  constexpr auto access = PrivateDeviceOperation::kSpecialAccessStatus;
+  Check(static_cast<uint32_t>(access) == 19 && private_device_wire::Valid(access, 1) &&
+      !private_device_wire::Valid(access, 0) && !private_device_wire::Valid(access, 2) &&
+      !private_device_wire::Sensitive(access), "the special access wire accepts exactly one package for operator case 19");
+  Check(Route({L"special-access", L"com.aurora.store"}) == ERROR_ACCESS_DENIED && captured.operation == access &&
+      captured.arguments == std::vector<std::u16string>{u"com.aurora.store"},
+      "reading special access stays on the original authenticated connection");
+  Check(Route({L"special-access", L"com.aurora.store", L"android:request_install_packages", L"allow"}) ==
+      ERROR_ACCESS_DENIED && captured.operation == PrivateDeviceOperation::kCommand &&
+      private_device_wire::Sensitive(captured.operation) &&
+      captured.arguments == std::vector<std::u16string>{u"special-access", u"com.aurora.store",
+          u"android:request_install_packages", u"allow"},
+      "changing a special access switch still requires elevation");
+  Check(Route({L"special-access", L"com.aurora.store", L"android:request_install_packages", L"deny",
+      L"7", L"123", L"0123456789abcdef0123456789abcdef"}) == ERROR_ACCESS_DENIED &&
+      captured.operation == PrivateDeviceOperation::kCommand && private_device_wire::Sensitive(captured.operation),
+      "a change for a Settings visit still requires elevation");
+  Check(Route({L"special-access", L"com.aurora.store", L"extra"}) == ERROR_ACCESS_DENIED &&
+      captured.operation == PrivateDeviceOperation::kCommand && private_device_wire::Sensitive(captured.operation),
+      "any other special access form stays the sensitive command");
   Check(Route({L"uninstall", L"org.example.app"}) == ERROR_ACCESS_DENIED &&
       captured.operation == PrivateDeviceOperation::kUninstall && private_device_wire::Sensitive(captured.operation),
       "uninstall still requires elevation");
