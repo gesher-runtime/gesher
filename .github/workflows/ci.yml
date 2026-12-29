@@ -1537,6 +1537,10 @@ jobs:
         if: matrix.group == 'platform'
         run: python3 tools/test_startup_timing.py --java-home "$JAVA_HOME"
 
+      - name: Protected installation fence after a failed stop
+        if: matrix.group == 'platform'
+        run: python3 tools/test_installation_stop_failure.py
+
   build-framework-assets:
     needs: [plan, source-identity]
     if: ${{ needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.selected || '[]'), 'build-framework-assets') }}
