@@ -54,7 +54,7 @@ public static class StandInVm {
                                      "ANDROID_TZDATA_ROOT", "GESHER_PROFILE", "GESHER_PORTABLE",
                                      "GESHER_LAUNCH_ERROR_FILE", "GESHER_SANDBOX", "GESHER_MICROG_SPOOF",
                                      "GESHER_CAMERA_REAR_ID", "GESHER_PROPERTY_ROOT",
-                                     "GESHER_PROPERTY_ROOT_SESSION" }) {
+                                     "GESHER_PROPERTY_ROOT_SESSION", "GESHER_LOGS" }) {
             sb.Append("env:").Append(name).Append('=').Append(Environment.GetEnvironmentVariable(name) ?? "<unset>").Append('\n');
         }
         sb.Append("cwd=").Append(Environment.CurrentDirectory).Append('\n');
@@ -85,7 +85,8 @@ New-Installation $install
 $saved = @{}
 foreach ($name in 'GESHER_PROFILE', 'GESHER_PORTABLE', 'GESHER_LAUNCH_ERROR_FILE', 'GESHER_TEST_PROBE',
                   'GESHER_TEST_EXIT', 'GESHER_SANDBOX', 'GESHER_MICROG_SPOOF', 'GESHER_CAMERA_REAR_ID',
-                  'GESHER_PROPERTY_ROOT', 'GESHER_PROPERTY_ROOT_SESSION', 'GESHER_PROPERTY_SESSION', 'GESHER_BINDER') {
+                  'GESHER_PROPERTY_ROOT', 'GESHER_PROPERTY_ROOT_SESSION', 'GESHER_PROPERTY_SESSION', 'GESHER_BINDER',
+                  'GESHER_LOGS') {
     $saved[$name] = [Environment]::GetEnvironmentVariable($name)
 }
 $probe = Join-Path $work 'probe.txt'
@@ -128,7 +129,7 @@ function Get-MainClassArguments($Result) {
 
 try {
     $env:GESHER_PROFILE = $profileDir
-    Remove-Item Env:GESHER_PORTABLE, Env:GESHER_LAUNCH_ERROR_FILE, Env:GESHER_MICROG_SPOOF, Env:GESHER_CAMERA_REAR_ID -ErrorAction SilentlyContinue
+    Remove-Item Env:GESHER_PORTABLE, Env:GESHER_LAUNCH_ERROR_FILE, Env:GESHER_MICROG_SPOOF, Env:GESHER_CAMERA_REAR_ID, Env:GESHER_LOGS -ErrorAction SilentlyContinue
     $env:GESHER_SANDBOX = '1'
     $exe = Join-Path $install 'gesher-app.exe'
     $drive = $install.Substring(0, 2)
@@ -266,7 +267,7 @@ try {
     [Environment]::SetEnvironmentVariable('GESHER_SANDBOX', $sandboxBefore)
 
     # The VM's options, environment and the profile's runtime files.
-    $r = Invoke-NativeApp $exe @('apk-icon', $apk)
+    $r = Invoke-NativeApp $exe @('protected-launch', $apk)
     $bcp = (('core-oj', 'core-libart', 'core-icu4j', 'framework', 'gesher-app') | ForEach-Object { & $noDrive (Join-Path $install "$_.jar") }) -join ':'
     Assert-NativeApp ($r.Args[0] -eq "-Xbootclasspath:$bcp") "boot class path: $($r.Args[0])"
     Assert-NativeApp ($r.Args[1] -eq "-Ximage:$(& $noDrive (Join-Path $install 'framework\boot.art'))") "boot image: $($r.Args[1])"
@@ -303,7 +304,7 @@ try {
         Assert-NativeApp ($r.Env['GESHER_PROPERTY_ROOT'] -eq '<unset>' -and
             $r.Env['GESHER_PROPERTY_ROOT_SESSION'] -eq '<unset>') 'the helper clears both inherited property-root bindings'
         Assert-NativeApp ($r.Env['GESHER_SANDBOX'] -eq '<unset>') 'the helper keeps the desktop identity route'
-        $r = Invoke-NativeApp $exe @('apk-icon', $apk)
+        $r = Invoke-NativeApp $exe @('protected-launch', $apk)
         Assert-NativeApp ($r.Env['ANDROID_DATA'] -eq (& $noDrive (Join-Path $profileDir 'data')) -and
             $r.Env['GESHER_PROPERTY_ROOT'] -eq $env:GESHER_PROPERTY_ROOT -and
             $r.Env['GESHER_PROPERTY_ROOT_SESSION'] -eq $env:GESHER_PROPERTY_ROOT_SESSION) 'ordinary entry retains its data and inherited property bindings'
@@ -403,6 +404,32 @@ try {
     Assert-NativeApp (($main -join '|') -eq "com.gesher.server.CameraSelection|$(& $noDrive (Join-Path $profileDir 'camera-rear'))") "cameras: $($main -join ' | ')"
     Assert-NativeApp ($r.Env['GESHER_CAMERA_REAR_ID'] -eq 'cam-1') "the recorded rear camera: $($r.Env['GESHER_CAMERA_REAR_ID'])"
     Remove-Item -LiteralPath (Join-Path $profileDir 'camera-rear')
+
+    # apk-icon (Explorer's icon handler): its own desktop runtime data, where it
+    # keeps its drawn icons and their list, and the profile's logs (issue 990).
+    $iconData = Join-Path $profileDir 'public-shell\desktop\apk-icon-data'
+    $env:GESHER_PROPERTY_ROOT = Join-Path $work 'inherited property root'
+    $env:GESHER_PROPERTY_ROOT_SESSION = 'single-native-icon-contract'
+    try {
+        $r = Invoke-NativeApp $exe @('apk-icon', $apk)
+        $main = Get-MainClassArguments $r
+        Assert-NativeApp ($r.Code -eq 0 -and ($main -join '|') -eq "com.gesher.app.Launcher|apk-icon|$(& $noDrive $apk)") "apk-icon: $($main -join ' | ')"
+        Assert-NativeApp ($r.Env['ANDROID_DATA'] -eq (& $noDrive $iconData) -and
+            (Test-Path -LiteralPath $iconData -PathType Container)) 'apk-icon creates its desktop runtime directory'
+        Assert-NativeApp ($r.Env['GESHER_LOGS'] -eq (& $noDrive (Join-Path $profileDir 'logs'))) "apk-icon logs in the profile's logs: $($r.Env['GESHER_LOGS'])"
+        Assert-NativeApp ($r.Env['GESHER_PROPERTY_ROOT'] -eq '<unset>' -and
+            $r.Env['GESHER_PROPERTY_ROOT_SESSION'] -eq '<unset>' -and
+            $r.Env['GESHER_SANDBOX'] -eq 'appcontainer-trusted') 'apk-icon clears inherited property roots and preserves sandbox policy'
+        Remove-Item -LiteralPath $iconData -Recurse
+        [IO.File]::WriteAllText($iconData, 'not a directory')
+        $blocked = Invoke-NativeApp $exe @('apk-icon', $apk)
+        Assert-NativeApp ($blocked.Code -ne 0 -and $blocked.Args.Count -eq 0) 'apk-icon fails before VM startup if desktop data is unavailable'
+    } finally {
+        Remove-Item -LiteralPath $iconData -Recurse -Force -ErrorAction SilentlyContinue
+        foreach ($name in 'GESHER_PROPERTY_ROOT', 'GESHER_PROPERTY_ROOT_SESSION') {
+            [Environment]::SetEnvironmentVariable($name, $saved[$name])
+        }
+    }
 
     # apk-info: APK, output file and snapshot directory.
     $snapshot = Join-Path $work 'snapshot'
@@ -554,6 +581,27 @@ try {
         $inspectionProperties = Join-Path $helperWork 'public-shell\desktop\apk-info-data\system\gesher-properties'
         Assert-NativeApp (@(Get-ChildItem -LiteralPath $inspectionProperties -Filter '*.area' -File).Count -gt 0) 'apk-info publishes its own desktop property area'
 
+        # Explorer's icon handler runs apk-icon for the same file: drawn and
+        # recorded in its own desktop data, logged in the profile's logs (issue 990).
+        $iconApk = Join-Path $helperWork 'components-icon.apk'
+        Copy-Item -LiteralPath $inputApk -Destination $iconApk
+        (Get-Item -LiteralPath $iconApk).LastWriteTimeUtc = [DateTime]::UtcNow.AddMinutes(-1)
+        $iconItem = Get-Item -LiteralPath $iconApk
+        $iconKey = "$($iconItem.Length)`t$([DateTimeOffset]::new($iconItem.LastWriteTimeUtc).ToUnixTimeMilliseconds())`t"
+        $r = Invoke-NativeApp "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" @(
+            '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $supervisor, 'apk-icon', $iconApk)
+        Assert-NativeApp ($r.Code -eq 0) "installed apk-icon bootstraps with sealed legacy data: $($r.Code) $($r.Output)"
+        $iconSystem = Join-Path $helperWork 'public-shell\desktop\apk-icon-data\system'
+        $iconLines = @([IO.File]::ReadAllLines((Join-Path $iconSystem 'apk-icons.list')) | Where-Object { $_.StartsWith($iconKey) })
+        $drawn = if ($iconLines.Count -eq 1) { ($iconLines[0] -split "`t")[2] } else { '' }
+        # The runtime may name the profile by its 8.3 short path: compare the leaf.
+        Assert-NativeApp ($iconLines.Count -eq 1 -and $iconLines[0].EndsWith("`tcom.gesher.components") -and
+            $drawn -like '*\apk-icons\*.ico' -and
+            (Test-Path -LiteralPath (Join-Path $iconSystem ('apk-icons\' + [IO.Path]::GetFileName($drawn))) -PathType Leaf)) "apk-icon records its drawn icon in its desktop list: $($iconLines -join ' / ')"
+        $iconLog = Join-Path $helperWork 'logs\apk-icons.log'
+        Assert-NativeApp ((Test-Path -LiteralPath $iconLog -PathType Leaf) -and
+            [IO.File]::ReadAllText($iconLog).Contains('com.gesher.components')) "apk-icon logs in the profile's apk-icons.log"
+
         $r = Invoke-NativeApp $AppPath @('public-shell-helper', 'report-installed', $report,
             (Join-Path $helperWork 'public-shell'), $receipt)
         Assert-NativeApp ($r.Code -eq 0) "installed PublicAppShell bootstraps with sealed legacy data and an invalid inherited property root: $($r.Code) $($r.Output)"
@@ -567,7 +615,7 @@ try {
         Set-Acl -LiteralPath $legacyMarker -AclObject $legacyMarkerAcl
         Assert-NativeApp ([IO.File]::ReadAllText($legacyMarker) -ceq 'sealed legacy data' -and
             @(Get-ChildItem -LiteralPath $legacyData -Force).Count -eq 1) 'the helper leaves legacy data unchanged'
-        Write-Host 'PASS  installed apk-info and PublicAppShell: real ART bootstrap with denied legacy data and an invalid inherited property root'
+        Write-Host 'PASS  installed apk-info, apk-icon and PublicAppShell: real ART bootstrap with denied legacy data and an invalid inherited property root'
     } finally {
         try {
             if ($null -ne $legacyAcl) { Set-Acl -LiteralPath $legacyData -AclObject $legacyAcl }

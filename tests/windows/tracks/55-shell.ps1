@@ -121,7 +121,7 @@ try {
 # mode, with GESHER_SHORTCUTS=0 and when the recorded desktop shortcut is there), then
 # Done ends and Open launches; a failing step ends with its exit code and no success.
 . (Join-Path $PSScriptRoot '..\shell\InstallConfirmDialog.ps1')
-$splashName = 'shell: gesher-launch shows a splash (the app''s label, icon and AppUserModelID) until the app''s window is up; closing it cancels the launch; none for install or --headless; an APK opened from Explorer is installed only after Install in its confirmation dialog and launched only on Open'
+$splashName = 'shell: gesher-launch shows a splash (the app''s label, icon and AppUserModelID) until the app''s window is up; closing it cancels the launch; none for install or --headless; an APK opened from Explorer is installed only after Install in its confirmation dialog and launched only on Open; a hidden apk-icon that fails shows no message box and logs the failure'
 $problems = @()
 if (-not (Test-Path "$Dir/gesher-launch.exe")) {
   $problems += "no $Dir/gesher-launch.exe"
@@ -154,6 +154,14 @@ if (-not (Test-Path "$Dir/gesher-launch.exe")) {
     "$($apkItem.Length)`t$apkMillis`t$(Join-Path $splashShell 'icon.ico')`tcom.gesher.splashprobe")
   Set-Content -LiteralPath (Join-Path $splashDir 'gesher-app.ps1') -Encoding utf8 -Value @'
 $ErrorActionPreference = 'Stop'
+# apk-icon as the icon handler runs it, failing as the runtime does on sealed
+# data (issue 990): the reason in the launch error file, a failing exit code.
+if ($args.Count -ge 1 -and $args[0] -eq 'apk-icon' -and $env:SPLASH_PROBE_ICON_FAIL) {
+  if ($env:GESHER_LAUNCH_ERROR_FILE) {
+    [IO.File]::WriteAllText($env:GESHER_LAUNCH_ERROR_FILE, "java.lang.ExceptionInInitializerError`n", [Text.UTF8Encoding]::new($false))
+  }
+  exit 6
+}
 # Every run's arguments, in order, for the case to check (the bare-file flow runs
 # apk-info, then install and/or launch).
 if ($env:SPLASH_PROBE_STEPS) { Add-Content -LiteralPath $env:SPLASH_PROBE_STEPS -Encoding utf8 -Value "step=$($args -join '|')" }
@@ -669,6 +677,84 @@ public static class SplashLifetimeProbe {
       Remove-Item -LiteralPath $marker -ErrorAction SilentlyContinue
     }
   }
+
+  # apk-icon as Explorer's icon handler runs it (gesher_shellext.cc: hidden, no
+  # standard handles; issue 990): a failure shows no message box, which nobody
+  # could answer, ends at once with its exit code, and is a line of the
+  # profile's apk-icons.log.
+  if (-not ('GesherHiddenRun' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class GesherHiddenRun {
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+  struct StartupInfo {
+    public int cb; public string reserved, desktop, title;
+    public int x, y, xSize, ySize, xCountChars, yCountChars, fillAttribute, flags;
+    public short showWindow, reserved2; public IntPtr reserved3, stdInput, stdOutput, stdError;
+  }
+  [StructLayout(LayoutKind.Sequential)]
+  struct ProcessInformation { public IntPtr process, thread; public int processId, threadId; }
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+  static extern bool CreateProcessW(string app, System.Text.StringBuilder command, IntPtr pa, IntPtr ta,
+      bool inherit, uint flags, IntPtr environment, string directory, ref StartupInfo si, out ProcessInformation pi);
+  [DllImport("kernel32.dll")] static extern uint WaitForSingleObject(IntPtr handle, uint ms);
+  [DllImport("kernel32.dll")] static extern bool GetExitCodeProcess(IntPtr process, out uint code);
+  [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+  // As the handler starts it: SW_HIDE, no standard handles, CREATE_NO_WINDOW.
+  // Returns the exit code, or -1 when it did not end within `ms` (it is left
+  // running: the caller ends its process tree by `pid`).
+  public static long Run(string exe, string command, string directory, uint ms, out int pid) {
+    var si = new StartupInfo { cb = Marshal.SizeOf(typeof(StartupInfo)), flags = 0x1 | 0x100, showWindow = 0 };
+    ProcessInformation pi;
+    if (!CreateProcessW(exe, new System.Text.StringBuilder(command), IntPtr.Zero, IntPtr.Zero, false,
+                        0x08000000, IntPtr.Zero, directory, ref si, out pi))
+      throw new System.ComponentModel.Win32Exception();
+    pid = pi.processId;
+    try {
+      if (WaitForSingleObject(pi.process, ms) != 0) return -1;
+      uint code;
+      GetExitCodeProcess(pi.process, out code);
+      return code;
+    } finally {
+      CloseHandle(pi.thread);
+      CloseHandle(pi.process);
+    }
+  }
+}
+'@
+  }
+  $iconLog = Join-Path $splashData 'Gesher\logs\apk-icons.log'
+  Remove-Item -LiteralPath $iconLog -ErrorAction SilentlyContinue
+  $iconLauncher = Join-Path $splashDir 'gesher-launch.exe'
+  $savedIconEnv = @{}
+  foreach ($v in 'LOCALAPPDATA', 'SPLASH_PROBE_ICON_FAIL', 'GESHER_PROFILE', 'GESHER_LAUNCH_DETACH', 'SPLASH_PROBE_STEPS') {
+    $savedIconEnv[$v] = [Environment]::GetEnvironmentVariable($v)
+  }
+  try {
+    $env:LOCALAPPDATA = $splashData
+    $env:SPLASH_PROBE_ICON_FAIL = '1'
+    foreach ($v in 'GESHER_PROFILE', 'GESHER_LAUNCH_DETACH', 'SPLASH_PROBE_STEPS') { [Environment]::SetEnvironmentVariable($v, $null) }
+    $iconPid = 0
+    $iconCode = [GesherHiddenRun]::Run($iconLauncher, "`"$iconLauncher`" apk-icon `"$probeApk`"", $splashDir, 60000, [ref]$iconPid)
+    if ($iconCode -eq -1) {
+      & "$env:SystemRoot\System32\taskkill.exe" /PID $iconPid /T /F | Out-Null
+      $problems += 'gesher-launch apk-icon (hidden, no handles): a failure did not end within 60 s (a message box nobody can answer?)'
+    } elseif ($iconCode -ne 6) {
+      $problems += "gesher-launch apk-icon (hidden, no handles): exit $iconCode, not the failing step's 6"
+    } else {
+      $logText = if (Test-Path -LiteralPath $iconLog) { [IO.File]::ReadAllText($iconLog) } else { '' }
+      if (-not ($logText.Contains($probeApk) -and $logText.Contains('exit code 6') -and $logText.Contains('ExceptionInInitializerError'))) {
+        $problems += "gesher-launch apk-icon (hidden, no handles): apk-icons.log lacks the failure ('$logText')"
+      } else {
+        Write-Host "gesher-launch apk-icon (hidden, no handles): exit 6, logged: $($logText.Trim())"
+      }
+    }
+  } catch {
+    $problems += "gesher-launch apk-icon (hidden, no handles): fixture error $_"
+  } finally {
+    foreach ($v in $savedIconEnv.Keys) { [Environment]::SetEnvironmentVariable($v, $savedIconEnv[$v]) }
+  }
 }
 if (-not $problems) {
   Write-Host "PASS  $splashName"
@@ -682,9 +768,11 @@ if (-not $problems) {
 # IExtractIconW::GetIconLocation) on a copy away from gesher-launch.exe (so it
 # draws nothing): an APK recorded in apk-icons.list (its size and last write
 # time; under %LOCALAPPDATA%\Gesher\data\system) is named with its app's .ico,
-# also as a copy (same size and time); an empty file gets gesher.ico, next to
-# the DLL.
-$extName = 'shell: the .apk icon handler names a recorded APK''s app icon (also for a copy), gesher.ico for others'
+# also as a copy (same size and time); one recorded only in the list apk-icon
+# keeps (under %LOCALAPPDATA%\Gesher\public-shell\desktop\apk-icon-data\system,
+# issue 990) is named with the icon drawn there; an empty file gets gesher.ico,
+# next to the DLL.
+$extName = 'shell: the .apk icon handler names a recorded APK''s app icon (also for a copy, and from apk-icon''s desktop list), gesher.ico for others'
 $problems = @()
 if (-not (Test-Path "$Dir/gesher_shellext.dll")) {
   $problems += "no $Dir/gesher_shellext.dll"
@@ -782,12 +870,17 @@ namespace GesherShellExtProbe {
   $extDir = Join-Path $shellOut 'shellext'
   $extData = Join-Path $shellOut 'localappdata'
   $extList = Join-Path $extData 'Gesher\data\system\apk-icons.list'
-  New-Item -ItemType Directory -Force $extDir, (Split-Path $extList) | Out-Null
+  $extDrawnList = Join-Path $extData 'Gesher\public-shell\desktop\apk-icon-data\system\apk-icons.list'
+  New-Item -ItemType Directory -Force $extDir, (Split-Path $extList), (Split-Path $extDrawnList) | Out-Null
   Copy-Item "$Dir/gesher_shellext.dll" $extDir -Force
   $recorded = Join-Path $shellOut 'recorded.apk'
   $copy = Join-Path $shellOut 'recorded-copy.apk'
   $empty = Join-Path $shellOut 'empty.apk'
   $appIco = Join-Path $shellOut 'recorded-app.ico'
+  $drawnApk = Join-Path $shellOut 'drawn.apk'
+  $drawnIco = Join-Path $shellOut 'drawn-app.ico'
+  [IO.File]::WriteAllBytes($drawnApk, [byte[]](0x50, 0x4B, 0x05, 0x06) + [byte[]]::new(19))
+  [IO.File]::WriteAllBytes($drawnIco, [byte[]](0, 0, 1, 0, 0, 0))
   [IO.File]::WriteAllBytes($recorded, [byte[]](0x50, 0x4B, 0x05, 0x06) + [byte[]]::new(18))
   [IO.File]::WriteAllBytes($empty, [byte[]]::new(0))
   [IO.File]::WriteAllBytes($appIco, [byte[]](0, 0, 1, 0, 0, 0))
@@ -799,6 +892,9 @@ namespace GesherShellExtProbe {
   $size = (Get-Item $recorded).Length
   # As AppShell.rememberApkQuietly writes it: size, time, .ico, package.
   [IO.File]::WriteAllText($extList, "$size`t$millis`t$appIco`tcom.example.recorded`n", [Text.UTF8Encoding]::new($false))
+  # As AppShell.apkIcon writes it from `gesher-app apk-icon`, in its desktop data.
+  [IO.File]::SetLastWriteTimeUtc($drawnApk, $when)
+  [IO.File]::WriteAllText($extDrawnList, "$((Get-Item $drawnApk).Length)`t$millis`t$drawnIco`tcom.example.drawn`n", [Text.UTF8Encoding]::new($false))
   $savedLocal = $env:LOCALAPPDATA
   $env:LOCALAPPDATA = $extData
   try {
@@ -809,6 +905,8 @@ namespace GesherShellExtProbe {
     if (($flags -band 0x2) -eq 0) { $problems += "the recorded APK's icon is not per instance (flags $flags)" }
     $icon = [GesherShellExtProbe.Handler]::IconOf($dll, $copy, [ref]$flags)
     if ($icon -ne $appIco) { $problems += "the copy's icon is '$icon', not $appIco" }
+    $icon = [GesherShellExtProbe.Handler]::IconOf($dll, $drawnApk, [ref]$flags)
+    if ($icon -ne $drawnIco) { $problems += "the APK apk-icon recorded in its desktop list has the icon '$icon', not $drawnIco" }
     $icon = [GesherShellExtProbe.Handler]::IconOf($dll, $empty, [ref]$flags)
     if ($icon -ne (Join-Path $extDir 'gesher.ico')) { $problems += "the empty file's icon is '$icon', not gesher.ico next to the DLL" }
     # Never unloaded: an object's destructor lowers the count before its Release

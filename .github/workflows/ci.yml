@@ -2847,9 +2847,10 @@ jobs:
           $out = Invoke-InstalledGesher apk-icon $iconApk 2>&1 | Out-String
           $code = $LASTEXITCODE
           Write-Host $out
-          $line = Get-Content "$env:LOCALAPPDATA\Gesher\data\system\apk-icons.list" -Encoding UTF8 | Where-Object { $_.StartsWith($key) } | Select-Object -First 1
+          # apk-icon keeps its drawn icons and their list in its own desktop data (issue 990).
+          $line = Get-Content "$env:LOCALAPPDATA\Gesher\public-shell\desktop\apk-icon-data\system\apk-icons.list" -Encoding UTF8 | Where-Object { $_.StartsWith($key) } | Select-Object -First 1
           $drawnIco = if ($line) { ($line -split "`t")[2] } else { '' }
-          if ($code -ne 0 -or $drawnIco -notlike "$env:LOCALAPPDATA\Gesher\data\system\apk-icons\*.ico") { throw "gesher-app apk-icon recorded no drawn icon for $iconApk (exit $code, line '$line')" }
+          if ($code -ne 0 -or $drawnIco -notlike "$env:LOCALAPPDATA\Gesher\public-shell\desktop\apk-icon-data\system\apk-icons\*.ico") { throw "gesher-app apk-icon recorded no drawn icon for $iconApk (exit $code, line '$line')" }
           $problems = @(Test-AppIco $drawnIco @{ '2,2' = 'transparent'; '128,128' = @(0xFF, 0xFF, 0xFF); '128,30' = @(0x1E, 0x63, 0xD6) })
           if ($problems) { throw "The icon gesher-app apk-icon drew for components.apk: $($problems -join '; ')" }
           'PASS  installer: gesher-app apk-icon draws an APK''s adaptive icon without installing it and records it in apk-icons.list' | Tee-Object -Append $env:GITHUB_STEP_SUMMARY

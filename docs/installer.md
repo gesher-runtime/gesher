@@ -292,12 +292,22 @@ Each APK or split APK bundle's icon comes from `gesher_shellext.dll`
 (`compat/shell/gesher_shellext.cc`), loaded by Explorer: its app's icon. It
 parses no APK: it looks the file (its size and last write time) up in
 `%LOCALAPPDATA%\Gesher\data\system\apk-icons.list`, which `gesher-app install`
-and launches fill with the shortcut's `.ico`. An APK not listed shows Gesher's
+and launches of a desktop device fill with the shortcut's `.ico`, then in
+`%LOCALAPPDATA%\Gesher\public-shell\desktop\apk-icon-data\system\apk-icons.list`.
+An APK not listed shows Gesher's
 icon at first, while the handler runs `gesher-launch.exe apk-icon "<file>"` in
 the background (no window; once per file, at most two at once, not for an empty
 file or one still being written). That command draws the app's icon without
-installing it into `data\system\apk-icons\<size>-<time>.ico`, records it, and
-Explorer shows it. Bundles are read in a temporary directory without installing
+installing it into `public-shell\desktop\apk-icon-data\system\apk-icons\<size>-<time>.ico`
+under the profile, records it in that second list, and Explorer shows it. Like
+`apk-info` below, this desktop process uses `public-shell/desktop/apk-icon-data`
+for ART and system properties, with inherited property-root overrides cleared,
+so it works while a protected device keeps the profile's `data` sealed; its log
+stays `%LOCALAPPDATA%\Gesher\logs\apk-icons.log`. Nobody can answer a dialog
+for this background run: when it fails, `gesher-launch` shows none, appends the
+failure (the file, the exit code and the reason) to `apk-icons.log` and exits
+with that exit code. The handler ends a run, with every process it started,
+that has not finished after 3 minutes. Bundles are read in a temporary directory without installing
 the app: the base APK supplies package metadata and the resource splits supply
 the density-specific images. The cache key remains that of the original bundle.
 Temporary icon files have unique names, and complete icon lists are published by
