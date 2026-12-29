@@ -70,8 +70,9 @@ Design: [0085](decisions/0085-bluetooth-host-radio.md). Tests:
   list, BLUETOOTH_CONNECT or BLUETOOTH below API 31, as the module's
   `getBondedDevices`). The watch publishes a state together with its paired devices,
   before it broadcasts the change (it reads the radio again after Windows lists them, and
-  a radio switched off meanwhile is looked at again, at most 3 times, so on is never
-  published with the empty list of the radio off; `tools/test_bluetooth_watch_contracts.py`),
+  a radio switched off meanwhile is looked at again, at most 3 times; a switch off and on
+  again between the two readings is caught by the watch's next look, which Windows'
+  change signal starts at once; `tools/test_bluetooth_watch_contracts.py`),
   and `BONDED` before the watch's first look lists
   Windows' paired devices itself, so an app that reads the radio on never gets an empty
   list only because the watch has not looked yet. The app's process keeps the service's
