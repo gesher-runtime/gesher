@@ -56,15 +56,19 @@ const GUID kIncludedValue = {0x6e400011, 0xb5a3, 0xf393,
 std::atomic<bool> gOn{true};
 std::atomic<bool> gSpeakerPaired{false};  // the speaker can be paired (Pair) and unpaired
 
-// The watch's change signal: radio switches and pairings.
+// The watch's change signal: radio switches and pairings. Every watch sees every change: a
+// test process runs several BluetoothManagerServices, each with its own watch thread, and a
+// single flag that the first waiter clears would let one watch take another's change (that
+// watch then keeps a stale look until its next poll). So a change counts up, and each
+// waiting thread remembers the last count it saw (WaitForChange).
 std::mutex gChangeMu;
 std::condition_variable gChangeCv;
-bool gChanged = false;
+uint64_t gChanges = 0;  // guarded by gChangeMu
 
 void SignalChange() {
   {
     std::lock_guard<std::mutex> lock(gChangeMu);
-    gChanged = true;
+    ++gChanges;
   }
   gChangeCv.notify_all();
 }
@@ -571,12 +575,15 @@ class Test final : public Backend {
   }
 
   bool WaitForChange(int timeoutMs) override {
+    // This thread's last seen change. 0 before its first wait: a change made before then
+    // still counts, as Windows' own signal stays set until it is waited for.
+    thread_local uint64_t seen = 0;
     std::unique_lock<std::mutex> lock(gChangeMu);
     gChangeCv.wait_for(lock, std::chrono::milliseconds(timeoutMs < 0 ? 0 : timeoutMs),
-                       [] { return gChanged; });
-    bool was = gChanged;
-    gChanged = false;
-    return was;
+                       [] { return gChanges != seen; });
+    bool changed = gChanges != seen;
+    seen = gChanges;
+    return changed;
   }
 
   HRESULT Inquiry(int seconds, const std::atomic<bool>* cancel,
