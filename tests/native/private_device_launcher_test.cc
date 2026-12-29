@@ -30,6 +30,7 @@ PrivateDeviceRequest captured;
 DWORD transport = ERROR_SUCCESS, response = ERROR_ACCESS_DENIED;
 std::string response_output;
 bool echo_request = false;  // elevated test child only: answer with the request it received
+bool portable_prompt = false;  // elevated test child only: the device asks for a new portable password
 int calls = 0, checks = 0;
 struct SyncReplies {
   bool enabled = false;
@@ -1156,6 +1157,13 @@ void LaunchFailureFile() {
 namespace gesher::usb_storage {
 DWORD CallPrivateDevice(const PrivateDeviceRequest& request, PrivateDeviceReply* reply) {
   ++calls; captured = request; reply->status = response; reply->output = response_output;
+  if (portable_prompt) {
+    // A portable profile without a password yet, as the authority answers it.
+    reply->output.clear();
+    reply->status = request.portable_unlock ? ERROR_SUCCESS : ERROR_PASSWORD_RESTRICTION;
+    reply->portable_prompt = request.portable_unlock ? PortableUnlockPrompt::kNone : PortableUnlockPrompt::kSetup;
+    return ERROR_SUCCESS;
+  }
   if (echo_request) {
     const auto* wide = reinterpret_cast<const wchar_t*>(request.profile.data());
     const int size = WideCharToMultiByte(CP_UTF8, 0, wide, static_cast<int>(request.profile.size()),
@@ -1265,6 +1273,7 @@ struct ElevationFixture {
   bool foreign_writer = false;           // the launching process writes first
   DWORD foreign_result = ERROR_GEN_FAILURE;
 } elevation;
+std::atomic<DWORD> elevated_child{0};  // the fixture's last child, read by prompt watchers
 
 std::vector<std::wstring> SplitCommandLine(const std::wstring& parameters) {
   const std::wstring line = L"image " + parameters;
@@ -1290,11 +1299,16 @@ BOOL ExecuteElevationFixture(SHELLEXECUTEINFOW* run) {
   std::wstring command = L"\"" + std::wstring(run->lpFile) + L"\" " + run->lpParameters;
   STARTUPINFOW startup{};
   startup.cb = sizeof(startup);
+  // Like ShellExecute, the requested show state is the child's startup show
+  // state (applied to its first top-level window).
+  startup.dwFlags = STARTF_USESHOWWINDOW;
+  startup.wShowWindow = static_cast<WORD>(run->nShow);
   PROCESS_INFORMATION child{};
   // Like ShellExecute, the child inherits no handle, including this stdout.
   if (!CreateProcessW(run->lpFile, command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
                       nullptr, nullptr, &startup, &child)) return FALSE;
   CloseHandle(child.hThread);
+  elevated_child = child.dwProcessId;
   if (elevation.foreign_writer) {
     // Another process in the requesting user's session writes before the
     // launched child: a correct reply from the wrong writer.
@@ -1443,6 +1457,10 @@ int ElevatedChild(int argc, wchar_t** argv) {
   GetEnvironmentVariableW(L"GESHER_TEST_ELEVATED_MODE", mode, std::size(mode));
   const std::wstring_view kind(mode);
   if (kind == L"missing" || kind == L"foreign") return ERROR_SUCCESS;  // exits without a reply
+  if (kind == L"portable-prompt") {
+    portable_prompt = true;
+    return gesher::shell::RoutePrivateDevice(argc, argv).value_or(ERROR_INVALID_FUNCTION);
+  }
   if (kind == L"late-error" || kind == L"large-late-error") {
     // Deliver a complete reply, then fail: the data must not survive the status.
     for (int i = 0; i + 1 < argc; ++i)
@@ -1831,6 +1849,122 @@ void StateQueriesNeverElevate() {
       "restore the profile selection");
   std::puts("PASS state queries: a stopped authority service is not started and no elevation is asked for");
 }
+
+// ---- Prompts of the hidden elevated retry (issue 989) ----------------------
+// Waits for a top-level dialog of the process `pid` names (0 until it starts)
+// to be visible and answers it with `answer`, as a user would. A prompt that
+// stays hidden (or never comes) is not answerable: its process is ended then,
+// so the launcher waiting for it returns.
+struct PromptWatch {
+  const std::atomic<DWORD>* pid;
+  WORD answer;
+  int password_control;  // the dialog has this ES_PASSWORD edit (0: any dialog)
+  const wchar_t* title;  // the dialog has this title (nullptr: any)
+  bool found = false, visible = false;
+};
+struct PromptSearch { DWORD pid; const PromptWatch* watch; HWND dialog; };
+BOOL CALLBACK FindPrompt(HWND window, LPARAM data) {
+  auto* search = reinterpret_cast<PromptSearch*>(data);
+  DWORD owner = 0;
+  GetWindowThreadProcessId(window, &owner);
+  wchar_t kind[16]{}, title[64]{};
+  if (owner != search->pid || !GetClassNameW(window, kind, std::size(kind)) ||
+      std::wstring_view(kind) != L"#32770") return TRUE;
+  GetWindowTextW(window, title, std::size(title));
+  if (search->watch->title && std::wstring_view(title) != search->watch->title) return TRUE;
+  if (search->watch->password_control) {
+    const HWND edit = GetDlgItem(window, search->watch->password_control);
+    if (!edit || !(GetWindowLongW(edit, GWL_STYLE) & ES_PASSWORD)) return TRUE;
+  }
+  search->dialog = window;
+  return FALSE;
+}
+DWORD WINAPI WatchPrompt(void* data) {
+  auto* watch = static_cast<PromptWatch*>(data);
+  const ULONGLONG deadline = GetTickCount64() + 20000;
+  DWORD pid = 0;
+  int shown = 0;  // consecutive looks that saw it visible: it stays so
+  while (GetTickCount64() < deadline) {
+    pid = watch->pid->load();
+    PromptSearch search{pid, watch, nullptr};
+    if (pid) EnumWindows(FindPrompt, reinterpret_cast<LPARAM>(&search));
+    if (search.dialog) watch->found = true;
+    shown = search.dialog && IsWindowVisible(search.dialog) && !IsIconic(search.dialog) ? shown + 1 : 0;
+    if (shown == 5) {
+      watch->visible = true;
+      PostMessageW(search.dialog, WM_COMMAND, watch->answer, 0);
+      return 0;
+    }
+    Sleep(20);
+  }
+  if (pid) {
+    const HANDLE process = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
+    if (process) { TerminateProcess(process, ERROR_TIMEOUT); CloseHandle(process); }
+  }
+  return 0;
+}
+
+// The elevated retry is started hidden (SW_HIDE, for its console), and the
+// fixture passes that on as ShellExecute does. The portable password dialog it
+// shows through the production launcher, and the isolation warning, must still
+// be visible: the launcher (and the Control Center) waits for their answer.
+// Wine never applies the startup show state to a window; Windows does.
+void HiddenElevatedPrompts() {
+  const DWORD saved_transport = transport, saved_response = response;
+  const std::string saved_output = response_output;
+  transport = ERROR_SUCCESS; response = ERROR_ELEVATION_REQUIRED; response_output.clear();
+  elevation = {}; elevated_child = 0;
+  SetMode(L"portable-prompt");
+  PromptWatch password{&elevated_child, IDCANCEL, 100, nullptr};
+  HANDLE watcher = CreateThread(nullptr, 0, WatchPrompt, &password, 0, nullptr);
+  Check(watcher != nullptr, "watch the elevated retry's password prompt");
+  const auto result = CaptureRoute({L"--private-profile", L"C:\\Hidden Prompt Fixture", L"start"});
+  Check(WaitForSingleObject(watcher, 30000) == WAIT_OBJECT_0, "the password prompt watcher ends");
+  CloseHandle(watcher);
+  const auto split = SplitCommandLine(elevation.parameters);
+  Check(elevation.calls == 1 && elevation.show == SW_HIDE && split.size() == 5 &&
+        split[1] == L"--private-elevated" && split[4] == L"start",
+        "a first portable start retries elevated and hidden");
+  Check(password.found, "the hidden elevated retry shows the portable password dialog");
+  Check(password.visible, "the portable password dialog of the hidden elevated retry is visible (issue 989)");
+  Check(static_cast<DWORD>(result.rc) == ERROR_CANCELLED,
+        "cancelling the elevated retry's password dialog cancels the start");
+
+  // The isolation warning, as the elevated retry of `app-isolation PACKAGE
+  // unisolated` shows it before any device call (an administrator's own
+  // launcher shows it directly, so it is started here as ElevatedRun would).
+  wchar_t image[32768]{};
+  Check(GetModuleFileNameW(nullptr, image, std::size(image)) != 0, "resolve test image");
+  std::wstring command = L"\"" + std::wstring(image) +
+      L"\" --private-elevated --private-profile fixture app-isolation org.example.app unisolated";
+  STARTUPINFOW startup{};
+  startup.cb = sizeof(startup);
+  startup.dwFlags = STARTF_USESHOWWINDOW;
+  startup.wShowWindow = SW_HIDE;
+  PROCESS_INFORMATION child{};
+  std::atomic<DWORD> isolation_child{0};
+  PromptWatch warning{&isolation_child, IDNO, 0, L"Gesher app isolation"};
+  SetMode(L"rows");
+  Check(CreateProcessW(image, command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr,
+                       &startup, &child) != FALSE, "start a hidden elevated isolation change");
+  CloseHandle(child.hThread);
+  isolation_child = child.dwProcessId;
+  watcher = CreateThread(nullptr, 0, WatchPrompt, &warning, 0, nullptr);
+  Check(watcher != nullptr, "watch the isolation warning");
+  Check(WaitForSingleObject(watcher, 30000) == WAIT_OBJECT_0 &&
+        WaitForSingleObject(child.hProcess, 30000) == WAIT_OBJECT_0, "the isolation warning watcher ends");
+  CloseHandle(watcher);
+  DWORD exit_code = 0;
+  Check(GetExitCodeProcess(child.hProcess, &exit_code) != FALSE, "isolation change exit code");
+  CloseHandle(child.hProcess);
+  Check(warning.found, "the hidden elevated retry shows the isolation warning");
+  Check(warning.visible, "the isolation warning of the hidden elevated retry is visible");
+  Check(exit_code == ERROR_CANCELLED, "declining the isolation warning cancels the change");
+
+  transport = saved_transport; response = saved_response; response_output = saved_output;
+  elevation = {}; SetMode(nullptr);
+  std::puts("PASS hidden elevated retry: its portable password dialog and isolation warning are visible");
+}
 #endif
 
 // Real Windows access checks and pipe opens against Receiver's production
@@ -2071,6 +2205,7 @@ int wmain(int argc, wchar_t** argv) {
   ReaderRetention();
   AccountElevation();
   StateQueriesNeverElevate();
+  HiddenElevatedPrompts();
 #endif
   HeldCodeCheck();
   PublishedFiles();
