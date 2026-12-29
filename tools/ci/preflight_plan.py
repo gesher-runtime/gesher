@@ -68,6 +68,7 @@ STEP_GROUPS = {
     'Validate user interface translations': 'platform',
     'App crash diagnosis and best-effort reporting contracts': 'platform',
     'Protected startup timing diagnostics': 'platform',
+    'Protected installation fence after a failed stop': 'platform',
 }
 
 # All executable source references were checked before mapping these entry points.
@@ -141,6 +142,7 @@ SCRIPT_GROUPS = {
     'tools/test_inotify_records.py': {'media'},
     'tools/test_input_key_contracts.py': {'platform'},
     'tools/test_input_surface_callbacks.py': {'native'},
+    'tools/test_installation_stop_failure.py': {'platform'},
     'tools/test_jni_argument_storage.py': {'media'},
     'tools/test_jni_getenv_boundary.py': {'native'},
     'tools/test_jni_stub_retirement.py': {'native'},

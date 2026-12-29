@@ -675,6 +675,7 @@ class Session {
   DWORD PinApk(const std::wstring& path, const std::wstring& digest, Handle* file);
   DWORD PinArchives(const wire::SpawnIdentity& identity, std::vector<Handle>* pins);
   DWORD ChangeInstallation(Entry& entry, const wire::Request& request, const std::vector<std::byte>& payload);
+  void LiftFailedStopFence(const std::wstring& package, const std::wstring& owner);
   DWORD RetireOwner(const std::wstring& package, const std::wstring& owner);
   DWORD Isolation(Entry& entry, const wire::Request& request, const std::vector<std::byte>& payload);
   PrivatePackageTransition Transition(const std::wstring& package, const std::wstring& owner, bool desktop);
@@ -1693,7 +1694,7 @@ DWORD Session::ChangeInstallation(Entry& entry, const wire::Request& request,
   if (options_.persistent_device && request.operation == wire::Operation::kRevokeInstallation) {
     auto transition = Transition(package, owner, false); PrivatePackageMode mode{};
     status = QueryPrivatePackageTransition(transition, &mode);
-    if (status != ERROR_SUCCESS) return status;
+    if (status != ERROR_SUCCESS) return failure(status, "installation.revoke-query-data-mode");
     if (mode == PrivatePackageMode::kPendingPrivate || mode == PrivatePackageMode::kPendingDesktop) return ERROR_BUSY;
   }
   const auto key = std::make_pair(package, owner);
@@ -1710,7 +1711,16 @@ DWORD Session::ChangeInstallation(Entry& entry, const wire::Request& request,
   status = registration_->RevokeInstallation(owner);
   if (status != ERROR_SUCCESS) return failure(status, "installation.revoke-binder");
   status = StopInstallation(package, owner);
-  if (status != ERROR_SUCCESS) return failure(status, "installation.stop-users");
+  if (status != ERROR_SUCCESS) {
+    // A stop-only fence that could not stop every process changed nothing:
+    // the system server gives up the update, uninstall or isolation change
+    // that asked for it. Lift this request's own fence again, or every later
+    // launch is refused until the device restarts and the change can never be
+    // retried (#988). Launches from before the stop stay refused
+    // (stopped_through_), and a fence that was already up stays.
+    if (request.operation == wire::Operation::kStopInstallation && !already_revoked) LiftFailedStopFence(package, owner);
+    return failure(status, "installation.stop-users");
+  }
   if (request.operation == wire::Operation::kRestoreInstallation ||
       (request.operation == wire::Operation::kStopInstallation && !already_revoked)) {
     if (options_.persistent_device && request.operation == wire::Operation::kRestoreInstallation) {
@@ -1762,6 +1772,19 @@ DWORD Session::ChangeInstallation(Entry& entry, const wire::Request& request,
       NoteSlowRestore(root_ + L"\\logs", package, GetTickCount64() - began, timing);
   }
   return ERROR_SUCCESS;
+}
+
+void Session::LiftFailedStopFence(const std::wstring& package, const std::wstring& owner) {
+  // As a successful stop readmits the installation: never a retired owner, and
+  // the authority's own fence only once the binder registration is back.
+  std::wstring owner_directory;
+  DWORD status = PrepareOwnerDirectory(package, &owner_directory);
+  ProtectedOwnerJournal journal;
+  if (status == ERROR_SUCCESS) status = journal.Open(owner_directory);
+  bool retired = false;
+  if (status == ERROR_SUCCESS) status = journal.Retired(owner, &retired);
+  if (status != ERROR_SUCCESS || retired) return;
+  if (registration_->RestoreInstallation(owner) == ERROR_SUCCESS) revoked_installations_.erase({package, owner});
 }
 
 PrivatePackageTransition Session::Transition(const std::wstring& package, const std::wstring& owner, bool desktop) {
@@ -1819,10 +1842,22 @@ DWORD Session::Isolation(Entry& entry, const wire::Request& request, const std::
   if (status != ERROR_SUCCESS) return failure(status, "isolation.pin-owner");
   auto transition = Transition(package, owner, request.flags != 0);
   if (request.operation == wire::Operation::kPrepareIsolation) {
+    const bool already_revoked = revoked_installations_.count({package, owner}) != 0;
     const char* phase = "isolation.prepare";
     transition.diagnostic_stage = &phase;
     status = PreparePrivatePackageTransition(transition);
-    if (status != ERROR_SUCCESS) RecordStartup(root_ + L"\\logs", phase, status);
+    if (status != ERROR_SUCCESS) {
+      RecordStartup(root_ + L"\\logs", phase, status);
+      // A preparation that failed before it marked the data pending changed
+      // nothing, and the system server gives the change up: lift the fence its
+      // stop put up, so the app keeps running in its current mode (#988). A
+      // pending transition stays fenced until it is finished.
+      PrivatePackageMode mode{};
+      if (!already_revoked && revoked_installations_.count({package, owner}) &&
+          QueryPrivatePackageTransition(transition, &mode) == ERROR_SUCCESS &&
+          (mode == PrivatePackageMode::kPrivate || mode == PrivatePackageMode::kDesktop))
+        LiftFailedStopFence(package, owner);
+    }
     return status;
   }
   PrivatePackageMode mode{};
