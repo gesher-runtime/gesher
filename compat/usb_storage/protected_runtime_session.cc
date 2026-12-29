@@ -675,7 +675,7 @@ class Session {
   DWORD PinApk(const std::wstring& path, const std::wstring& digest, Handle* file);
   DWORD PinArchives(const wire::SpawnIdentity& identity, std::vector<Handle>* pins);
   DWORD ChangeInstallation(Entry& entry, const wire::Request& request, const std::vector<std::byte>& payload);
-  void LiftFailedStopFence(const std::wstring& package, const std::wstring& owner);
+  const char* LiftFailedStopFence(const std::wstring& package, const std::wstring& owner);
   DWORD RetireOwner(const std::wstring& package, const std::wstring& owner);
   DWORD Isolation(Entry& entry, const wire::Request& request, const std::vector<std::byte>& payload);
   PrivatePackageTransition Transition(const std::wstring& package, const std::wstring& owner, bool desktop);
@@ -1671,8 +1671,10 @@ DWORD Session::StopInstallation(const std::wstring& package, const std::wstring&
 }
 DWORD Session::ChangeInstallation(Entry& entry, const wire::Request& request,
     const std::vector<std::byte>& payload) {
-  const auto failure = [this](DWORD status, const char* phase) {
-    RecordStartup(directory_, phase, status, {}, "none", {}, {}, nullptr, LifecycleLog::kInstallation);
+  // detail: where lifting a failed stop's fence stopped (LiftFailedStopFence),
+  // in the record's launch_stage field, which no other installation record uses.
+  const auto failure = [this](DWORD status, const char* phase, const char* detail = "none") {
+    RecordStartup(directory_, phase, status, {}, detail, {}, {}, nullptr, LifecycleLog::kInstallation);
     return status;
   };
   if (!entry.system_server || !entry.initialized || request.pid || request.start_time || request.uid ||
@@ -1709,7 +1711,13 @@ DWORD Session::ChangeInstallation(Entry& entry, const wire::Request& request,
     if (status != ERROR_SUCCESS) return failure(status, "installation.write-revoke-marker");
   }
   status = registration_->RevokeInstallation(owner);
-  if (status != ERROR_SUCCESS) return failure(status, "installation.revoke-binder");
+  if (status != ERROR_SUCCESS) {
+    // A stop-only fence whose binder revocation failed stopped nothing: lift
+    // it as when its stop fails (#988).
+    const char* lift = request.operation == wire::Operation::kStopInstallation && !already_revoked
+        ? LiftFailedStopFence(package, owner) : nullptr;
+    return failure(status, "installation.revoke-binder", lift ? lift : "none");
+  }
   status = StopInstallation(package, owner);
   if (status != ERROR_SUCCESS) {
     // A stop-only fence that could not stop every process changed nothing:
@@ -1717,9 +1725,12 @@ DWORD Session::ChangeInstallation(Entry& entry, const wire::Request& request,
     // that asked for it. Lift this request's own fence again, or every later
     // launch is refused until the device restarts and the change can never be
     // retried (#988). Launches from before the stop stay refused
-    // (stopped_through_), and a fence that was already up stays.
-    if (request.operation == wire::Operation::kStopInstallation && !already_revoked) LiftFailedStopFence(package, owner);
-    return failure(status, "installation.stop-users");
+    // (stopped_through_), and a fence that was already up stays. The stop's
+    // record stays the reported stage (the log keeps only the last record);
+    // where the lift stopped goes with it.
+    const char* lift = request.operation == wire::Operation::kStopInstallation && !already_revoked
+        ? LiftFailedStopFence(package, owner) : nullptr;
+    return failure(status, "installation.stop-users", lift ? lift : "none");
   }
   if (request.operation == wire::Operation::kRestoreInstallation ||
       (request.operation == wire::Operation::kStopInstallation && !already_revoked)) {
@@ -1774,17 +1785,22 @@ DWORD Session::ChangeInstallation(Entry& entry, const wire::Request& request,
   return ERROR_SUCCESS;
 }
 
-void Session::LiftFailedStopFence(const std::wstring& package, const std::wstring& owner) {
+const char* Session::LiftFailedStopFence(const std::wstring& package, const std::wstring& owner) {
   // As a successful stop readmits the installation: never a retired owner, and
   // the authority's own fence only once the binder registration is back.
+  // Returns where the fence stayed up, for the failure's record, or nullptr
+  // once it is lifted.
   std::wstring owner_directory;
   DWORD status = PrepareOwnerDirectory(package, &owner_directory);
+  if (status != ERROR_SUCCESS) return "installation.lift-fence-owner-directory";
   ProtectedOwnerJournal journal;
-  if (status == ERROR_SUCCESS) status = journal.Open(owner_directory);
+  status = journal.Open(owner_directory);
   bool retired = false;
   if (status == ERROR_SUCCESS) status = journal.Retired(owner, &retired);
-  if (status != ERROR_SUCCESS || retired) return;
-  if (registration_->RestoreInstallation(owner) == ERROR_SUCCESS) revoked_installations_.erase({package, owner});
+  if (status != ERROR_SUCCESS || retired) return "installation.lift-fence-owner-journal";
+  if (registration_->RestoreInstallation(owner) != ERROR_SUCCESS) return "installation.lift-fence-restore-binder";
+  revoked_installations_.erase({package, owner});
+  return nullptr;
 }
 
 PrivatePackageTransition Session::Transition(const std::wstring& package, const std::wstring& owner, bool desktop) {
@@ -1847,16 +1863,19 @@ DWORD Session::Isolation(Entry& entry, const wire::Request& request, const std::
     transition.diagnostic_stage = &phase;
     status = PreparePrivatePackageTransition(transition);
     if (status != ERROR_SUCCESS) {
-      RecordStartup(root_ + L"\\logs", phase, status);
+      const char* const failed_phase = phase;  // recorded after the lift below
       // A preparation that failed before it marked the data pending changed
       // nothing, and the system server gives the change up: lift the fence its
       // stop put up, so the app keeps running in its current mode (#988). A
-      // pending transition stays fenced until it is finished.
+      // pending transition stays fenced until it is finished. Where the lift
+      // stopped goes with the preparation's record.
       PrivatePackageMode mode{};
+      const char* lift = nullptr;
       if (!already_revoked && revoked_installations_.count({package, owner}) &&
           QueryPrivatePackageTransition(transition, &mode) == ERROR_SUCCESS &&
           (mode == PrivatePackageMode::kPrivate || mode == PrivatePackageMode::kDesktop))
-        LiftFailedStopFence(package, owner);
+        lift = LiftFailedStopFence(package, owner);
+      RecordStartup(root_ + L"\\logs", failed_phase, status, {}, lift ? lift : "none");
     }
     return status;
   }

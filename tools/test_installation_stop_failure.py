@@ -6,11 +6,13 @@ Session::Transition and Session::LiftFailedStopFence
 (compat/usb_storage/protected_runtime_session.cc) with the host C++ compiler
 against a fake authority: a fake binder registration, StopInstallation and data
 transition. It checks that a stop-only fence (the system server's force stop
-before an update, an uninstall or an isolation change) and an isolation
-preparation whose stop fails both lift the fence they put up, so later launches
-are admitted and the change can be tried again, while a fence that was already
-up, an uninstall's own revocation, a pending transition and a retired owner stay
-fenced. Nothing here runs Windows or a protected device.
+before an update, an uninstall or an isolation change) whose binder revocation
+or stop fails, and an isolation preparation whose stop fails, lift the fence
+they put up, so later launches are admitted and the change can be tried again,
+while a fence that was already up, an uninstall's own revocation, a pending or
+unreadable transition, a retired owner and a fence whose binder restore failed
+stay fenced, and that the failure's record keeps its stage and names where the
+lift stopped. Nothing here runs Windows or a protected device.
 """
 from __future__ import annotations
 
@@ -71,11 +73,15 @@ enum class LifecycleLog { kStartup, kInstallation, kAbstractTransport };
 struct ProtectedIdentityCleanup {};
 struct StartupExits {};
 std::vector<std::string> g_records;
+// A record is "stage=status", followed by its launch_stage when it has one
+// (where lifting a failed stop's fence stopped).
 void RecordStartup(const std::wstring&, const char* stage, DWORD status,
-                   const ProtectedIdentityCleanup& = {}, const char* = "none", const StartupExits& = {},
+                   const ProtectedIdentityCleanup& = {}, const char* launch_stage = "none", const StartupExits& = {},
                    std::string_view = {}, const char* = nullptr, LifecycleLog = LifecycleLog::kStartup,
                    const char* = nullptr) noexcept {
-  g_records.push_back(std::string(stage) + "=" + std::to_string(status));
+  std::string record = std::string(stage) + "=" + std::to_string(status);
+  if (std::string_view(launch_stage) != "none") record += std::string(" ") + launch_stage;
+  g_records.push_back(record);
 }
 struct RestoreTiming {
   ULONGLONG refresh_ms = 0, grants_ms = 0;
@@ -104,9 +110,11 @@ struct PrivatePackageTransition {
 // The fake data transition: its mode, and how a preparation fails.
 PrivatePackageMode g_mode = PrivatePackageMode::kPrivate;
 DWORD g_open_failure = ERROR_SUCCESS;  // before the preparation's stop (isolation.transaction-open)
+DWORD g_query_failure = ERROR_SUCCESS; // only reading the data mode fails
 bool g_pending_then_fail = false;      // fails after marking the data pending
 DWORD QueryPrivatePackageTransition(const PrivatePackageTransition&, PrivatePackageMode* mode) {
   if (g_open_failure) return g_open_failure;
+  if (g_query_failure) return g_query_failure;
   *mode = g_mode; return ERROR_SUCCESS;
 }
 DWORD PreparePrivatePackageTransition(const PrivatePackageTransition& spec) {
@@ -140,11 +148,17 @@ struct Entry {
   std::wstring package, installation;
 };
 // The binder registration: revoked owners are refused by the binder authority.
+// As ProtectedPeers, restoring an owner that is not revoked succeeds.
 struct Registration {
   std::set<std::wstring> revoked;
-  DWORD RevokeInstallation(const std::wstring& owner) { revoked.insert(owner); return ERROR_SUCCESS; }
+  DWORD revoke_result = ERROR_SUCCESS, restore_result = ERROR_SUCCESS;
+  DWORD RevokeInstallation(const std::wstring& owner) {
+    if (revoke_result) return revoke_result;
+    revoked.insert(owner); return ERROR_SUCCESS;
+  }
   DWORD RestoreInstallation(const std::wstring& owner) {
-    return revoked.erase(owner) ? ERROR_SUCCESS : ERROR_INVALID_PARAMETER;
+    if (restore_result) return restore_result;
+    revoked.erase(owner); return ERROR_SUCCESS;
   }
 };
 struct Options { bool persistent_device = true; };
@@ -166,7 +180,7 @@ class Session {
   std::set<std::pair<std::wstring, std::wstring>> revoked_installations_;
   std::map<std::pair<std::wstring, std::wstring>, unsigned long long> stopped_through_;
  private:
-  void LiftFailedStopFence(const std::wstring& package, const std::wstring& owner);
+  const char* LiftFailedStopFence(const std::wstring& package, const std::wstring& owner);
   PrivatePackageTransition Transition(const std::wstring& package, const std::wstring& owner, bool desktop);
   DWORD StopInstallation(const std::wstring&, const std::wstring&) { ++stops; return stop_result; }
   DWORD RetireOwner(const std::wstring&, const std::wstring&) { return ERROR_SUCCESS; }
@@ -197,7 +211,8 @@ void Check(bool ok, const char* what) {
   if (!ok) { std::fprintf(stderr, "FAIL %s\n", what); ++failures; }
 }
 void Reset() {
-  g_mode = PrivatePackageMode::kPrivate; g_open_failure = ERROR_SUCCESS; g_pending_then_fail = false;
+  g_mode = PrivatePackageMode::kPrivate; g_open_failure = ERROR_SUCCESS; g_query_failure = ERROR_SUCCESS;
+  g_pending_then_fail = false;
   g_retired = false; g_records.clear(); g_markers.clear();
 }
 DWORD Change(Session& session, wire::Operation operation, unsigned long long stop_through = 0) {
@@ -238,6 +253,7 @@ int main() {
           "the committed change readmits launches in the new mode");
     session.stop_result = ERROR_ACCESS_DENIED;
     Check(Change(session, wire::Operation::kRevokeInstallation) == ERROR_ACCESS_DENIED, "an uninstall's failed stop is reported");
+    Check(!session.LaunchAdmitted(kPackage, kOwner), "an uninstall's failed stop keeps its revocation");
     session.stop_result = ERROR_SUCCESS;
     Check(Change(session, wire::Operation::kRevokeInstallation) == ERROR_SUCCESS, "the uninstall's revocation can be retried");
     Check(!session.LaunchAdmitted(kPackage, kOwner), "an uninstall's revocation stays");
@@ -257,6 +273,39 @@ int main() {
     Reset(); Session session; session.stop_result = ERROR_ACCESS_DENIED; g_retired = true;
     Check(Change(session, wire::Operation::kStopInstallation, 3) == ERROR_ACCESS_DENIED, "a retired owner's failed stop");
     Check(!session.LaunchAdmitted(kPackage, kOwner), "a retired owner stays fenced");
+    Check(Recorded("installation.stop-users=5 installation.lift-fence-owner-journal"),
+          "a retired owner's kept fence is recorded with the stop");
+  }
+  {
+    // The fence is lifted only once the binder registration is restored.
+    Reset(); Session session; session.stop_result = ERROR_ACCESS_DENIED;
+    session.registration_->restore_result = ERROR_GEN_FAILURE;
+    Check(Change(session, wire::Operation::kStopInstallation, 3) == ERROR_ACCESS_DENIED, "a failed stop whose restore fails");
+    Check(session.revoked_installations_.count({kPackage, kOwner}) && !session.LaunchAdmitted(kPackage, kOwner),
+          "a failed stop whose binder restore failed stays fenced");
+    Check(Recorded("installation.stop-users=5 installation.lift-fence-restore-binder"),
+          "the failed restore is recorded with the stop, which stays the reported stage");
+    session.registration_->restore_result = ERROR_SUCCESS; session.stop_result = ERROR_SUCCESS;
+    Check(Change(session, wire::Operation::kStopInstallation, 5) == ERROR_SUCCESS &&
+          !session.LaunchAdmitted(kPackage, kOwner), "a later stop finds the fence still up and keeps it");
+  }
+  {
+    // A stop-only fence whose binder revocation failed stopped nothing.
+    Reset(); Session session; session.registration_->revoke_result = ERROR_GEN_FAILURE;
+    Check(Change(session, wire::Operation::kStopInstallation, 7) == ERROR_GEN_FAILURE, "a failed binder revocation");
+    Check(Recorded("installation.revoke-binder=31"), "a failed binder revocation is recorded");
+    Check(session.stops == 0 && session.LaunchAdmitted(kPackage, kOwner),
+          "a failed binder revocation leaves no fence: later launches are admitted");
+    Check(session.stopped_through_[{kPackage, kOwner}] == 7, "launches from before the failed revocation stay refused");
+    session.registration_->revoke_result = ERROR_SUCCESS;
+    Check(Change(session, wire::Operation::kStopInstallation, 9) == ERROR_SUCCESS &&
+          session.LaunchAdmitted(kPackage, kOwner), "the stop can be retried after a failed revocation");
+  }
+  {
+    // An uninstall whose binder revocation failed keeps its fence.
+    Reset(); Session session; session.registration_->revoke_result = ERROR_GEN_FAILURE;
+    Check(Change(session, wire::Operation::kRevokeInstallation) == ERROR_GEN_FAILURE, "an uninstall's failed revocation");
+    Check(!session.LaunchAdmitted(kPackage, kOwner), "an uninstall whose binder revocation failed stays fenced");
   }
   {
     // An isolation preparation whose own stop fails changed nothing.
@@ -265,6 +314,25 @@ int main() {
     Check(Recorded("isolation.stop-installation=5"), "the failed preparation stage is recorded");
     Check(session.LaunchAdmitted(kPackage, kOwner) && g_mode == PrivatePackageMode::kPrivate,
           "a preparation whose stop failed leaves the app running in its current mode");
+  }
+  {
+    // A preparation whose stop failed and whose data mode cannot then be read
+    // stays fenced: it may have been left pending.
+    Reset(); Session session; session.stop_result = ERROR_ACCESS_DENIED; g_query_failure = ERROR_GEN_FAILURE;
+    Check(Isolate(session, wire::Operation::kPrepareIsolation, true) == ERROR_ACCESS_DENIED,
+          "a failed preparation stop with an unreadable data mode");
+    Check(!session.LaunchAdmitted(kPackage, kOwner), "a preparation whose data mode cannot be read stays fenced");
+    Check(Recorded("isolation.stop-installation=5"), "the preparation's own stage stays its record");
+  }
+  {
+    // A preparation whose stop failed keeps the fence when the binder restore fails.
+    Reset(); Session session; session.stop_result = ERROR_ACCESS_DENIED;
+    session.registration_->restore_result = ERROR_GEN_FAILURE;
+    Check(Isolate(session, wire::Operation::kPrepareIsolation, true) == ERROR_ACCESS_DENIED,
+          "a failed preparation stop whose restore fails");
+    Check(session.revoked_installations_.count({kPackage, kOwner}) != 0, "its fence stays up");
+    Check(Recorded("isolation.stop-installation=5 installation.lift-fence-restore-binder"),
+          "the failed restore is recorded with the preparation's stage");
   }
   {
     // A preparation that fails before its stop puts up no fence.
@@ -312,7 +380,7 @@ def contracts(session: str) -> None:
 def native_test(cxx: str, session: str, work: Path) -> None:
     fixture = (FIXTURE
                .replace("@CHANGE@", method(session, "DWORD Session::ChangeInstallation("))
-               .replace("@LIFT@", method(session, "void Session::LiftFailedStopFence("))
+               .replace("@LIFT@", method(session, "const char* Session::LiftFailedStopFence("))
                .replace("@TRANSITION@", method(session, "PrivatePackageTransition Session::Transition("))
                .replace("@ISOLATION@", method(session, "DWORD Session::Isolation(")))
     path = work / "installation_stop_failure.cc"
