@@ -2,6 +2,7 @@
 #pragma once
 #include "../locale/ui_locale.h"
 #include "../usb_storage/private_device_control.h"
+#include "visible_prompt.h"
 #include <cstring>
 #include <vector>
 
@@ -55,6 +56,8 @@ inline INT_PTR CALLBACK Procedure(HWND window, UINT message, WPARAM wparam, LPAR
     okay &= Control(window, L"BUTTON", text("chooser_cancel"), WS_TABSTOP | BS_PUSHBUTTON, IDCANCEL, 208, button_y, 76, 16) != nullptr;
     if (!okay) { state->ui_failed = true; EndDialog(window, IDCANCEL); return TRUE; }
     SendMessageW(window, DM_SETDEFID, IDOK, 0);
+    // Also in the hidden elevated retry, which waits for this answer (issue 989).
+    ShowPrompt(window);
     SetFocus(GetDlgItem(window, 100)); return FALSE;
   }
   if (!state) return FALSE;

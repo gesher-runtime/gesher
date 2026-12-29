@@ -2,6 +2,7 @@
 #include "private_device_launcher.h"
 #include "account_reply.h"
 #include "portable_password_dialog.h"
+#include "visible_prompt.h"
 #include "../usb_storage/private_device_control.h"
 #include "../usb_storage/private_device_wire.h"
 #include <shellapi.h>
@@ -48,6 +49,10 @@ DWORD ElevatedRun(const std::wstring& executable, const std::wstring& arguments,
   run.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
   run.lpVerb = L"runas"; run.lpFile = executable.c_str();
   run.lpParameters = arguments.c_str(); run.nShow = SW_HIDE;
+  // The elevated process may ask the user (the portable password, the isolation
+  // warning; see visible_prompt.h): let its prompt take the foreground from this
+  // process, which the user started.
+  AllowSetForegroundWindow(ASFW_ANY);
 #ifdef GESHER_TEST_PRIVATE_ELEVATION
   if (!ExecuteElevationFixture(&run)) return GetLastError();
 #else
@@ -780,6 +785,7 @@ std::optional<int> RoutePrivateDevice(int argc, wchar_t** argv) {
         L"network and programs. Its own installed data and software keys will be exposed to other "
         L"programs running as this Windows user. Other isolated applications remain private.\n\n"
         L"Only continue if you trust this application. Re-enabling isolation cannot erase copies already made.";
+    VisiblePrompts visible;  // also in the hidden elevated retry
     if (MessageBoxW(nullptr, warning.c_str(), L"Gesher app isolation", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
       return ERROR_CANCELLED;
   }

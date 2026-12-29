@@ -91,6 +91,10 @@ streaming observes service cancellation. Saves on shutdown finish before the
 identity is unloaded; a maintenance worker keeps other profiles' IPC available.
 The localized password dialog and secret IPC channel are present. They still
 require actual desktop and cross-PC qualification before the feature is ready.
+The dialog shows itself and takes the foreground also in a command started
+hidden, such as the elevated retry of a portable profile's first start
+(issue 989): Windows would otherwise keep that process's first window hidden,
+and the command would wait for it forever.
 
 ## Windows consents after copying
 
