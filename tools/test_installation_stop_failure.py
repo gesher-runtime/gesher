@@ -138,8 +138,9 @@ DWORD RefreshPrivatePackageTransition(const PrivatePackageTransition&, bool& def
   deferred = false; return ERROR_SUCCESS;
 }
 bool g_retired = false;
+DWORD g_journal_failure = ERROR_SUCCESS, g_owner_directory_failure = ERROR_SUCCESS;
 struct ProtectedOwnerJournal {
-  DWORD Open(const std::wstring&) { return ERROR_SUCCESS; }
+  DWORD Open(const std::wstring&) { return g_journal_failure; }
   DWORD Retired(std::wstring_view, bool* retired) const { *retired = g_retired; return ERROR_SUCCESS; }
 };
 struct Handle {};
@@ -156,7 +157,9 @@ struct Registration {
     if (revoke_result) return revoke_result;
     revoked.insert(owner); return ERROR_SUCCESS;
   }
+  int restores = 0;
   DWORD RestoreInstallation(const std::wstring& owner) {
+    ++restores;
     if (restore_result) return restore_result;
     revoked.erase(owner); return ERROR_SUCCESS;
   }
@@ -186,6 +189,7 @@ class Session {
   DWORD RetireOwner(const std::wstring&, const std::wstring&) { return ERROR_SUCCESS; }
   DWORD PinOwner(const Entry&, Handle*) { return ERROR_SUCCESS; }
   DWORD PrepareOwnerDirectory(const std::wstring& package, std::wstring* directory) {
+    if (g_owner_directory_failure) return g_owner_directory_failure;
     *directory = owner_state_ + L"\\" + package; return ERROR_SUCCESS;
   }
   DWORD DesktopGrants(const std::wstring&, bool, unsigned* revoked_entries = nullptr) {
@@ -214,6 +218,7 @@ void Reset() {
   g_mode = PrivatePackageMode::kPrivate; g_open_failure = ERROR_SUCCESS; g_query_failure = ERROR_SUCCESS;
   g_pending_then_fail = false;
   g_retired = false; g_records.clear(); g_markers.clear();
+  g_journal_failure = ERROR_SUCCESS; g_owner_directory_failure = ERROR_SUCCESS;
 }
 DWORD Change(Session& session, wire::Operation operation, unsigned long long stop_through = 0) {
   Entry entry; wire::Request request; request.operation = operation; request.start_sequence = stop_through;
@@ -359,6 +364,40 @@ int main() {
     Reset(); Session session; g_open_failure = ERROR_ACCESS_DENIED;
     Check(Change(session, wire::Operation::kRevokeInstallation) == ERROR_ACCESS_DENIED, "an unreadable data mode");
     Check(Recorded("installation.revoke-query-data-mode=5"), "the revocation's data-mode failure is recorded");
+  }
+  {
+    Reset(); Session session; session.stop_result = ERROR_ACCESS_DENIED;
+    Check(Change(session, wire::Operation::kRestoreInstallation) == ERROR_ACCESS_DENIED, "QA restore failed stop");
+    Check(!session.LaunchAdmitted(kPackage, kOwner), "QA a restore whose stop failed stays fenced");
+  }
+  {
+    Reset(); Session session;
+    Check(Change(session, wire::Operation::kRevokeInstallation) == ERROR_SUCCESS, "QA uninstall revokes");
+    session.registration_->revoke_result = ERROR_GEN_FAILURE;
+    Check(Change(session, wire::Operation::kStopInstallation, 3) == ERROR_GEN_FAILURE, "QA later failed revocation");
+    Check(!session.LaunchAdmitted(kPackage, kOwner), "QA failed revocation keeps a fence that was already up");
+  }
+  {
+    Reset(); Session session; session.stop_result = ERROR_ACCESS_DENIED; g_journal_failure = ERROR_GEN_FAILURE;
+    Check(Change(session, wire::Operation::kStopInstallation, 3) == ERROR_ACCESS_DENIED, "QA journal");
+    Check(!session.LaunchAdmitted(kPackage, kOwner), "QA unreadable owner journal stays fenced");
+    Check(Recorded("installation.stop-users=5 installation.lift-fence-owner-journal"), "QA journal record");
+  }
+  {
+    Reset(); Session session; session.stop_result = ERROR_ACCESS_DENIED; g_owner_directory_failure = ERROR_GEN_FAILURE;
+    Check(Change(session, wire::Operation::kStopInstallation, 3) == ERROR_ACCESS_DENIED, "QA owner dir");
+    Check(!session.LaunchAdmitted(kPackage, kOwner), "QA owner directory failure stays fenced");
+    Check(Recorded("installation.stop-users=5 installation.lift-fence-owner-directory"), "QA owner dir record");
+  }
+  {
+    Reset(); Session session; session.stop_result = ERROR_ACCESS_DENIED; g_mode = PrivatePackageMode::kDesktop;
+    Check(Isolate(session, wire::Operation::kPrepareIsolation, false) == ERROR_ACCESS_DENIED, "QA desktop prep");
+    Check(session.LaunchAdmitted(kPackage, kOwner) && g_mode == PrivatePackageMode::kDesktop, "QA desktop->private failed stop readmits");
+  }
+  {
+    Reset(); Session session; g_open_failure = ERROR_ACCESS_DENIED;
+    Isolate(session, wire::Operation::kPrepareIsolation, true);
+    Check(session.registration_->restores == 0, "QA no restore without a fence");
   }
   if (failures) return 1;
   std::puts("PASS installation stop failure");
