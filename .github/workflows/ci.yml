@@ -1424,6 +1424,7 @@ jobs:
         if: matrix.group == 'java'
         run: |
           python3 tools/test_bluetooth_native_contracts.py --sanitize
+          python3 tools/test_bluetooth_adapter_contracts.py --sanitize
           python3 tools/test_bluetooth_gatt_contracts.py --java-home "$JAVA_HOME"
           python3 tools/test_bluetooth_socket_contracts.py --java-home "$JAVA_HOME"
           python3 tools/test_bluetooth_sdp_contracts.py --java-home "$JAVA_HOME"
