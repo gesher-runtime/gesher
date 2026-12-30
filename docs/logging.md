@@ -209,8 +209,9 @@ native `export-logs` CLI remains a full collection operation.
 Filtering runs on collected copies, never the active logs. The ZIP includes only
 the filtered output directory. Original names become `log-NNNN.txt`, and original
 collection reports and `root-security.txt` are replaced by a fixed-label
-`collection.txt` with collection status and inclusion/omission counts. From the
-protected collection it keeps only fixed facts: `Protected collection: not run`
+`collection.txt` with collection status and inclusion, omission and cut-short
+counts. From the protected collection it keeps only fixed facts:
+`Protected collection: not run`
 when `gesher-app.exe` is absent, otherwise the numeric
 `Protected collection exit code` of `gesher-app export-logs` (1060 when the
 protected runtime service is not installed on the PC, as on a PC where a portable
@@ -287,22 +288,47 @@ be dropped to avoid guessing the end of an unquoted value. Stack frames,
 exception class names, standard leading timestamps and Windows error codes are
 preserved where they do not contain a matching personal detail.
 
-Text is processed as strict UTF-8 with bounded lines and regex timeouts. Invalid
-text and ambiguous escaped-quote or multiline credentials cause that file to
-be omitted, with a visibly partial result. Multiline credentials include a
-credential value continued on an indented line or a `- ` list item (a personal
-detail such as `package name:` only on an indented line), a value that ends
-with a line continuation (`\`, and on curl command lines also `` ` `` or `^`),
-values listed under a bare plural (`secrets:`, `api_keys:`, `passwords =`),
-a credential entry whose start tag or text does not close on its line
-(`<setting name="Password">` before its `<value>`, a preference value that
-holds a newline), a credential element whose start tag does not close on its
-line, and, in a line of XML tags, a credential element left open at the end
-of the line (`<Password>` alone, `<Token>first`, `<packageSourceCredentials>`)
-unless the next line starts with an end tag. In other text an element open at
-the end of a line is a placeholder or a message, as in usage text or an
-exception, and the file stays unless a later line ends such an element without
-starting it (`</Token>`). A filter setup or archive-write failure
+Text is processed as strict UTF-8 with bounded lines and regex timeouts. A file
+that is not UTF-8 text, holds an ASCII control character other than tab and
+carriage return, has a line of more than 64 Ki characters, or makes a rule
+that runs time out is omitted whole, with a visibly partial result. The text
+checks hold wherever in the file the problem is, also after a cut point
+described below; after a cut, only the checks for a credential element's end
+tag still run on the rest of the file.
+
+A credential or personal value whose end the filter cannot tell cuts its file
+short (issue #986). The lines before the first such value are kept, filtered
+as usual, and one line, `[rest of file removed by the diagnostics filter]`,
+replaces everything from that value to the end of the file, even where the
+value seems to close a few lines later; filtered archives are meant to be
+posted publicly. Earlier releases omitted the whole file, so an app's runtime
+log, with the native crash report at its end, could be missing from the
+archive. Values whose end is unclear include a field whose value starts on the
+next line (`password:` ending its line, `Authorization: Bearer`, `account64`),
+an open quote, `[` or `{`, a quoted value followed by other text, a field on a
+line with escaped quotes, a value that ends with a line continuation (`\`, and
+on curl command lines also `` ` `` or `^`), a credential value continued on an
+indented line or a `- ` list item (a personal detail such as `package name:`
+only on an indented line), values listed under a bare plural (`secrets:`,
+`api_keys:`, `passwords =`), a credential entry whose start tag or text does
+not close on its line (`<setting name="Password">` before its `<value>`, a
+preference value that holds a newline), a credential element whose start tag
+does not close on its line, and, in a line of XML tags, a credential element
+left open at the end of the line (`<Password>` alone, `<Token>first`,
+`<packageSourceCredentials>`) unless the next line starts with an end tag.
+
+The cut starts at the first line that may hold part of the value, which can be
+before the line that makes it unclear: when a line of XML tags left a
+credential element open, the cut starts at that line. In other text an
+element open at the end of a line is a placeholder or a message, as in usage
+text or an exception, and the file stays unless a later line ends such an
+element without starting it (`</Token>`). The lines between were then its
+value, so the cut starts at the first line that left such an element open:
+when that end tag comes first, and also when another unclear value comes first
+and the end tag is on its line or any line after it. The rebuilt
+`collection.txt` counts the files cut short, which are among the text files
+included, and a file cut short makes the result visibly partial, as an
+omitted file does. A filter setup or archive-write failure
 never falls back to a full archive. Cancellation leaves an existing destination
 untouched. Neither mode uploads anything.
 

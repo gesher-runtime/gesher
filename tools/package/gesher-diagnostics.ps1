@@ -137,7 +137,7 @@ function Export-PanelDiagnostics([string] $Runtime, [string] $ProfileRoot, [stri
         if ($Mode -eq 'Filtered') {
             . (Join-Path $PSScriptRoot 'gesher-diagnostics-filter.ps1')
             if (-not (Write-FilteredDiagnostics $staging $filtered ($issues.Count -eq 0) $protectedExitCode $protectedReport)) {
-                $issues.Add('Some files could not be filtered and were omitted.')
+                $issues.Add('Some files could not be filtered whole and were cut short or omitted.')
             }
             $archiveSource = $filtered
         }
