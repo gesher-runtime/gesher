@@ -3,28 +3,36 @@
 #include <utility>
 namespace gesher::input {
 std::shared_ptr<TextService> TextService::Attach(HWND window, TextDocument initial,
-    TextStore::Emit emit, TextStore::Schedule schedule, HRESULT* result) {
+    TextStore::Emit emit, TextStore::Schedule schedule, HRESULT* result, const char** step) {
   auto service = std::shared_ptr<TextService>(new TextService());
   service->window_ = window;
   service->store_ = new TextStore(window, std::move(emit), std::move(schedule));
   service->store_->Update(std::move(initial));
+  const char* failed = nullptr;
   auto setup = [&]() -> HRESULT {
+    failed = "CoCreateInstance(CLSID_TF_ThreadMgr)";
     HRESULT status = CoCreateInstance(CLSID_TF_ThreadMgr, nullptr, CLSCTX_INPROC_SERVER,
         IID_ITfThreadMgr, reinterpret_cast<void**>(&service->manager_));
     if (FAILED(status)) return status;
+    failed = "ITfThreadMgr::Activate";
     status = service->manager_->Activate(&service->client_);
     if (FAILED(status)) return status;
     service->activated_ = true;
+    failed = "ITfThreadMgr::CreateDocumentMgr";
     status = service->manager_->CreateDocumentMgr(&service->document_);
     if (FAILED(status)) return status;
     TfEditCookie cookie = 0;
+    failed = "ITfDocumentMgr::CreateContext";
     status = service->document_->CreateContext(service->client_, 0,
         static_cast<ITextStoreACP*>(service->store_), &service->context_, &cookie);
     if (FAILED(status)) return status;
+    failed = "ITfDocumentMgr::Push";
     status = service->document_->Push(service->context_);
     if (FAILED(status)) return status;
+    failed = "ITfThreadMgr::AssociateFocus";
     status = service->manager_->AssociateFocus(window, service->document_, &service->previous_);
     if (FAILED(status)) return status;
+    failed = nullptr;
     service->associated_ = true;
     service->manager_->QueryInterface(IID_ITfKeystrokeMgr, reinterpret_cast<void**>(&service->keys_));
     if (GetFocus() == window) service->Focus(true);
@@ -32,6 +40,7 @@ std::shared_ptr<TextService> TextService::Attach(HWND window, TextDocument initi
   };
   HRESULT status = setup();
   if (result != nullptr) *result = status;
+  if (step != nullptr) *step = FAILED(status) ? failed : nullptr;
   return SUCCEEDED(status) ? service : nullptr;
 }
 TextService::~TextService() {

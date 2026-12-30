@@ -19,6 +19,7 @@
 #include "../net/desktop_proxy_settings.h"
 #include "../net/desktop_resources_snapshot.h"
 #include "../net/system_resolver.h"
+#include "../input/text_services_check.h"
 
 #include <shobjidl.h>
 #include <bcrypt.h>
@@ -729,6 +730,45 @@ std::wstring DesktopProxyArguments() {
   return arguments;
 }
 
+// Issue #915: in an isolated app, WebView2's browser process runs with this
+// process's AppContainer token and desktop. When Windows' text services (TSF)
+// cannot start there, WebView2 159 crashes (0xc0000005) on the first mouse
+// click in a page. When its first environment is created, an isolated app
+// starts a thread of its own that checks whether it can set a window hook and
+// start TSF as Chromium does (text_services_check.h) and logs the result, so
+// its log tells what is missing. The thread has its own COM apartment, so the
+// WebView thread's state is not touched, and nothing waits for it: the
+// WebView thread never blocks on the check. Unisolated apps skip it.
+void LogContainerTextServices() {
+  static bool checked = false;
+  if (checked) return;
+  checked = true;
+  HANDLE token = nullptr;
+  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return;
+  DWORD contained = 0, size = 0;
+  const bool read = GetTokenInformation(token, TokenIsAppContainer, &contained, sizeof(contained), &size);
+  CloseHandle(token);
+  if (!read || !contained) return;
+  HANDLE thread = CreateThread(nullptr, 0, [](void*) -> DWORD {
+    const HRESULT apartment = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    if (FAILED(apartment)) {
+      fprintf(stderr, "gesher-webview: text services in this app's container: COM failed 0x%08lx\n",
+              static_cast<unsigned long>(apartment));
+      fflush(stderr);
+      return 0;
+    }
+    const input::TextServicesCheck check = input::CheckTextServices();
+    CoUninitialize();
+    char described[256];
+    input::DescribeTextServicesCheck(check, described, sizeof(described));
+    fprintf(stderr, "gesher-webview: text services in this app's container: %s%s\n", described,
+            check.step != nullptr ? "; WebView2 may close on a mouse click (issue #915)" : "");
+    fflush(stderr);
+    return 0;
+  }, nullptr, 0, nullptr);
+  if (thread != nullptr) CloseHandle(thread);
+}
+
 // Calls fn with the environment (or null and the error), creating it first.
 // The WebView thread.
 void WithEnvironment(std::function<void(ICoreWebView2Environment*, HRESULT)> fn) {
@@ -758,6 +798,7 @@ void WithEnvironment(std::function<void(ICoreWebView2Environment*, HRESULT)> fn)
   // An app's ProxyController override comes first, as on Android; without
   // one, the desktop user's settings in the protected runtime.
   if (proxy.empty()) proxy = DesktopProxyArguments();
+  LogContainerTextServices();
   if (!proxy.empty()) args = args.empty() ? proxy : args + L" " + proxy;
   // Chromium stops drawing windows it thinks are covered or off the desktop
   // (tests show windows off it); an app's WebView draws whenever it is shown.

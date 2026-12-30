@@ -20,6 +20,9 @@ task_window=compat/hwui/window
   probes/windows4/ime_tsf_probe.cc "$task_input/ime.cc" "$task_input/text_store.cc" \
   "$task_input/text_service.cc" "$task_input/thread_watch.cc" \
   -o "$task_output/windows4_ime_tsf_probe.exe" -lole32 -luuid -limm32
+"$task_compiler" "${task_flags[@]}" -I"$task_input" \
+  probes/windows4/text_services_desktop_probe.cc \
+  -o "$task_output/windows4_text_services_desktop_probe.exe" -lole32 -luuid
 "$task_compiler" "${task_flags[@]}" -Iprobes/windows4/standalone -I"$task_window" \
   probes/windows4/input_pane_probe.cc "$task_window/gesher_window.cc" \
   "$task_window/gesher_popup.cc" "$task_window/input_pane.cc" \

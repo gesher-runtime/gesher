@@ -184,19 +184,20 @@ struct ImeWindow::Impl {
     if (!snapshot.available) { ResetTextService(); return; }
     if (!tsf) {
       HRESULT result = E_FAIL;
+      const char* step = nullptr;
       auto created = TextService::Attach(hwnd, std::move(snapshot), [this](DocumentEdit edit) {
         TextEvent event;
         event.kind = TextEvent::kDocumentReplace + static_cast<int32_t>(edit.kind);
         event.text = std::move(edit.text); event.epoch = edit.epoch;
         event.revision = edit.revision; event.start = edit.start; event.end = edit.end;
         Emit(std::move(event));
-      }, [this] { if (!detached) PostMessageW(hwnd, UpdateMessage(), kOpPump, 0); }, &result);
+      }, [this] { if (!detached) PostMessageW(hwnd, UpdateMessage(), kOpPump, 0); }, &result, &step);
       const TextInputState current = State();
       if (detached || !current.active || !current.ime || current.editor_epoch != s.editor_epoch) return;
       tsf = std::move(created);
       if (!tsf) {
-        fprintf(stderr, "gesher-ime: TSF attach failed 0x%08lx%s",
-                static_cast<unsigned long>(result), kNewline);
+        fprintf(stderr, "gesher-ime: TSF attach failed 0x%08lx at %s%s",
+                static_cast<unsigned long>(result), step != nullptr ? step : "an unnamed step", kNewline);
       } else {
         tsf_epoch = s.editor_epoch;
         auto service = tsf;
