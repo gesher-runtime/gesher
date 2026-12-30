@@ -134,7 +134,8 @@ recover another installation's consent.
 
 ### Desktop resources
 
-Camera, audio, document selection and external URL handlers run under the actual
+Camera, audio, document selection, Gesher's choice dialog (the intent chooser and
+the camera source question) and external URL handlers run under the actual
 Windows desktop user through closed WTS helpers. Document operations retain the
 original selected files and directories, including writable and persistent
 DocumentsProvider URIs. The authority redeems actual disk handles; helpers never

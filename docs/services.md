@@ -147,6 +147,12 @@ An `ACTION_CHOOSER` around a document request lists the system picker as one of
 its choices, as DocumentsUI appears in Android's chooser; see
 [intent-chooser.md](intent-chooser.md).
 
+On the installed device, whose system server cannot show a window to the user, the
+desktop-user helper (`compat/binder/filesystem_desktop_host.cc`) shows these dialogs
+in the user's session, owned by the app's window: the document picker (`kPick`), the
+camera image framing (`kFrame`) and Gesher's choice dialog (`kChoose`: the intent
+chooser and the camera source question, [intent-chooser.md](intent-chooser.md)).
+
 Android's MIME map (`DefaultMimeMapFactory`, from the framework jar's
 `mime.types` resources) replaces libcore's minimal default in every Gesher process
 during `Main.bootstrap`, as `RuntimeInit.commonInit` installs it. A failure to load

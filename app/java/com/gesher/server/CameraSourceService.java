@@ -39,7 +39,11 @@ public final class CameraSourceService extends Binder {
     static final int ENABLED = IBinder.FIRST_CALL_TRANSACTION;
     static final int CHOOSE = IBinder.FIRST_CALL_TRANSACTION + 1;
 
-    /** The Windows question and file picker (IntentChooser's dialog, WindowsHost's picker). */
+    /**
+     * The Windows question and file picker (IntentChooser's dialog, WindowsHost's picker).
+     * On the installed device both open through the desktop-user helper
+     * ({@link DesktopFiles#choose}, {@link DesktopFiles#pick}).
+     */
     interface Ui {
         boolean available();
 
@@ -216,15 +220,30 @@ public final class CameraSourceService extends Binder {
             int frameWidth, int frameHeight) throws IOException {
         BooleanSupplier active = () -> mCallers.attached(pid);
         if (physical) {
-            if (!mUi.available()) return new Answer(CameraImageSource.Selection.CAMERA, null);
+            // No dialog on this desktop: the camera, as without the setting. The user sees
+            // no question then, so the log says why.
+            if (!mUi.available()) {
+                SystemServer.log("camera source: " + requester + ": no question dialog"
+                        + " (unavailable on this desktop), using the camera");
+                return new Answer(CameraImageSource.Selection.CAMERA, null);
+            }
             int index = mUi.ask(requester, text("camera_source_title"),
                     new String[] {text("camera_source_camera"), text("camera_source_image")}, pid,
                     active);
-            // No dialog on this desktop: the camera, as without the setting.
-            if (index == IntentChooser.UNAVAILABLE || index == 0) {
+            if (index == IntentChooser.UNAVAILABLE) {
+                SystemServer.log("camera source: " + requester + ": no question dialog"
+                        + " (it did not open), using the camera");
                 return new Answer(CameraImageSource.Selection.CAMERA, null);
             }
-            if (index != 1) return new Answer(CameraImageSource.Selection.CANCELLED, null);
+            if (index == 0) {
+                SystemServer.log("camera source: " + requester + ", camera " + cameraId
+                        + ": the PC camera");
+                return new Answer(CameraImageSource.Selection.CAMERA, null);
+            }
+            if (index != 1) {
+                SystemServer.log("camera source: " + requester + ": the question was cancelled");
+                return new Answer(CameraImageSource.Selection.CANCELLED, null);
+            }
         }
         String path = mUi.pick(text("camera_pick_title"), pid, active);
         if (path == null || !active.getAsBoolean()) {

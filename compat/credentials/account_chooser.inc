@@ -1,32 +1,22 @@
 /* Copyright (C) 2026 The Gesher Authors. SPDX-License-Identifier: Apache-2.0 */
 /* Included by account_crypto.c: shares its existing system-server role guard. */
 
+/* The dialog itself is compat/windows/choice_dialog.h, which the installed
+ * device's desktop-user helper shows too (kChoose). This file holds the JNI
+ * side: the Java text copied and checked, and the lifetime predicate. */
+#include "../windows/choice_dialog.h"
+
 enum {
-  ACCOUNT_CHOOSER_MAX_LABELS = 256,
-  ACCOUNT_CHOOSER_MAX_LABEL_CHARS = 2048,
-  ACCOUNT_CHOOSER_MAX_PACKAGE_CHARS = 1024,
-  ACCOUNT_CHOOSER_LIST = 1001,
-  ACCOUNT_CHOOSER_ADD = 1002,
-  ACCOUNT_CHOOSER_BRAND = 1003,
-  ACCOUNT_CHOOSER_PROMPT = 1004,
-  ACCOUNT_CHOOSER_TIMER = 1,
-  ACCOUNT_CHOOSER_WIDTH = 320 /* dialog units */
+  ACCOUNT_CHOOSER_MAX_LABELS = GESHER_CHOICE_MAX_LABELS,
+  ACCOUNT_CHOOSER_MAX_LABEL_CHARS = GESHER_CHOICE_MAX_LABEL_CHARS,
+  ACCOUNT_CHOOSER_MAX_PACKAGE_CHARS = GESHER_CHOICE_MAX_PACKAGE_CHARS
 };
 
 typedef struct {
   JNIEnv* env;
   jobject is_active;
   jmethodID active_method;
-  DWORD thread;
-  enum GesherUiLanguage language;
-  BOOL can_add;
-  BOOL ended;
-  BOOL created;
-  HFONT heading_font;
-  HFONT brand_font;
-  GesherHostTheme theme;
   jsize count;
-  jint result;
   WCHAR* prompt;
   SIZE_T prompt_bytes;
   BOOL selectable[ACCOUNT_CHOOSER_MAX_LABELS];
@@ -84,177 +74,16 @@ static WCHAR* AccountChooserCopy(JNIEnv* env, jstring text, jsize maximum, SIZE_
   return copy;
 }
 
-/* The modal dialog pumps this same JNI thread. No JNIEnv or local reference
- * crosses a thread boundary, and no JVM reference survives nativeChoose. */
-static BOOL AccountChooserActive(AccountChooserState* state) {
-  if (GetCurrentThreadId() != state->thread) return FALSE;
+/* choice_dialog.h asks on the JNI thread that showed the dialog (it checks the
+ * thread): no JNIEnv or local reference crosses a thread boundary, and no JVM
+ * reference survives nativeChoose. */
+static BOOL AccountChooserActive(void* context) {
+  AccountChooserState* state = (AccountChooserState*)context;
   JNIEnv* env = state->env;
   if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); return FALSE; }
   jboolean active = (*env)->CallBooleanMethod(env, state->is_active, state->active_method);
   if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); return FALSE; }
   return active == JNI_TRUE;
-}
-
-static void AccountChooserFinish(HWND dialog, AccountChooserState* state, jint result) {
-  if (state->ended) return;
-  state->ended = TRUE;
-  state->result = result;
-  KillTimer(dialog, ACCOUNT_CHOOSER_TIMER);
-  HWND list = GetDlgItem(dialog, ACCOUNT_CHOOSER_LIST);
-  if (list != NULL) SendMessageW(list, LB_RESETCONTENT, 0, 0);
-  EndDialog(dialog, result);
-}
-
-static HWND AccountChooserControl(HWND dialog, DWORD extra, const WCHAR* klass,
-        const WCHAR* text, DWORD style, int id, int x, int y, int width, int height) {
-  RECT bounds = {x, y, x + width, y + height};
-  if (!MapDialogRect(dialog, &bounds)) return NULL;
-  HWND control = CreateWindowExW(extra, klass, text, WS_CHILD | WS_VISIBLE | style,
-      bounds.left, bounds.top, bounds.right - bounds.left, bounds.bottom - bounds.top,
-      dialog, (HMENU)(INT_PTR)id, GetModuleHandleW(NULL), NULL);
-  if (control != NULL) {
-    SendMessageW(control, WM_SETFONT, SendMessageW(dialog, WM_GETFONT, 0, 0), FALSE);
-  }
-  return control;
-}
-
-/* A right-to-left layout keeps each control's size and moves it to the other side. */
-static int AccountChooserX(BOOL rtl_layout, int x, int width) {
-  return rtl_layout ? ACCOUNT_CHOOSER_WIDTH - x - width : x;
-}
-
-static BOOL AccountChooserCreateControls(HWND dialog, AccountChooserState* state) {
-  GesherHostThemeInit(&state->theme, dialog);
-  BOOL rtl = GesherUiRtl(state->language);
-  BOOL rtl_layout = rtl || GesherDesktopRtl();
-  if (rtl_layout) GesherSetNonclientRtl(dialog, TRUE);
-  DWORD reading = rtl ? WS_EX_RTLREADING : 0;
-  DWORD alignment = rtl ? SS_RIGHT : SS_LEFT;
-  HWND brand = AccountChooserControl(dialog, reading, L"STATIC",
-      GesherUiText(state->language, "brand"), alignment,
-      ACCOUNT_CHOOSER_BRAND, 16, 10, 288, 14);
-  HWND prompt = AccountChooserControl(dialog, reading, L"STATIC",
-      state->prompt != NULL ? state->prompt : GesherUiText(state->language, "chooser_prompt"),
-      // Wraps to the two lines the heading font fits; ellipsis only after that.
-      alignment | SS_EDITCONTROL | SS_ENDELLIPSIS | SS_NOPREFIX, ACCOUNT_CHOOSER_PROMPT,
-      16, 30, 288, 26);
-  // A package identifier remains LTR even when the host UI uses Hebrew.
-  HWND package = AccountChooserControl(dialog, WS_EX_LTRREADING, L"STATIC",
-      state->package_name, SS_LEFT | SS_ENDELLIPSIS, -1, 16, 58, 288, 18);
-  HWND list = AccountChooserControl(dialog, reading | (rtl ? WS_EX_RIGHT : 0), L"LISTBOX", L"",
-      WS_TABSTOP | WS_BORDER | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
-      ACCOUNT_CHOOSER_LIST, 16, 82, 288, 126);
-  HWND select = AccountChooserControl(dialog, 0, L"BUTTON",
-      GesherUiText(state->language, "chooser_select"),
-      WS_TABSTOP | BS_OWNERDRAW, IDOK, AccountChooserX(rtl_layout, 140, 80), 218, 80, 22);
-  HWND cancel = AccountChooserControl(dialog, 0, L"BUTTON",
-      GesherUiText(state->language, "chooser_cancel"),
-      WS_TABSTOP | BS_OWNERDRAW, IDCANCEL, AccountChooserX(rtl_layout, 228, 76), 218, 76, 22);
-  HWND add = state->can_add ? AccountChooserControl(dialog, 0, L"BUTTON",
-      GesherUiText(state->language, "chooser_add"),
-      WS_TABSTOP | BS_OWNERDRAW, ACCOUNT_CHOOSER_ADD, AccountChooserX(rtl_layout, 16, 114),
-      218, 114, 22) : NULL;
-  if (!brand || !prompt || !package || !list || !select || !cancel
-      || (state->can_add && !add)) {
-    return FALSE;
-  }
-  GesherHostSetFont(prompt, &state->heading_font, 145, FW_SEMIBOLD);
-  GesherHostSetFont(brand, &state->brand_font, 100, FW_BOLD);
-  return TRUE;
-}
-
-/* Windows invokes this procedure with its host CALLBACK ABI, not GESHER_NATIVE. */
-static INT_PTR CALLBACK AccountChooserDialog(HWND dialog, UINT message, WPARAM wparam, LPARAM lparam) {
-  AccountChooserState* state = (AccountChooserState*)GetWindowLongPtrW(dialog, DWLP_USER);
-  if (message == WM_INITDIALOG) {
-    state = (AccountChooserState*)lparam;
-    SetLastError(0);
-    LONG_PTR previous = SetWindowLongPtrW(dialog, DWLP_USER, (LONG_PTR)state);
-    if ((previous == 0 && GetLastError() != 0) || !AccountChooserActive(state)) {
-      AccountChooserFinish(dialog, state, -1);
-      return FALSE;
-    }
-    state->created = TRUE;
-    if (!AccountChooserCreateControls(dialog, state)) {
-      AccountChooserFinish(dialog, state, -1);
-      return FALSE;
-    }
-    HWND list = GetDlgItem(dialog, ACCOUNT_CHOOSER_LIST);
-    HWND select = GetDlgItem(dialog, IDOK);
-    HWND cancel = GetDlgItem(dialog, IDCANCEL);
-    for (jsize i = 0; i < state->count; ++i) {
-      LRESULT added = SendMessageW(list, LB_ADDSTRING, 0, (LPARAM)state->labels[i]);
-      if (added == LB_ERR || added == LB_ERRSPACE) {
-        AccountChooserFinish(dialog, state, -1);
-        return FALSE;
-      }
-    }
-    SendMessageW(list, LB_SETCURSEL, (WPARAM)-1, 0);
-    EnableWindow(select, FALSE);
-    SendMessageW(dialog, DM_SETDEFID, IDCANCEL, 0);
-    if (SetTimer(dialog, ACCOUNT_CHOOSER_TIMER, 250, NULL) == 0) {
-      AccountChooserFinish(dialog, state, -1);
-      return FALSE;
-    }
-    /* The system server runs in the background, and Windows may refuse it the
-     * foreground: a dialog it cannot raise flashes on the taskbar instead. */
-    if (!SetForegroundWindow(dialog)) {
-      FLASHWINFO flash = {sizeof(flash), dialog, FLASHW_TRAY | FLASHW_TIMERNOFG, 3, 0};
-      FlashWindowEx(&flash);
-    }
-    SetFocus(cancel);
-    return FALSE;
-  }
-  if (state == NULL) return FALSE;
-  if (message == WM_TIMER && wparam == ACCOUNT_CHOOSER_TIMER) {
-    if (!AccountChooserActive(state)) AccountChooserFinish(dialog, state, -1);
-    return TRUE;
-  }
-  if (message == GESHER_HOST_REFONT) {
-    GesherHostSetFont(GetDlgItem(dialog, ACCOUNT_CHOOSER_PROMPT), &state->heading_font,
-                      145, FW_SEMIBOLD);
-    GesherHostSetFont(GetDlgItem(dialog, ACCOUNT_CHOOSER_BRAND), &state->brand_font,
-                      100, FW_BOLD);
-    return TRUE;
-  }
-  if (message == WM_CLOSE) {
-    AccountChooserFinish(dialog, state, -1);
-    return TRUE;
-  }
-  if (message == WM_DESTROY) {
-    KillTimer(dialog, ACCOUNT_CHOOSER_TIMER);
-    if (state->heading_font != NULL) DeleteObject(state->heading_font);
-    if (state->brand_font != NULL) DeleteObject(state->brand_font);
-    GesherHostThemeDispose(&state->theme);
-    SetWindowLongPtrW(dialog, DWLP_USER, 0);
-    return TRUE;
-  }
-  if (message != WM_COMMAND)
-    return GesherHostThemeEvent(dialog, &state->theme, message, wparam, lparam,
-                                ACCOUNT_CHOOSER_BRAND);
-  int command = LOWORD(wparam);
-  if (command == IDCANCEL) {
-    AccountChooserFinish(dialog, state, -1);
-    return TRUE;
-  }
-  if (command == ACCOUNT_CHOOSER_LIST && HIWORD(wparam) == LBN_SELCHANGE) {
-    if (!AccountChooserActive(state)) { AccountChooserFinish(dialog, state, -1); return TRUE; }
-    LRESULT selected = SendDlgItemMessageW(dialog, ACCOUNT_CHOOSER_LIST, LB_GETCURSEL, 0, 0);
-    EnableWindow(GetDlgItem(dialog, IDOK), selected >= 0 && selected < state->count && state->selectable[selected]);
-    return TRUE;
-  }
-  if (command == IDOK || command == ACCOUNT_CHOOSER_ADD) {
-    if (!AccountChooserActive(state)) { AccountChooserFinish(dialog, state, -1); return TRUE; }
-    if (command == ACCOUNT_CHOOSER_ADD) {
-      if (state->can_add) AccountChooserFinish(dialog, state, -2);
-    } else {
-      if (!IsWindowEnabled(GetDlgItem(dialog, IDOK))) return TRUE;
-      LRESULT selected = SendDlgItemMessageW(dialog, ACCOUNT_CHOOSER_LIST, LB_GETCURSEL, 0, 0);
-      if (selected >= 0 && selected < state->count && state->selectable[selected]) AccountChooserFinish(dialog, state, (jint)selected);
-    }
-    return TRUE;
-  }
-  return FALSE;
 }
 
 static jint ChoiceDialog(JNIEnv* env, jstring package_name, jobjectArray labels,
@@ -266,7 +95,8 @@ static jint ChoiceDialog(JNIEnv* env, jstring package_name, jobjectArray labels,
     return -1;
   }
   jsize count = (*env)->GetArrayLength(env, labels);
-  if (count < 0 || count > (intent_choice ? ACCOUNT_CHOOSER_MAX_LABELS : 64)) {
+  if (count < 0 || count > (intent_choice ? ACCOUNT_CHOOSER_MAX_LABELS
+                                          : GESHER_CHOICE_MAX_ACCOUNT_LABELS)) {
     Fail(env, "java/lang/IllegalArgumentException", "Too many account chooser rows");
     return -1;
   }
@@ -281,14 +111,10 @@ static jint ChoiceDialog(JNIEnv* env, jstring package_name, jobjectArray labels,
   (*env)->DeleteLocalRef(env, supplier);
   if (active_method == NULL) return -1;
   AccountChooserState state = {0};
-  state.language = GesherUiCurrentLanguage();
   state.env = env;
   state.is_active = is_active;
   state.active_method = active_method;
-  state.thread = GetCurrentThreadId();
   state.count = count;
-  state.can_add = can_add == JNI_TRUE;
-  state.result = intent_choice ? -3 : -1;
   if (enabled != NULL && (*env)->GetArrayLength(env, enabled) != count) {
     Fail(env, "java/lang/IllegalArgumentException", "Mismatched intent chooser enabled rows");
     return -3;
@@ -313,43 +139,27 @@ static jint ChoiceDialog(JNIEnv* env, jstring package_name, jobjectArray labels,
     if (label != NULL) (*env)->DeleteLocalRef(env, label);
     if (state.labels[i] == NULL) { AccountChooserFree(&state); return -1; }
   }
-  if (!AccountChooserActive(&state) || (count == 0 && !state.can_add)) {
-    AccountChooserFree(&state);
-    return -1;
+  GesherChoiceRequest request;
+  ZeroMemory(&request, sizeof(request));
+  request.package_name = state.package_name;
+  request.prompt = state.prompt;
+  request.labels = (const WCHAR* const*)state.labels;
+  request.selectable = state.selectable;
+  request.count = (int)count;
+  request.can_add = can_add == JNI_TRUE;
+  request.intent_choice = intent_choice;
+  request.owner_pid = owner_pid;
+  request.active = AccountChooserActive;
+  request.context = &state;
+  GesherChoiceFailure failure;
+  jint result = GesherChoiceDialogShow(&request, &failure);
+  /* No dialog opened: the caller falls back silently (the camera source
+   * question uses the camera), so the reason goes to the log. */
+  if (failure.failed) {
+    fprintf(stderr, "%s: DialogBoxIndirectParamW failed, win32=%lu\n",
+        intent_choice ? "intent chooser" : "account chooser", (unsigned long)failure.error);
+    fflush(stderr);
   }
-  union { DWORD alignment; WORD words[128]; } buffer;
-  ZeroMemory(&buffer, sizeof(buffer));
-  DLGTEMPLATE* dialog = (DLGTEMPLATE*)buffer.words;
-  dialog->style = WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME | DS_CENTER | DS_SETFONT;
-  dialog->dwExtendedStyle = GesherUiRtl(state.language) ? WS_EX_RTLREADING : 0;
-  dialog->cx = ACCOUNT_CHOOSER_WIDTH;
-  dialog->cy = 248;
-  WORD* at = (WORD*)(dialog + 1);
-  *at++ = 0; /* No menu. */
-  *at++ = 0; /* Predefined dialog class. */
-  const WCHAR* title = GesherUiText(state.language, intent_choice ? "intent_chooser_title" : "chooser_title");
-  SIZE_T title_chars = wcslen(title) + 1;
-  const WCHAR font[] = L"Segoe UI";
-  if ((SIZE_T)(at - buffer.words) + title_chars + 1 + sizeof(font) / sizeof(font[0])
-      > sizeof(buffer.words) / sizeof(buffer.words[0])) {
-    AccountChooserFree(&state);
-    return -1;
-  }
-  for (SIZE_T i = 0; i < title_chars; ++i) *at++ = title[i];
-  *at++ = 9;
-  for (SIZE_T i = 0; i < sizeof(font) / sizeof(font[0]); ++i) *at++ = font[i];
-  /* Owned by the requesting app's window (compat/windows/dialog_owner.h): an app
-   * whose thread waits for the answer (the camera source question) otherwise
-   * looks frozen while the dialog sits behind it. */
-  HWND owner = GesherDialogOwner(owner_pid);
-  /* A DialogBox failure can also return zero. Only an explicit dialog action
-   * sets state.result, so a window-creation failure cannot select row zero. */
-  DialogBoxIndirectParamW(GetModuleHandleW(NULL), dialog, owner, AccountChooserDialog,
-      (LPARAM)&state);
-  /* A shown dialog that ended without the user's action (its owner window was
-   * destroyed with it) is a cancel, not a missing dialog. */
-  if (state.created && !state.ended) state.result = -1;
-  jint result = state.result;
   AccountChooserFree(&state);
   return result;
 }

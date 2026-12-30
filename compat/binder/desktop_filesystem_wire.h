@@ -5,6 +5,8 @@ namespace gesher::binder::desktop_filesystem_wire {
 constexpr uint32_t kMagic = 0x31534647, kVersion = 1, kMaxArguments = 256,
                    kMaxUnits = 32768, kMaxStrings = 65536,
                    kMaxReplyUnits = 8 * 1024 * 1024;
+// The largest piece of a request written to the PIPE_NOWAIT data pipe at once.
+constexpr uint32_t kWritePiece = 1024;
 // How long the client waits for a location status or fix exchange, in ms
 // (desktop_location.h's kFixBudget and the margins it reserves fit a fix
 // inside the second).
@@ -25,7 +27,8 @@ enum Operation : uint32_t {
   kLocationStatus,
   kLocationFix,
   kFileTypeHandler,   // the user's default app for a file extension (".ics")
-  kOpenCalendarEvent  // an iCalendar object opened with that app (calendar_event_win.h)
+  kOpenCalendarEvent, // an iCalendar object opened with that app (calendar_event_win.h)
+  kChoose             // the choice dialog in the user's session (desktop_choice_wire.h)
 };
 struct Request {
   uint32_t magic = kMagic, version = kVersion, operation = 0, flags = 0,

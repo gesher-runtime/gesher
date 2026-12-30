@@ -31,6 +31,7 @@ public final class CameraImagePickerHost {
         File temp = new File(args[0]);
         setting(temp);
         answers(temp);
+        desktopChoice();
         binderRoundTrip(temp);
         clientChoices();
         frames();
@@ -149,25 +150,40 @@ public final class CameraImagePickerHost {
         callers.granted = true;
 
         ui.available = false;
+        SystemServer.LOG.clear();
         a = service.answer(10, 10010, "0", true);
         check(a.kind == CameraImageSource.Selection.CAMERA && ui.calls.isEmpty(),
                 "no dialog on this desktop: the PC camera");
+        // #987: the camera opened with no question and no line in the log.
+        check(SystemServer.LOG.equals(List.of("camera source: com.example.bank: no question dialog"
+                + " (unavailable on this desktop), using the camera")),
+                "no dialog on this desktop is logged: " + SystemServer.LOG);
         ui.available = true;
 
         ui.answer = IntentChooser.UNAVAILABLE;
+        SystemServer.LOG.clear();
         a = service.answer(10, 10010, "0", true);
         check(a.kind == CameraImageSource.Selection.CAMERA, "an unavailable dialog: the PC camera");
+        check(SystemServer.LOG.equals(List.of("camera source: com.example.bank: no question dialog"
+                + " (it did not open), using the camera")),
+                "a dialog that did not open is logged: " + SystemServer.LOG);
         ui.calls.clear();
         ui.answer = 0;
+        SystemServer.LOG.clear();
         a = service.answer(10, 10010, "0", true);
         check(a.kind == CameraImageSource.Selection.CAMERA
                 && ui.calls.equals(List.of("ask:com.example.bank:2:10")),
                 "the user chose the camera: asked with the app's package, owned by its process, no file picker");
+        check(SystemServer.LOG.equals(List.of("camera source: com.example.bank, camera 0: the PC camera")),
+                "the user's choice of the camera is logged: " + SystemServer.LOG);
         ui.calls.clear();
         ui.answer = -1;
+        SystemServer.LOG.clear();
         a = service.answer(10, 10010, "0", true);
         check(a.kind == CameraImageSource.Selection.CANCELLED && ui.calls.size() == 1,
                 "a cancelled question cancels without a file picker");
+        check(SystemServer.LOG.equals(List.of("camera source: com.example.bank: the question was cancelled")),
+                "a cancelled question is logged: " + SystemServer.LOG);
 
         ui.calls.clear();
         ui.answer = 1;
@@ -235,6 +251,202 @@ public final class CameraImagePickerHost {
         a = service.answer(10, 10010, CameraImageSource.DEVICE_ID, false);
         check(a.kind == CameraImageSource.Selection.CANCELLED,
                 "an image chosen after the app's process left is not delivered");
+    }
+
+    private static boolean refusedArgument(Runnable call) {
+        try {
+            call.run();
+            return false;
+        } catch (IllegalArgumentException expected) {
+            return true;
+        }
+    }
+
+    private interface Encoding { String rows() throws IOException; }
+
+    private static boolean tooLong(Encoding call) {
+        try {
+            call.rows();
+            return false;
+        } catch (IOException expected) {
+            return expected.getMessage().contains("too long for a desktop request");
+        }
+    }
+
+    private static boolean refusedAnswer(String[] answer, boolean[] enabled, String reason) {
+        try {
+            DesktopFiles.chosen(answer, enabled);
+            return false;
+        } catch (IOException expected) {
+            return reason == null || expected.getMessage().contains(reason);
+        }
+    }
+
+    private static String repeat(char c, int count) {
+        return String.valueOf(c).repeat(count);
+    }
+
+    /**
+     * The installed device's question goes to the desktop-user helper (#987): the rows
+     * DesktopFiles sends it (desktop_choice_wire.h, also pinned by
+     * tests/native/desktop_filesystem_host_test.cc) and the answers it accepts.
+     */
+    private static void desktopChoice() throws IOException {
+        String[] labels = {"Use the PC camera", "a:12:b"};
+        check(DesktopFiles.chooseRows("com.example.bank", "Camera or image from the PC?", labels,
+                new boolean[] {true, false}, 4242).equals("117:Use the PC camera06:a:12:b"),
+                "rows: selectable flag, UTF-16 length, ':' and the text, digits and colons kept");
+        check(DesktopFiles.chooseRows("p", "t", new String[] {"\u05de\u05e6\u05dc\u05de\u05d4"},
+                new boolean[] {true}, 0).equals("15:\u05de\u05e6\u05dc\u05de\u05d4"),
+                "a Hebrew row counts UTF-16 units; owner 0 is no owner window");
+        String[] many = new String[DesktopFiles.CHOOSE_MAX_ROWS];
+        java.util.Arrays.fill(many, "r");
+        check(DesktopFiles.chooseRows("p", "t", many, new boolean[many.length], 1).length()
+                == 4 * many.length, "the most rows the dialog shows");
+        boolean[] one = {true};
+        check(refusedArgument(() -> rows(null, "t", new String[] {"r"}, one, 1))
+                && refusedArgument(() -> rows("", "t", new String[] {"r"}, one, 1))
+                && refusedArgument(() -> rows(repeat('p', 1025), "t", new String[] {"r"}, one, 1))
+                && refusedArgument(() -> rows("p", null, new String[] {"r"}, one, 1))
+                && refusedArgument(() -> rows("p", repeat('t', 2049), new String[] {"r"}, one, 1))
+                && refusedArgument(() -> rows("p", "t\0", new String[] {"r"}, one, 1))
+                && refusedArgument(() -> rows("p", "t", new String[0], new boolean[0], 1))
+                && refusedArgument(() -> rows("p", "t", new String[257], new boolean[257], 1))
+                && refusedArgument(() -> rows("p", "t", new String[] {"r", "s"}, one, 1))
+                && refusedArgument(() -> rows("p", "t", new String[] {null}, one, 1))
+                && refusedArgument(() -> rows("p", "t", new String[] {""}, one, 1))
+                && refusedArgument(() -> rows("p", "t", new String[] {"a\0b"}, one, 1))
+                && refusedArgument(() -> rows("p", "t", new String[] {repeat('r', 2049)}, one, 1))
+                && refusedArgument(() -> rows("p", "t", new String[] {"r"}, one, -1)),
+                "a question outside the helper's bounds is refused before it is sent");
+        String[] long16 = new String[16];
+        java.util.Arrays.fill(long16, repeat('r', 2048));
+        check(tooLong(() -> DesktopFiles.chooseRows("p", "t", long16, new boolean[16], 1)),
+                "a question longer than one desktop request is an IOException (no dialog)");
+
+        boolean[] both = {true, true};
+        check(DesktopFiles.chosen(new String[] {"1", "0"}, both) == 1, "the chosen row");
+        check(DesktopFiles.chosen(new String[] {"0", "0"}, both) == 0, "the first row");
+        check(DesktopFiles.chosen(new String[] {"-1", "0"}, both) == IntentChooser.CANCELED,
+                "a cancelled question");
+        check(DesktopFiles.chosen(new String[0], both) == IntentChooser.CANCELED,
+                "an ended caller's question is a cancel");
+        check(refusedAnswer(new String[] {"-3", "1400"}, both, "showed no dialog (Windows error 1400)"),
+                "no dialog in the desktop session is an IOException with the Windows error");
+        check(refusedAnswer(null, both, null) && refusedAnswer(new String[] {"1"}, both, null)
+                && refusedAnswer(new String[] {"2", "0"}, both, null)
+                && refusedAnswer(new String[] {"-2", "0"}, both, null)
+                && refusedAnswer(new String[] {"+1", "0"}, both, null)
+                && refusedAnswer(new String[] {" 1", "0"}, both, null)
+                && refusedAnswer(new String[] {"1", "-5"}, both, null)
+                && refusedAnswer(new String[] {"1", "0", "0"}, both, null)
+                && refusedAnswer(new String[] {"99999999999", "0"}, both, null),
+                "an answer that is not a row, a cancel or no dialog is refused");
+        check(refusedAnswer(new String[] {"1", "0"}, new boolean[] {true, false}, "row 1 is disabled")
+                && DesktopFiles.chosen(new String[] {"0", "0"}, new boolean[] {true, false}) == 0,
+                "an answer naming a disabled row is refused; the enabled row is accepted");
+
+        desktopChoiceRouting();
+    }
+
+    /** A recorded kChoose call: what DesktopFiles passed its native. */
+    private static final class NativeCall {
+        String requester, title, rows;
+        int ownerPid = -1;
+        BooleanSupplier active;
+    }
+
+    private interface Answer { String[] answer() throws IOException; }
+
+    private static DesktopFiles.ChooseNative helper(NativeCall call, Answer answer) {
+        return (requester, title, rows, ownerPid, active) -> {
+            call.requester = requester;
+            call.title = title;
+            call.rows = rows;
+            call.ownerPid = ownerPid;
+            call.active = active;
+            return answer.answer();
+        };
+    }
+
+    /**
+     * IntentChooser.HOST's installed-device path (#987): DesktopFiles.chooseOrUnavailable
+     * hands the question to the helper's native and answers UNAVAILABLE, with a log line,
+     * when no dialog was shown, so CameraSourceService falls back to the camera with a
+     * reason in the log.
+     */
+    private static void desktopChoiceRouting() {
+        DesktopFiles.ChooseNative real = DesktopFiles.chooseNative;
+        String[] labels = {"Use the PC camera", "Choose an image from the PC"};
+        boolean[] enabled = {true, true};
+        BooleanSupplier active = () -> true;
+        try {
+            NativeCall call = new NativeCall();
+            DesktopFiles.chooseNative = helper(call, () -> new String[] {"1", "0"});
+            SystemServer.LOG.clear();
+            int row = DesktopFiles.chooseOrUnavailable("com.example.bank", "Camera or image?",
+                    labels, enabled, 4242, active, SystemServer::log);
+            check(row == 1 && "com.example.bank".equals(call.requester)
+                    && "Camera or image?".equals(call.title)
+                    && "117:Use the PC camera127:Choose an image from the PC".equals(call.rows)
+                    && call.ownerPid == 4242 && call.active == active && SystemServer.LOG.isEmpty(),
+                    "the requester, title, rows, owner pid and lifetime reach the helper's native: "
+                            + call.rows + " " + call.ownerPid + " " + SystemServer.LOG);
+
+            DesktopFiles.chooseNative = helper(call, () -> new String[] {"-1", "0"});
+            check(DesktopFiles.chooseOrUnavailable("com.example.bank", "t", labels, enabled, 1, active, SystemServer::log)
+                    == IntentChooser.CANCELED && SystemServer.LOG.isEmpty(),
+                    "a cancel in the desktop session is a cancel, not logged as no dialog");
+
+            DesktopFiles.chooseNative = helper(call, () -> new String[] {"-3", "5"});
+            check(DesktopFiles.chooseOrUnavailable("com.example.bank", "t", labels, enabled, 1, active, SystemServer::log)
+                    == IntentChooser.UNAVAILABLE
+                    && SystemServer.LOG.equals(List.of("intent chooser: com.example.bank: no dialog in"
+                            + " the desktop session: the desktop session showed no dialog (Windows error 5)")),
+                    "no dialog in the desktop session is UNAVAILABLE with the Windows error logged: "
+                            + SystemServer.LOG);
+
+            SystemServer.LOG.clear();
+            DesktopFiles.chooseNative = helper(call, () -> {
+                throw new IOException("The pipe has been ended");
+            });
+            check(DesktopFiles.chooseOrUnavailable("com.example.bank", "t", labels, enabled, 1, active, SystemServer::log)
+                    == IntentChooser.UNAVAILABLE
+                    && SystemServer.LOG.equals(List.of("intent chooser: com.example.bank: no dialog in"
+                            + " the desktop session: The pipe has been ended")),
+                    "an unreachable helper is UNAVAILABLE, logged: " + SystemServer.LOG);
+
+            SystemServer.LOG.clear();
+            DesktopFiles.chooseNative = helper(call, () -> new String[] {"1", "0"});
+            check(DesktopFiles.chooseOrUnavailable("com.example.bank", "t", labels,
+                    new boolean[] {true, false}, 1, active, SystemServer::log) == IntentChooser.UNAVAILABLE
+                    && SystemServer.LOG.equals(List.of("intent chooser: com.example.bank: no dialog in"
+                            + " the desktop session: Invalid desktop choice answer: row 1 is disabled")),
+                    "a disabled row in the helper's answer is no answer, logged: " + SystemServer.LOG);
+
+            // The real native is not registered in this JVM: an UnsatisfiedLinkError, as on a
+            // runtime without services_natives.cc's registration, is UNAVAILABLE too.
+            SystemServer.LOG.clear();
+            DesktopFiles.chooseNative = real;
+            check(DesktopFiles.chooseOrUnavailable("com.example.bank", "t", labels, enabled, 1, active, SystemServer::log)
+                    == IntentChooser.UNAVAILABLE && SystemServer.LOG.size() == 1
+                    && SystemServer.LOG.get(0).startsWith(
+                            "intent chooser: com.example.bank: no dialog in the desktop session: ")
+                    && SystemServer.LOG.get(0).contains("com.gesher.server.DesktopFiles.nativeChoose("),
+                    "a native that is not linked is UNAVAILABLE, logged: " + SystemServer.LOG);
+        } finally {
+            DesktopFiles.chooseNative = real;
+            SystemServer.LOG.clear();
+        }
+    }
+
+    private static void rows(String requester, String title, String[] labels, boolean[] enabled,
+            int ownerPid) {
+        try {
+            DesktopFiles.chooseRows(requester, title, labels, enabled, ownerPid);
+        } catch (IOException unexpected) {
+            throw new AssertionError(unexpected);
+        }
     }
 
     private static void binderRoundTrip(File temp) throws IOException {

@@ -18,7 +18,7 @@ inline DWORD DesktopFilesystem(ProtectedBootstrap &authority,
   namespace fs = desktop_filesystem_wire;
   namespace media = desktop_media_wire;
   if (!file || *file || !strings || args.size() > fs::kMaxArguments ||
-      operation < fs::kStat || operation > fs::kOpenCalendarEvent)
+      operation < fs::kStat || operation > fs::kChoose)
     return ERROR_INVALID_PARAMETER;
   size_t units = 0;
   for (const auto &arg : args) {
@@ -36,7 +36,10 @@ inline DWORD DesktopFilesystem(ProtectedBootstrap &authority,
   const size_t slot = operation == fs::kLocationFix ? 2 : operation == fs::kLocationStatus ? 1 : 0;
   auto &cache_lock = cache_locks[slot];
   auto &cached = caches[slot];
-  const bool interactive = operation == fs::kPick || operation == fs::kFrame;
+  // A dialog waits for the user: its own connection, never the shared one,
+  // and no deadline but the caller's lifetime.
+  const bool interactive = operation == fs::kPick || operation == fs::kFrame ||
+                           operation == fs::kChoose;
   std::unique_lock serialized(cache_lock, std::defer_lock);
   std::unique_ptr<Connection> transient;
   if (slot) {
@@ -146,7 +149,22 @@ inline DWORD DesktopFilesystem(ProtectedBootstrap &authority,
       return true;
     }
     const auto deadline = slot ? location_deadline : GetTickCount64() + 300000;
-    return binder_launch::Transfer(data.get(), bytes, size, writing, deadline);
+    if (!writing)
+      return binder_launch::Transfer(data.get(), bytes, size, false, deadline);
+    // A PIPE_NOWAIT byte-mode write is all-or-nothing: one that does not fit in
+    // the free part of the pipe's 4096-byte buffer returns TRUE with 0 bytes
+    // (Transfer retries that), so a write larger than the buffer never
+    // completes. Long arguments (kChoose's rows) go in pieces that fit once
+    // the helper drains.
+    auto *cursor = static_cast<BYTE *>(bytes);
+    while (size) {
+      const DWORD piece = size < fs::kWritePiece ? size : fs::kWritePiece;
+      if (!binder_launch::Transfer(data.get(), cursor, piece, true, deadline))
+        return false;
+      cursor += piece;
+      size -= piece;
+    }
+    return true;
   };
   fs::Request request;
   request.operation = operation;

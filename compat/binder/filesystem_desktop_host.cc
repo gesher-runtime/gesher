@@ -5,6 +5,7 @@
 #include "../devsvc/devsvc_win32.h"
 #include "../devsvc/url_handlers_win.h"
 #include "../locale/preferred_languages.h"
+#include "desktop_choice_wire.h"
 #include "desktop_filesystem_wire.h"
 #include "desktop_location.h"
 #include "desktop_media_wire.h"
@@ -496,6 +497,34 @@ DWORD Query(uint32_t operation, const std::vector<std::wstring> &args,
     *out = {framed.available ? L"1" : L"0", framed.confirmed ? L"1" : L"0",
             std::to_wstring(framed.scale), std::to_wstring(framed.offset_x),
             std::to_wstring(framed.offset_y)};
+    return 0;
+  }
+  if (operation == fs::kChoose) {
+    // The installed device's system server cannot show a window to the user:
+    // its choice dialog (IntentChooser) opens here, in the user's session,
+    // owned by the app's window as the document picker (kPick) is.
+    namespace choice = gesher::binder::desktop_choice_wire;
+    std::vector<choice::Row> rows;
+    uint32_t pid = 0;
+    if (args.size() != choice::kArguments || flags ||
+        !choice::ValidText(args[0], choice::kMaxRequesterUnits) ||
+        !choice::ValidText(args[1], choice::kMaxTitleUnits) ||
+        !choice::ParseRows(args[2], &rows) || !choice::ParsePid(args[3], &pid))
+      return ERROR_INVALID_PARAMETER;
+    std::vector<std::wstring> labels;
+    std::vector<bool> selectable;
+    for (auto &row : rows) {
+      labels.push_back(std::move(row.label));
+      selectable.push_back(row.selectable);
+    }
+    auto active = [](void *value) {
+      return (*static_cast<decltype(live) *>(value))();
+    };
+    const auto answer = gesher::devsvc::ShowChoice(
+        args[0], args[1], labels, selectable, pid, active,
+        const_cast<void *>(static_cast<const void *>(&live)));
+    *out = {std::to_wstring(answer.row),
+            std::to_wstring(answer.failed ? answer.error : 0)};
     return 0;
   }
   if (args.empty())

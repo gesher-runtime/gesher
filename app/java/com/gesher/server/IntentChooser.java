@@ -35,16 +35,28 @@ final class IntentChooser {
             return choose(requester, title, labels, enabled, active);
         }
     }
+    /**
+     * Gesher's choice dialog. On the installed device the system server runs in an
+     * AppContainer under the runtime identity and cannot show a window to the user: the
+     * desktop-user helper shows the dialog there ({@link DesktopFiles#chooseOrUnavailable},
+     * kChoose), as it shows the document picker and the camera image framing. Every user
+     * of this dialog (ACTION_CHOOSER, the camera source question, Wi-Fi and USB choices)
+     * goes that way.
+     */
     static final Dialog HOST = new Dialog() {
         public boolean available() {
+            // The helper reports a dialog it could not show as UNAVAILABLE, with the reason.
+            if (DesktopFiles.enabled()) return true;
             try { AccountSecretStore.ensureLoaded(); return nativeAvailable(); }
             catch (LinkageError | SecurityException unavailable) { return false; }
         }
         public int choose(String requester, String title, String[] labels, boolean[] enabled, BooleanSupplier active) {
-            return nativeChoose(requester, title, labels, enabled, 0, active);
+            return choose(requester, title, labels, enabled, 0, active);
         }
         @Override public int choose(String requester, String title, String[] labels,
                 boolean[] enabled, int ownerPid, BooleanSupplier active) {
+            // tools/test_desktop_operations.py pins both DesktopFiles.enabled() guards.
+            if (DesktopFiles.enabled()) return DesktopFiles.chooseOrUnavailable(requester, title, labels, enabled, ownerPid, active, SystemServer::log);
             return nativeChoose(requester, title, labels, enabled, ownerPid, active);
         }
     };

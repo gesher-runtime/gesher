@@ -65,13 +65,29 @@ lifecycle admission, outside the ordinary launch and package metadata monitors.
 Each resulting option captures its resolved metadata and package generation
 atomically, and the creator generation is retained across the provider call.
 
-The shared native choice controls live in `compat/credentials/account_chooser.inc`.
+The shared native choice dialog lives in `compat/windows/choice_dialog.h`, with no
+JNI; its JNI entries are in `compat/credentials/account_chooser.inc`.
 The existing account JNI entry remains available with its original 64-row bound.
 The intent entry accepts at most 256 rows and an enabled mask; its memory and JNI
 references are local to the modal call and released on every exit. Its native
 availability check requires the trusted server role and a visible Windows window
-station. A missing backend returns `START_INTENT_NOT_RESOLVED`; failure or closure
+station. A dialog that fails to open logs `DialogBoxIndirectParamW`'s Windows error.
+A missing backend returns `START_INTENT_NOT_RESOLVED`; failure or closure
 after admission cancels the operation without launching a target.
+
+On the installed device the system server runs in an AppContainer under the runtime
+identity and cannot show a window to the user. `IntentChooser.HOST` then asks the
+desktop-user helper (`compat/binder/filesystem_desktop_host.cc`, operation `kChoose`,
+arguments in `compat/binder/desktop_choice_wire.h`), which shows the same dialog in
+the user's session, owned by the requesting app's window as the document picker is.
+Every user of the dialog goes that way: `ACTION_CHOOSER`, the camera source question
+([devices.md](devices.md)), and the Wi-Fi and USB choices. The helper checks every
+argument before any window opens and answers the row, a cancel, or that no dialog
+opened (`UNAVAILABLE`, logged with its Windows error); an answer naming a row the
+question disabled is treated as no dialog. There the dialog counts as
+available without a probe, so a helper that cannot show it ends an admitted chooser
+as a cancel rather than `START_INTENT_NOT_RESOLVED`. A question longer than one
+desktop request (about 32,000 UTF-16 units) is not sent and is `UNAVAILABLE` too.
 
 ### The system document picker as a choice
 

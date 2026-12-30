@@ -1,6 +1,7 @@
 // Copyright (C) 2026 The Gesher Authors; SPDX-License-Identifier: Apache-2.0
 // Actual subprocess/pipe/file test. PROCESS_DUP_HANDLE to the helper is an
 // isolated fixture boundary; production redeems through the SYSTEM authority.
+#include "../../compat/binder/desktop_choice_wire.h"
 #include "../../compat/binder/desktop_filesystem_wire.h"
 #include "../../compat/binder/desktop_media_wire.h"
 #include "../../compat/binder/desktop_settings_uris.h"
@@ -92,6 +93,11 @@ int wmain(int argc, wchar_t **argv) {
   data_child.reset();
   policy_child.reset();
   std::atomic<bool> complete{false};
+  // The helper asks whether its caller is still alive (media::Check::kLive)
+  // before each request and while a dialog would wait. This fixture's caller
+  // stays alive, except that with ended_after = N the Nth check from then on
+  // answers that it has ended (once).
+  std::atomic<int> ended_after{0};
   std::thread callbacks([&] {
     while (!complete.load()) {
       DWORD available = 0;
@@ -104,7 +110,11 @@ int wmain(int argc, wchar_t **argv) {
       }
       gesher::binder::desktop_media_wire::Policy check{};
       auto deadline = GetTickCount64() + 2000;
-      uint32_t live = 1;
+      int remaining = ended_after.load();
+      while (remaining > 0 &&
+             !ended_after.compare_exchange_weak(remaining, remaining - 1)) {
+      }
+      uint32_t live = remaining == 1 ? 0 : 1;
       if (!launch::Transfer(policy.get(), &check, sizeof(check), false,
                             deadline) ||
           check.check != gesher::binder::desktop_media_wire::Check::kLive ||
@@ -116,6 +126,8 @@ int wmain(int argc, wchar_t **argv) {
                          const std::vector<std::wstring> &args, uint32_t flags,
                          HANDLE *file, std::vector<std::wstring> *values) {
     const auto transfer = [&](void *value, DWORD size, bool write) {
+      // A timed-out transfer sets no error; do not print a stale one.
+      SetLastError(ERROR_TIMEOUT);
       return launch::Transfer(data.get(), value, size, write,
                               GetTickCount64() + 10000);
     };
@@ -126,10 +138,17 @@ int wmain(int argc, wchar_t **argv) {
     Need(transfer(&request, sizeof(request), true), "request");
     for (const auto &arg : args) {
       uint32_t count = static_cast<uint32_t>(arg.size());
-      Need(transfer(&count, sizeof(count), true) &&
-               transfer(const_cast<wchar_t *>(arg.data()),
-                        count * sizeof(wchar_t), true),
-           "argument");
+      Need(transfer(&count, sizeof(count), true), "argument");
+      // In pieces, as the desktop filesystem client writes a long argument.
+      auto *cursor =
+          reinterpret_cast<BYTE *>(const_cast<wchar_t *>(arg.data()));
+      DWORD left = count * sizeof(wchar_t);
+      while (left) {
+        const DWORD piece = left < fs::kWritePiece ? left : fs::kWritePiece;
+        Need(transfer(cursor, piece, true), "argument");
+        cursor += piece;
+        left -= piece;
+      }
     }
     fs::Reply reply;
     Need(transfer(&reply, sizeof(reply), false) && reply.magic == fs::kMagic &&
@@ -198,6 +217,74 @@ int wmain(int argc, wchar_t **argv) {
        query(fs::kOpenUrl, {L"ms-settings:NETWORK-WIFI"}, 0, nullptr, &result) == ERROR_INVALID_PARAMETER &&
        query(fs::kOpenUrl, {L"ms-settings:other"}, 0, nullptr, &result) == ERROR_INVALID_PARAMETER,
        "reject-arbitrary-settings");
+  {
+    // kChoose (#987): the installed device's choice dialog. The rows as
+    // DesktopFiles.chooseRows sends them (pinned by CameraImagePickerHost's
+    // desktopChoice too), and every malformed question refused before any
+    // window opens: no dialog is shown by this fixture.
+    namespace choice = gesher::binder::desktop_choice_wire;
+    std::vector<choice::Row> rows;
+    Need(choice::ParseRows(L"117:Use the PC camera06:a:12:b", &rows) &&
+             rows.size() == 2 && rows[0].selectable &&
+             rows[0].label == L"Use the PC camera" && !rows[1].selectable &&
+             rows[1].label == L"a:12:b" &&
+             choice::EncodeRows(rows) == L"117:Use the PC camera06:a:12:b",
+         "choice-rows");
+    for (const wchar_t *malformed :
+         {L"", L"21:a", L"10:", L"101:a", L"1:a", L"11a", L"11:", L"12:a",
+          L"1-1:a", L"1+1:a", L"1 1:a", L"12049:", L"110000:a", L"11:a1",
+          L"11;a", L"11:a11xb"})
+      Need(!choice::ParseRows(malformed, &rows), "choice-malformed-rows");
+    Need(!choice::ParseRows(std::wstring(L"13:a") + L'\0' + L"b", &rows),
+         "choice-row-nul");
+    std::wstring most, too_many;
+    for (size_t i = 0; i < choice::kMaxRows; ++i)
+      most += L"11:r";
+    too_many = most + L"11:r";
+    Need(choice::ParseRows(most, &rows) && rows.size() == choice::kMaxRows &&
+             !choice::ParseRows(too_many, &rows),
+         "choice-row-count");
+    Need(choice::ParseRows(L"12048:" + std::wstring(2048, L'r'), &rows) &&
+             !choice::ParseRows(L"12049:" + std::wstring(2049, L'r'), &rows),
+         "choice-row-length");
+    uint32_t pid = 1;
+    Need(choice::ParsePid(L"0", &pid) && pid == 0 &&
+             choice::ParsePid(L"4294967295", &pid) && pid == 4294967295u,
+         "choice-pid");
+    for (const wchar_t *malformed :
+         {L"", L"01", L"-1", L"+1", L" 1", L"1 ", L"4294967296",
+          L"12345678901", L"0x10", L"1/", L"9:"})
+      Need(!choice::ParsePid(malformed, &pid), "choice-malformed-pid");
+    const std::wstring ok = L"11:a";
+    for (const auto &args : std::vector<std::vector<std::wstring>>{
+             {L"p", L"t", ok},
+             {L"p", L"t", ok, L"1", L"extra"},
+             {L"", L"t", ok, L"1"},
+             {std::wstring(1025, L'p'), L"t", ok, L"1"},
+             {L"p", L"", ok, L"1"},
+             {L"p", std::wstring(2049, L't'), ok, L"1"},
+             {L"p", L"t", L"", L"1"},
+             {L"p", L"t", L"12:a", L"1"},
+             {L"p", L"t", too_many, L"1"},
+             {L"p", L"t", ok, L"-1"},
+             {L"p", L"t", ok, L"01"},
+             {L"p", L"t", ok, L"4294967296"}})
+      Need(query(fs::kChoose, args, 0, nullptr, &result) ==
+               ERROR_INVALID_PARAMETER,
+           "reject-malformed-choice");
+    Need(query(fs::kChoose, {L"p", L"t", ok, L"1"}, 1, nullptr, &result) ==
+             ERROR_INVALID_PARAMETER,
+         "reject-choice-flags");
+    // A well-formed question reaches the dialog (choice_dialog.h), which
+    // checks its caller again before it creates a window: the caller alive for
+    // the request (the first check), ended for the dialog (the second), is a
+    // cancel with no Windows error (the dialog checks its caller before it creates a window).
+    ended_after.store(2);
+    Need(query(fs::kChoose, {L"p", L"t", ok, L"1"}, 0, nullptr, &result) == 0 &&
+             result == std::vector<std::wstring>{L"-1", L"0"} &&
+             ended_after.load() == 0,
+         "choice-caller-ended-before-dialog");
+  }
   const auto a = root + L"\\original.bin", b = root + L"\\renamed.bin",
              dir = root + L"\\folder";
   Need(query(fs::kCreate, {a}, 0, nullptr, &result) == 0, "create-original");

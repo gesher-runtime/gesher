@@ -199,5 +199,20 @@ struct CameraImageFraming {
 CameraImageFraming FrameCameraImage(const std::u16string& title, const std::u16string& path,
     int frame_width, int frame_height, uint32_t owner_pid, bool (*active)(void*), void* context);
 
+// Gesher's choice dialog (compat/windows/choice_dialog.h) as the intent chooser
+// shows it, for the desktop-user helper (kChoose, desktop_choice_wire.h): the
+// installed device's system server cannot show a window to the user. row is the
+// chosen row, -1 for a cancel (also when active turns false) or -3 when no
+// dialog opened; failed and error say whether DialogBoxIndirectParamW failed and
+// with which GetLastError(). active is polled on the calling thread.
+struct ChoiceAnswer {
+  int row = -3;
+  bool failed = false;
+  unsigned long error = 0;
+};
+ChoiceAnswer ShowChoice(const std::wstring& requester, const std::wstring& title,
+    const std::vector<std::wstring>& labels, const std::vector<bool>& selectable,
+    uint32_t owner_pid, bool (*active)(void*), void* context);
+
 }  // namespace devsvc
 }  // namespace gesher
