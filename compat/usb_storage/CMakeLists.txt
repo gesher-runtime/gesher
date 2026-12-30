@@ -131,6 +131,7 @@ add_executable(gesher-filesystem-host
   ../devsvc/url_handlers_win.cc
   ../devsvc/calendar_event_win.cc
   ../devsvc/camera_image_framing_win.cc
+  ../devsvc/choice_dialog_win.cc  # kChoose: the intent chooser's dialog
   ../posix/src/rooted_storage.cc
   ../posix/src/internal.cc)
 set_target_properties(gesher-filesystem-host PROPERTIES

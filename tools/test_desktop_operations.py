@@ -14,6 +14,12 @@ operations both took 13 and 14).
 Checks that every nativeQuery call names its operation by a constant, that each
 constant has the value of the enum entry of the same name (STAT and kStat,
 OPEN_CALENDAR_EVENT and kOpenCalendarEvent), and that no two share a value.
+
+The interactive operations (the document picker, the camera image framing, the
+choice dialog) and the file open have natives of their own in services_natives.cc,
+which pass the operation as a number: each DesktopFiles_<name> must pass the
+number of k<Name> (DesktopFiles_choose and kChoose), and a Java constant of that
+name, if any, must have it too (CHOOSE).
 """
 from __future__ import annotations
 
@@ -29,6 +35,9 @@ SETTINGS_URIS_HEADER = ROOT / 'compat/binder/desktop_settings_uris.h'
 SETTINGS_INTENTS = ROOT / 'app/java/com/gesher/server/SettingsIntents.java'
 ATM_SERVICE = ROOT / 'app/java/com/gesher/server/ActivityTaskManagerService.java'
 WINDOWS_LOCATION = ROOT / 'app/java/com/gesher/server/WindowsLocation.java'
+SERVICES_NATIVES = ROOT / 'compat/framework/services_natives.cc'
+# services_natives.cc's DesktopFiles natives with an operation number of their own.
+NATIVE_OPERATIONS = {'open': 'OPEN', 'pick': 'PICK', 'frame': 'FRAME', 'choose': 'CHOOSE'}
 
 
 def wire_operations(text: str) -> dict[str, int]:
@@ -85,6 +94,31 @@ def check_settings_uris(failures: list[str]) -> int:
     return len(source_uris)
 
 
+def check_native_operations(text: str, wire: dict[str, int], constants: dict[str, int],
+                            failures: list[str]) -> int:
+    """Each DesktopFiles_<name> native passes k<Name>'s number to DesktopFilesystem."""
+    checked = 0
+    for name, operation in NATIVE_OPERATIONS.items():
+        body = re.search(r'static\s+\w+\s+DesktopFiles_' + name + r'\s*\((.*?)\n\}', text, re.S)
+        if not body:
+            failures.append(f'services_natives.cc has no DesktopFiles_{name}')
+            continue
+        numbers = re.findall(r'DesktopFilesystem\(\s*(\d+)\s*,', body.group(1))
+        if len(numbers) != 1:
+            failures.append(f'DesktopFiles_{name} does not pass exactly one operation number')
+        elif operation not in wire:
+            failures.append(f'{operation} is not an Operation of the wire header')
+        elif int(numbers[0]) != wire[operation]:
+            failures.append(f'DesktopFiles_{name} passes {numbers[0]}, the wire header\'s '
+                            f'k{operation.title()} is {wire[operation]}')
+        elif operation in constants and constants[operation] != wire[operation]:
+            failures.append(f'{operation} is {constants[operation]} in Java and {wire[operation]} '
+                            f'in the wire header')
+        else:
+            checked += 1
+    return checked
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -112,16 +146,20 @@ def main() -> int:
                 failures.append(f'line {line_number}: {operation} and {used[wire[operation]]} '
                                 f'share operation {wire[operation]}')
     settings_count = 0
+    native_count = 0
     if args.java == JAVA and args.wire == WIRE:
         settings_count = check_settings_uris(failures)
+        native_count = check_native_operations(SERVICES_NATIVES.read_text(encoding='utf-8'),
+                                               wire, constants, failures)
     for failure in failures:
         print(f'FAIL: {failure}', flush=True)
     if failures or not used:
         print(f'FAIL: desktop operations: {len(failures)} mismatch(es), {len(used)} operations match', flush=True)
         return 1
     if settings_count:
-        print(f'desktop operations: {len(used)} operations match desktop_filesystem_wire.h; '
-              f'{settings_count} ms-settings URIs match', flush=True)
+        print(f'desktop operations: {len(used)} operations and {native_count} native operation '
+              f'numbers match desktop_filesystem_wire.h; {settings_count} ms-settings URIs match',
+              flush=True)
     else:
         print(f'desktop operations: {len(used)} operations match desktop_filesystem_wire.h', flush=True)
     return 0

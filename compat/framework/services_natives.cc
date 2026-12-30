@@ -388,12 +388,37 @@ static jfloatArray DesktopFiles_frame(JNIEnv* env, jclass, jstring title, jstrin
     }
     auto output = env->NewFloatArray(3); if (output) env->SetFloatArrayRegion(output, 0, 3, result); return output;
 }
+// IntentChooser's dialog in the desktop user's session (kChoose, 17:
+// desktop_choice_wire.h). DesktopFiles.choose encodes the rows and checks the
+// answer; an ended caller's question is an empty answer (a cancel).
+static jobjectArray DesktopFiles_choose(JNIEnv* env, jclass, jstring requester, jstring title,
+    jstring rows, jint owner, jobject active) {
+    DesktopFileActivity lifetime{env, active};
+    if (!lifetime.Init() || !requester || !title || !rows || owner < 0) {
+        DesktopFileError(env, ERROR_INVALID_PARAMETER); return nullptr;
+    }
+    std::vector<std::wstring> arguments;
+    for (auto value : {requester, title, rows}) {
+        const auto text = ZygoteString(env, value); if (env->ExceptionCheck()) return nullptr;
+        arguments.emplace_back(text.begin(), text.end());
+    }
+    arguments.push_back(std::to_wstring(owner));
+    HANDLE file = nullptr; std::vector<std::wstring> values;
+    const DWORD status = gesher::binder_endpoint::DesktopFilesystem(17, arguments, 0, &file, &values,
+        [&] { return lifetime.Live(); });
+    if (file) { CloseHandle(file); DesktopFileError(env, ERROR_INVALID_DATA); return nullptr; }
+    if (env->ExceptionCheck()) return nullptr;
+    if (status == ERROR_CANCELLED) values.clear();
+    else if (status) { DesktopFileError(env, status); return nullptr; }
+    return DesktopFileArray(env, values);
+}
 static const JNINativeMethod gDesktopFilesMethods[] = {
     {"nativeRefreshDesktopSnapshot", "()I", GESHER_JNI(DesktopFiles_refresh)},
     {"nativeQuery", "(I[Ljava/lang/String;I)[Ljava/lang/String;", GESHER_JNI(DesktopFiles_query)},
     {"nativeOpen", "(Ljava/lang/String;I)I", GESHER_JNI(DesktopFiles_open)},
     {"nativePick", "(ILjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZZILjava/util/function/BooleanSupplier;)[Ljava/lang/String;", GESHER_JNI(DesktopFiles_pick)},
     {"nativeFrame", "(Ljava/lang/String;Ljava/lang/String;IIILjava/util/function/BooleanSupplier;)[F", GESHER_JNI(DesktopFiles_frame)},
+    {"nativeChoose", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ILjava/util/function/BooleanSupplier;)[Ljava/lang/String;", GESHER_JNI(DesktopFiles_choose)},
 };
 
 static jboolean Zygote_desktopProcessAlive(JNIEnv*, jclass, jint pid, jlong birth) {

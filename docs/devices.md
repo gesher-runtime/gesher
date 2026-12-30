@@ -540,6 +540,26 @@ photograph a document such as a cheque. The Control Center's Camera card has
   reaches the app's process as a read-only descriptor; the log names only the file.
   The file's bytes, its metadata included, are in the app's process while it decodes
   them.
+- On the installed device the system server runs in an AppContainer under the
+  runtime identity and cannot show a window to the user. The question, the file
+  picker and the framing preview are shown by the desktop-user helper
+  (`gesher-filesystem-host`, `compat/binder/filesystem_desktop_host.cc`) in the
+  user's session, owned by the app's window: the question as `kChoose`
+  (`IntentChooser.HOST` through `DesktopFiles.choose`; its arguments are in
+  `compat/binder/desktop_choice_wire.h`), the picker as `kPick` and the preview as
+  `kFrame`. The helper checks the question before any window opens (at most 256
+  rows of at most 2048 UTF-16 units, a requester of at most 1024 and a title of at
+  most 2048, a decimal owner process id) and answers the chosen row, a cancel, or
+  that no dialog opened with its Windows error. A question longer than one desktop
+  request (about 32,000 UTF-16 units of text) is not sent.
+- When no question can be shown, a PC camera still opens as without the setting,
+  and the log says why: `camera source: <package>: no question dialog (unavailable
+  on this desktop), using the camera`, or `(it did not open)` when the dialog
+  failed; then the helper's `intent chooser: <package>: no dialog in the desktop
+  session: ...` line, or, outside the installed device, the native
+  `intent chooser: DialogBoxIndirectParamW failed, win32=<error>` line, names the
+  Windows error. The user's answer is logged too (`camera source: <package>, camera
+  <id>: the PC camera`, `... a selected image`, `... the question was cancelled`).
 - `MediaStore.ACTION_IMAGE_CAPTURE` keeps going to Gesher Camera, installed at the
   device's start when there is a camera or the setting is on; its Camera2 open asks
   the same question, and the photo it takes, written to `EXTRA_OUTPUT` with the
@@ -551,8 +571,12 @@ photograph a document such as a cheque. The Control Center's Camera card has
 - Validation: `tools/test_camera_image_picker.py` runs the production classes
   (including the Binder round trip and the descriptor) over framework shims, and
   `tests/windows/shell/CameraImagePickerChecks.ps1` the Control Center's file
-  handling. The Windows question and file picker and an app's live use of the
-  frames are not exercised in CI.
+  handling; it also checks the question's rows as `DesktopFiles` sends them to the
+  desktop-user helper, the answers it accepts, and each fallback's log line.
+  `tests/native/desktop_filesystem_host_test.cc` runs the real helper: it refuses
+  each malformed `kChoose` question before any window opens. The Windows question
+  and file picker on an installed device and an app's live use of the frames are
+  not exercised in CI.
 - `tools/test_legacy_camera_image_picker.py` runs the complete production legacy
   camera session, preview threads and selected-image source with host adapters
   for framework/graphics, permission checks, surface delivery and JPEG encoding.

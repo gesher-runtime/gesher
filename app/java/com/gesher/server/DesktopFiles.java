@@ -12,6 +12,16 @@ public final class DesktopFiles {
     static final int STAT = 1, LIST = 2, CREATE = 3, MOVE = 4, DELETE = 5, SAME = 6;
     static final int OPEN_URL = 10, URL_HANDLER = 11, LOCATION_STATUS = 13, LOCATION_FIX = 14,
             FILE_TYPE_HANDLER = 15, OPEN_CALENDAR_EVENT = 16;
+    // Interactive operations have their own natives (services_natives.cc passes the number).
+    static final int CHOOSE = 17;
+    // desktop_choice_wire.h's bounds: the helper refuses a question outside them.
+    static final int CHOOSE_MAX_ROWS = 256, CHOOSE_MAX_LABEL = 2048, CHOOSE_MAX_REQUESTER = 1024,
+            CHOOSE_MAX_TITLE = 2048;
+    // One desktop request carries at most 64 KiB (binder.cc's DesktopFilesystem): the
+    // question's text, rows encoded, stays under this many UTF-16 units with room to spare.
+    static final int CHOOSE_MAX_UNITS = 32_000;
+    // desktop_choice_wire.h's answers other than a row (IntentChooser's CANCELED, UNAVAILABLE).
+    static final int CHOICE_CANCELED = -1, CHOICE_UNAVAILABLE = -3;
     static boolean enabled() {
         String value = System.getenv("GESHER_DESKTOP_RESOURCES");
         return value != null && !value.isEmpty();
@@ -25,6 +35,8 @@ public final class DesktopFiles {
             BooleanSupplier active) throws IOException;
     static native float[] nativeFrame(String title, String windowsPath, int frameWidth,
             int frameHeight, int ownerPid, BooleanSupplier active) throws IOException;
+    private static native String[] nativeChoose(String requester, String title, String rows,
+            int ownerPid, BooleanSupplier active) throws IOException;
     private static boolean explicitDrive(String path) {
         return path.matches("/mnt/[A-Za-z](?:/.*)?") || path.startsWith("/mnt/unc/");
     }
@@ -84,6 +96,64 @@ public final class DesktopFiles {
     static String[] pick(int mode, String title, String suggested, String initial, String filter,
             String extension, boolean multiple, boolean localOnly, int ownerPid, BooleanSupplier active) throws IOException {
         return nativePick(mode, title, suggested, initial, filter, extension, multiple, localOnly, ownerPid, active);
+    }
+    /**
+     * IntentChooser's question (compat/windows/choice_dialog.h) shown by the desktop-user
+     * helper (kChoose): the installed device's system server runs in an AppContainer under
+     * the runtime identity and cannot show a window to the user. Returns the chosen row or
+     * {@link #CHOICE_CANCELED} (also when {@code active} turns false); throws
+     * IOException when the helper showed no dialog (the reason is in the message) or the
+     * question does not fit one desktop request.
+     */
+    static int choose(String requester, String title, String[] labels, boolean[] enabled,
+            int ownerPid, BooleanSupplier active) throws IOException {
+        String rows = chooseRows(requester, title, labels, enabled, ownerPid);
+        return chosen(nativeChoose(requester, title, rows, ownerPid, active), labels.length);
+    }
+    /**
+     * desktop_choice_wire.h's rows: each '1' (selectable) or '0', its length in UTF-16
+     * units, ':' and its text. Checks the question as the helper does.
+     */
+    static String chooseRows(String requester, String title, String[] labels, boolean[] enabled,
+            int ownerPid) throws IOException {
+        if (labels == null || enabled == null || labels.length != enabled.length || ownerPid < 0
+                || !chooseText(requester, CHOOSE_MAX_REQUESTER) || !chooseText(title, CHOOSE_MAX_TITLE)) {
+            throw new IllegalArgumentException("Invalid desktop choice");
+        }
+        if (labels.length == 0 || labels.length > CHOOSE_MAX_ROWS) {
+            throw new IllegalArgumentException("A desktop choice has 1 to " + CHOOSE_MAX_ROWS + " rows");
+        }
+        StringBuilder rows = new StringBuilder();
+        for (int i = 0; i < labels.length; ++i) {
+            if (!chooseText(labels[i], CHOOSE_MAX_LABEL)) {
+                throw new IllegalArgumentException("Invalid desktop choice row");
+            }
+            rows.append(enabled[i] ? '1' : '0').append(labels[i].length()).append(':').append(labels[i]);
+        }
+        long units = (long) requester.length() + title.length() + rows.length()
+                + Integer.toString(ownerPid).length();
+        if (units > CHOOSE_MAX_UNITS) {
+            throw new IOException("The question's " + labels.length + " rows are too long for a desktop request");
+        }
+        return rows.toString();
+    }
+    private static boolean chooseText(String text, int maximum) {
+        return text != null && !text.isEmpty() && text.length() <= maximum && text.indexOf('\0') < 0;
+    }
+    /** The helper's answer: a row of {@code rows}, a cancel, or no dialog (an IOException). */
+    static int chosen(String[] answer, int rows) throws IOException {
+        if (answer == null) throw new IOException("No desktop choice answer");
+        if (answer.length == 0) return CHOICE_CANCELED;  // the caller ended
+        if (answer.length != 2 || !answer[0].matches("-?[0-9]{1,10}") || !answer[1].matches("[0-9]{1,10}")) {
+            throw new IOException("Invalid desktop choice answer");
+        }
+        long row = Long.parseLong(answer[0]);
+        if (row >= 0 && row < rows) return (int) row;
+        if (row == CHOICE_CANCELED) return CHOICE_CANCELED;
+        if (row == CHOICE_UNAVAILABLE) {
+            throw new IOException("the desktop session showed no dialog (Windows error " + answer[1] + ")");
+        }
+        throw new IOException("Invalid desktop choice answer");
     }
     // desktop_filesystem_wire.h. Separate status and position channels:
     // asking whether location is enabled must never request coordinates.

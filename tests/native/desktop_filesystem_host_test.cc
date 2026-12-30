@@ -1,6 +1,7 @@
 // Copyright (C) 2026 The Gesher Authors; SPDX-License-Identifier: Apache-2.0
 // Actual subprocess/pipe/file test. PROCESS_DUP_HANDLE to the helper is an
 // isolated fixture boundary; production redeems through the SYSTEM authority.
+#include "../../compat/binder/desktop_choice_wire.h"
 #include "../../compat/binder/desktop_filesystem_wire.h"
 #include "../../compat/binder/desktop_media_wire.h"
 #include "../../compat/binder/desktop_settings_uris.h"
@@ -198,6 +199,64 @@ int wmain(int argc, wchar_t **argv) {
        query(fs::kOpenUrl, {L"ms-settings:NETWORK-WIFI"}, 0, nullptr, &result) == ERROR_INVALID_PARAMETER &&
        query(fs::kOpenUrl, {L"ms-settings:other"}, 0, nullptr, &result) == ERROR_INVALID_PARAMETER,
        "reject-arbitrary-settings");
+  {
+    // kChoose (#987): the installed device's choice dialog. The rows as
+    // DesktopFiles.chooseRows sends them (pinned by CameraImagePickerHost's
+    // desktopChoice too), and every malformed question refused before any
+    // window opens: no dialog is shown by this fixture.
+    namespace choice = gesher::binder::desktop_choice_wire;
+    std::vector<choice::Row> rows;
+    Need(choice::ParseRows(L"117:Use the PC camera06:a:12:b", &rows) &&
+             rows.size() == 2 && rows[0].selectable &&
+             rows[0].label == L"Use the PC camera" && !rows[1].selectable &&
+             rows[1].label == L"a:12:b" &&
+             choice::EncodeRows(rows) == L"117:Use the PC camera06:a:12:b",
+         "choice-rows");
+    for (const wchar_t *malformed :
+         {L"", L"21:a", L"10:", L"101:a", L"1:a", L"11a", L"11:", L"12:a",
+          L"1-1:a", L"1+1:a", L"1 1:a", L"12049:", L"110000:a", L"11:a1"})
+      Need(!choice::ParseRows(malformed, &rows), "choice-malformed-rows");
+    Need(!choice::ParseRows(std::wstring(L"13:a") + L'\0' + L"b", &rows),
+         "choice-row-nul");
+    std::wstring most, too_many;
+    for (size_t i = 0; i < choice::kMaxRows; ++i)
+      most += L"11:r";
+    too_many = most + L"11:r";
+    Need(choice::ParseRows(most, &rows) && rows.size() == choice::kMaxRows &&
+             !choice::ParseRows(too_many, &rows),
+         "choice-row-count");
+    Need(choice::ParseRows(L"12048:" + std::wstring(2048, L'r'), &rows) &&
+             !choice::ParseRows(L"12049:" + std::wstring(2049, L'r'), &rows),
+         "choice-row-length");
+    uint32_t pid = 1;
+    Need(choice::ParsePid(L"0", &pid) && pid == 0 &&
+             choice::ParsePid(L"4294967295", &pid) && pid == 4294967295u,
+         "choice-pid");
+    for (const wchar_t *malformed :
+         {L"", L"01", L"-1", L"+1", L" 1", L"1 ", L"4294967296",
+          L"12345678901", L"0x10"})
+      Need(!choice::ParsePid(malformed, &pid), "choice-malformed-pid");
+    const std::wstring ok = L"11:a";
+    for (const auto &args : std::vector<std::vector<std::wstring>>{
+             {L"p", L"t", ok},
+             {L"p", L"t", ok, L"1", L"extra"},
+             {L"", L"t", ok, L"1"},
+             {std::wstring(1025, L'p'), L"t", ok, L"1"},
+             {L"p", L"", ok, L"1"},
+             {L"p", std::wstring(2049, L't'), ok, L"1"},
+             {L"p", L"t", L"", L"1"},
+             {L"p", L"t", L"12:a", L"1"},
+             {L"p", L"t", too_many, L"1"},
+             {L"p", L"t", ok, L"-1"},
+             {L"p", L"t", ok, L"01"},
+             {L"p", L"t", ok, L"4294967296"}})
+      Need(query(fs::kChoose, args, 0, nullptr, &result) ==
+               ERROR_INVALID_PARAMETER,
+           "reject-malformed-choice");
+    Need(query(fs::kChoose, {L"p", L"t", ok, L"1"}, 1, nullptr, &result) ==
+             ERROR_INVALID_PARAMETER,
+         "reject-choice-flags");
+  }
   const auto a = root + L"\\original.bin", b = root + L"\\renamed.bin",
              dir = root + L"\\folder";
   Need(query(fs::kCreate, {a}, 0, nullptr, &result) == 0, "create-original");

@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 # Copyright (C) 2026 The Gesher Authors; SPDX-License-Identifier: Apache-2.0
 """Run production CameraImageFallback, CameraImageSource, CameraSourceService and
-WindowsCamera's selected-image capture (tests/java-performance/CameraImagePickerHost.java).
+WindowsCamera's selected-image capture (tests/java-performance/CameraImagePickerHost.java),
+and DesktopFiles' side of the installed device's camera source question (kChoose: the
+rows it sends the desktop-user helper and the answers it accepts).
 
 The framework classes they use (graphics, Binder, Parcel, ServiceManager) and the server's
 Windows dialogs are shims below: the Binder shim runs a transaction in the same JVM, so the
@@ -279,6 +281,7 @@ final class Device { static String dataDir() { return null; } }
     'com/gesher/server/IntentChooser.java': '''package com.gesher.server;
 import java.util.function.BooleanSupplier;
 final class IntentChooser {
+    static final int CANCELED = -1;
     static final int UNAVAILABLE = -3;
     interface Dialog {
         boolean available();
@@ -324,7 +327,10 @@ final class DocumentsStorageProvider {
 }
 ''',
     'com/gesher/server/SystemServer.java': '''package com.gesher.server;
-final class SystemServer { static void log(String message) { System.out.println("server: " + message); } }
+final class SystemServer {
+    static final java.util.List<String> LOG = new java.util.concurrent.CopyOnWriteArrayList<>();
+    static void log(String message) { LOG.add(message); System.out.println("server: " + message); }
+}
 ''',
     'com/gesher/server/CameraService.java': '''package com.gesher.server;
 final class CameraService { static void log(String message) { System.out.println("camera: " + message); } }

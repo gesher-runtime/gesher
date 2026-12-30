@@ -18,7 +18,7 @@ inline DWORD DesktopFilesystem(ProtectedBootstrap &authority,
   namespace fs = desktop_filesystem_wire;
   namespace media = desktop_media_wire;
   if (!file || *file || !strings || args.size() > fs::kMaxArguments ||
-      operation < fs::kStat || operation > fs::kOpenCalendarEvent)
+      operation < fs::kStat || operation > fs::kChoose)
     return ERROR_INVALID_PARAMETER;
   size_t units = 0;
   for (const auto &arg : args) {
@@ -36,7 +36,10 @@ inline DWORD DesktopFilesystem(ProtectedBootstrap &authority,
   const size_t slot = operation == fs::kLocationFix ? 2 : operation == fs::kLocationStatus ? 1 : 0;
   auto &cache_lock = cache_locks[slot];
   auto &cached = caches[slot];
-  const bool interactive = operation == fs::kPick || operation == fs::kFrame;
+  // A dialog waits for the user: its own connection, never the shared one,
+  // and no deadline but the caller's lifetime.
+  const bool interactive = operation == fs::kPick || operation == fs::kFrame ||
+                           operation == fs::kChoose;
   std::unique_lock serialized(cache_lock, std::defer_lock);
   std::unique_ptr<Connection> transient;
   if (slot) {

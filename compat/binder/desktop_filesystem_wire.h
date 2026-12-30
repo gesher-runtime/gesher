@@ -25,7 +25,8 @@ enum Operation : uint32_t {
   kLocationStatus,
   kLocationFix,
   kFileTypeHandler,   // the user's default app for a file extension (".ics")
-  kOpenCalendarEvent  // an iCalendar object opened with that app (calendar_event_win.h)
+  kOpenCalendarEvent, // an iCalendar object opened with that app (calendar_event_win.h)
+  kChoose             // the choice dialog in the user's session (desktop_choice_wire.h)
 };
 struct Request {
   uint32_t magic = kMagic, version = kVersion, operation = 0, flags = 0,
