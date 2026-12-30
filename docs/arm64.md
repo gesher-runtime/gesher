@@ -109,7 +109,21 @@ the design are [ADR 0047](decisions/0047-arm64-translation.md).
   and back; `arm64_abi_test`'s `test_call_abi` calls the shim's functions of
   each handled class from compiled AAPCS64 code.
 - **Faults** in guest code end the process with an Android-style
-  `Fatal signal` report and exit status 128 + signal, never a hang.
+  `Fatal signal` report and exit status 128 + signal, never a hang. The
+  report gives the pid, the guest registers, a frame-pointer backtrace of up
+  to 32 frames, the instruction words around pc and lr (debuggerd's "code
+  around pc") and each frame's call instruction, with a `BL`'s target, so a
+  crash in an app's library can be disassembled from the report without the
+  library. What pc is depends on how the thread stopped: dynarmic keeps it
+  per block, so for a memory fault in translated code it is the start of the
+  faulting block and the faulting instruction is at or after it; for an
+  undefined instruction or a `BRK` it is the instruction itself, for a jump
+  to no code at or just after the jump's target (the fault address), and for
+  a thread in a host function (a signal raised or `abort()` called from
+  guest code) just after the guest's call into the host. The window around
+  pc therefore starts 16 bytes before it and reads 64 words from there. Code
+  words and backtrace offsets carry `0x` so that the diagnostics filter
+  keeps them (it takes a bare run of digits for a phone number).
 - **Signals** are the shim's (`signal_bionic.cc`, docs/native-libs.md). A
   signal another thread queues for a guest thread (`pthread_kill`, `tgkill`,
   `tkill`) makes the translator stop that thread's guest code at its next

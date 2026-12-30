@@ -411,16 +411,35 @@ int main(int argc, char** argv) {
           "guest fork without the shim's clone must fail with ENOSYS");
   }
 
-  // `arm64_smoke_test crash-segv|crash-ill|crash-jump`: a faulting guest, which
-  // must end the process with an Android-style "Fatal signal" report rather
-  // than hang (tracks/47-arm64.ps1 runs these with a timeout).
+  // `arm64_smoke_test crash-segv|crash-ill|crash-jump|crash-segv-call`: a
+  // faulting guest, which must end the process with an Android-style "Fatal
+  // signal" report rather than hang (tracks/47-arm64.ps1 runs these with a
+  // timeout). crash-segv-call faults (NULL+8) in a function the guest called
+  // with BL from a frame of its own, so the report has guest code around pc
+  // and a call site to decode.
   if (argc > 1) {
     std::string mode = argv[1];
     uint32_t segv[] = {MovzX(1, 0), 0xF9400020u /* ldr x0, [x1] */, kRet};
     uint32_t ill[] = {0x00000000u /* udf #0 */, kRet};
     uint32_t jump[] = {MovzX(16, 0x40), kBlrX16, kRet};
-    const uint32_t* code = mode == "crash-segv" ? segv : mode == "crash-ill" ? ill : jump;
-    size_t n = mode == "crash-segv" ? 3 : mode == "crash-ill" ? 2 : 3;
+    uint32_t segv_call[] = {
+        0xA9BF7BFDu,  // stp x29, x30, [sp, #-16]!
+        0x910003FDu,  // mov x29, sp
+        0x94000003u,  // bl +12 (the callee below)
+        0xA8C17BFDu,  // ldp x29, x30, [sp], #16
+        kRet,
+        MovzX(1, 0),  // callee: x1 = NULL
+        0xF9400420u,  // ldr x0, [x1, #8]
+        kRet,
+    };
+    const uint32_t* code = mode == "crash-segv" ? segv
+                           : mode == "crash-ill" ? ill
+                           : mode == "crash-segv-call" ? segv_call
+                                                       : jump;
+    size_t n = mode == "crash-segv" ? 3
+               : mode == "crash-ill" ? 2
+               : mode == "crash-segv-call" ? sizeof(segv_call) / sizeof(segv_call[0])
+                                           : 3;
     void* fn = GuestPage(code, n);
     api->add_code(fn, n * 4, "crash");
     api->call(fn, nullptr, 0);
