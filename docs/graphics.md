@@ -51,6 +51,32 @@ AOSP already builds Skia, hwui, minikin and libandroid_runtime for the host
   Gesher's own natives (`window_jni.cc`) are declared `JNICALL` (System V).
 - **minikin**: frameworks/minikin patch 0001 leaves the Rust hyphenator out
   (no Rust toolchain); the C++ hyphenator reads the same patterns.
+  Patch 0002 (#1000) has the per-locale font extents (`extentFontMetrics`)
+  scale a sub-font of their own, as `LayoutPiece` does, instead of the
+  font's shared HarfBuzz base font: a text size of 0 left the base at scale 0,
+  and the next measurement through one of its sub-fonts divided by it. arm64
+  gives 0 for that division; x86-64 traps (SIGFPE). The extents themselves
+  are unchanged. What changes is that the shared fonts keep their
+  units-per-em scale: on Android they kept the size of the last extent query,
+  and the glyph metrics that `LayoutPiece`'s sub-fonts read through them are
+  rounded at that size and scaled back up, so layout depended slightly on
+  which size was measured last (a glyph at 100 px moved by about 0.2 px).
+  With the patch it no longer does, which is a step toward exact values.
+  As a backstop, external/harfbuzz_ng patch 0001 returns 0 from
+  `parent_scale_*_distance` when the parent's scale is 0, which is what
+  arm64 computes. Upstream HarfBuzz fixed the same division in 14.0.0 by
+  returning the value unscaled; with the OpenType functions a parent at
+  scale 0 measures 0, so both agree there, but Gesher deliberately keeps
+  arm64's 0. A HarfBuzz update to 14.0.0 or later should reconcile the two.
+  `tools/test_text_zero_scale.py` (graphics.yml) builds both patches from
+  the fetched sources. With unpatched HarfBuzz, `--negative-control`
+  requires both crash paths to trap and patched minikin to avoid them. It
+  compares patched minikin with the unpatched code, size by size and through
+  a run of sizes with 0 among them on one font chain, on Noto Sans Hebrew and
+  the Noto Sans Devanagari UI variable font. Neither font has a BASE table,
+  the only source of these per-locale extents, so the test serves each a
+  small one; the variable font's has Device tables that read the wght
+  variation and the ppem.
 - **In dalvikvm**: `cmake/aosp/graphics.cmake` links `gesher_graphics` (hwui
   and everything under it) into dalvikvm; libandroid_runtime's table
   (`compat/framework/android_runtime.cc`) calls `register_gesher_graphics`
