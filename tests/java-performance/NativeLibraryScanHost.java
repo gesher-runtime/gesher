@@ -54,15 +54,21 @@ public final class NativeLibraryScanHost {
             try {
                 seal = NativeLibs.class.getMethod("sealInstalled", String.class, String[].class);
             } catch (NoSuchMethodException older) {
+                if (java.util.Arrays.asList(args).contains("--require-repair")) {
+                    throw new AssertionError("NativeLibs.sealInstalled(String, String...) not found");
+                }
                 System.out.println("NativeLibs repair check skipped: no installed-library repair");
             }
             if (seal != null && sealed.toFile().setReadOnly() && !sealed.toFile().canWrite()) {
-                CountingZipFile.reset();
-                check(((java.util.List<?>) seal.invoke(null, code.toString(), new String[] {x64.toString()}))
-                        .isEmpty(), "Read-only libraries need no repair");
-                System.out.println("NativeLibs repair, nothing writable: opens=" + CountingZipFile.opens);
-                check(CountingZipFile.opens == 0, "Boot repair opens no archive when no library is writable");
-                sealed.toFile().setWritable(true);
+                try {
+                    CountingZipFile.reset();
+                    check(((java.util.List<?>) seal.invoke(null, code.toString(), new String[] {x64.toString()}))
+                            .isEmpty(), "Read-only libraries need no repair");
+                    System.out.println("NativeLibs repair, nothing writable: opens=" + CountingZipFile.opens);
+                    check(CountingZipFile.opens == 0, "Boot repair opens no archive when no library is writable");
+                } finally {
+                    sealed.toFile().setWritable(true);
+                }
             } else if (seal != null) {
                 System.out.println("NativeLibs repair check skipped: this user can write read-only files");
             }
