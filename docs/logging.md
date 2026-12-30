@@ -375,8 +375,13 @@ reported at `data.installation-state-root`, `data.installation-state-owner` or
 root (`Gesher Protected Android\<desktop SID>\desktop-<profile hash>`) it is
 reported at `data.desktop-private-root.validate`, and on the folders below
 that root (`data`, `stage`, `logs`, `tmp` and Android's data roots in
-`data`) at `data.protected-directories.validate`. Startup reports only the
-first folder it refuses.
+`data`) at `data.protected-directories.validate`, where the record names the
+folder with a fixed token just before the reason:
+`protected_directory=data`, `stage`, `logs`, `tmp`, `media` (`data\media`),
+`media-0` (`data\media\0`), `data-data` (`data\data`), `user_de`
+(`data\user_de`) or `user_de-0` (`data\user_de\0`), never a path; the
+`data.protected-directories.adopt` and `.grant` steps carry it too. Startup
+reports only the first folder it refuses.
 
 #### From the Control Center
 
@@ -397,11 +402,16 @@ continues only when that record ends with
 `data.desktop-owner-root.validate` (the desktop user's own
 `Gesher Protected Android\<desktop SID>` directory),
 `data.desktop-private-root.validate` (that directory's `desktop-<profile hash>`
-profile roots) or one of the installation-state stages above. It then removes
+profile roots), `data.protected-directories.validate` with
+`protected_directory=logs` (the `logs` folder in a profile root) or one of the
+installation-state stages above. It then removes
 that one grant from that directory under the rules below, or changes nothing.
 For `data.desktop-private-root.validate` it removes the grant, in one run,
 from each of the desktop user's profile roots that carries it (at least one
-must); see **Profile roots** below. For an installation-state
+must); see **Profile roots** below. For `protected_directory=logs` it removes
+the grant, in one run, from each of the desktop user's `logs` folders that
+carries it (at least one must), and its inherited copies from the log files
+directly in them; see **Logs folders** below. For an installation-state
 stage it checks the whole installation-state chain of the desktop user it was
 given (`installation-state`, its `<desktop SID>` folder and that folder's
 `desktop-<profile hash>` folders) and removes the grant, in the same run, from
@@ -480,33 +490,73 @@ a link, or a file with a second hard link, is refused as a link (exit code
 `12`). A protected folder there that carries an explicit grant of its own
 (**Continue** chosen on that folder too) is left as it is. For `data`,
 `stage`, `logs` and `tmp` the next start reports it at
-`data.protected-directories.validate`. That stage covers only those four, so
+`data.protected-directories.validate`, naming the folder. That stage covers
+only those four, so
 the next start does not report such a grant on `retired-app-state` or on a
 portable profile's imported or previous data. After the last change the
 helper checks the entries directly in each repaired profile root again and
 reports an unfinished repair (exit code `1`) naming any that the check before
 the first change would refuse.
 
-The repair does not cover `data.protected-directories.validate` (the `data`,
-`stage`, `logs` and `tmp` folders below a profile root and Android's data
-roots in `data`). The application data below those folders inherits their
-permissions, so **Continue** on one of them also gave the desktop user access
-to the application files below it, at any depth; removing the folder's one
-entry would not undo that, and the helper does not rewrite the permissions of
-application data. The record does not say which of those folders it refused
-either. For that stage the helper reports that the record does not show this
-grant (exit code `10`) and changes nothing; export diagnostics. The
+**Logs folders.** Opening the device's logs folder
+(`Gesher Protected Android\<desktop SID>\desktop-<profile hash>\logs`) in
+Explorer one level at a time and choosing **Continue** at each level leaves
+the grant on every level; once the levels above are repaired, the next start
+reports `data.protected-directories.validate` with `protected_directory=logs`.
+The broker validates `logs` as it validates the profile root, with the same
+inheritable full control for the protected runtime and the device's system
+server, so the helper accepts a `logs` folder under the same rules as a
+profile root (above) and removes exactly the Explorer grant. Unlike the other
+folders there, `logs` holds only log files, directly in it, which inherit its
+permissions: the broker's and the device's logs, the `.logcat` files, which
+also carry the broker's explicit read and write entry for their process's
+AppContainer package, and the transport note `abstract-transport.log`, which
+has protected permissions of its own. **Continue** gave each log file that
+inherits the folder's permissions an inherited copy of the grant, which
+removing the folder's entry does not undo, so the helper removes that copy
+from those files in the same run, before it changes the folders, and keeps
+every other entry on them, explicit or inherited. A log file there that the
+desktop user owns, that has any other entry for the desktop user (an explicit
+one, such as the read and write entry the broker gives an app that runs
+without isolation on its `.logcat`, another access mask or a deny), that has
+an inherited entry while its own permissions are protected, that is owned by
+anyone but SYSTEM, Administrators, a service (the protected runtime, for a
+file the device created) or an AppContainer package, or that gives access to
+anyone other than SYSTEM, Administrators, OWNER RIGHTS, a service or an
+AppContainer package is refused (exit code `11`); so is any folder in `logs`,
+where Gesher keeps none. A link, or a file with a second hard link, is
+refused as a link (exit code `12`). Every `logs` folder that names the
+desktop user, and every entry directly in each one to repair (at most 4096),
+is checked before the first change, so a refusal changes nothing; a profile
+without a `logs` folder is skipped (startup makes it). The profile roots and
+the other folders in them are only traversed, never changed. After the last
+change the helper checks the entries directly in each repaired `logs` folder
+again and reports an unfinished repair (exit code `1`) naming any that the
+check before the first change would refuse or change. The backups it writes
+there sit beside the logs, so a diagnostics export collects them with the
+logs (the filtered export removes the desktop user's SID and paths from them).
+
+The repair does not cover the other folders of
+`data.protected-directories.validate` (`data`, `stage` and `tmp` below a
+profile root and Android's data roots in `data`). The application data below
+those folders inherits their permissions, so **Continue** on one of them also
+gave the desktop user access to the application files below it, at any
+depth; removing the folder's one entry would not undo that, and the helper
+does not rewrite the permissions of application data. For those folders, and
+for a record without `protected_directory` (written before the broker named
+the folder), the helper reports that the record does not show this grant
+(exit code `10`) and changes nothing; export diagnostics. The
 `data.abstract-transport.*` stages do not stop the device and need no repair
 ([below](#the-abstract-af_unix-transport-directory)).
 
 | Helper exit code (`-FromStartupRecord`) | Meaning |
 | --- | --- |
-| `0` | The grant was removed and verified (for the installation-state chain, from each folder that carried it and, as its inherited copy, from the files directly in those folders; for the profile roots, from each profile root that carried it); a backup was written in each folder repaired, and one for each file repaired in its folder |
-| `10` | The last startup record does not show this grant, or the directory it names no longer exists (for `data.installation-state-profile` or `data.desktop-private-root.validate`, there is no profile folder); nothing changed |
+| `0` | The grant was removed and verified (for the installation-state chain and the `logs` folders, from each folder that carried it and, as its inherited copy, from the files directly in those folders; for the profile roots, from each profile root that carried it); a backup was written in each folder repaired, and one for each file repaired in its folder |
+| `10` | The last startup record does not show this grant (at `data.protected-directories.validate`, it names a folder other than `logs`, or none), or the directory it names no longer exists (for `data.installation-state-profile` or `data.desktop-private-root.validate`, there is no profile folder; for `protected_directory=logs`, no profile folder or no `logs` folder in any); nothing changed |
 | `11` | Different or unexpected permissions or ownership; refused, nothing changed |
-| `12` | A link (for the installation-state chain and the profile roots, also a file with a second hard link) or a location other than a fixed local drive; refused, nothing changed |
+| `12` | A link (for the installation-state chain, the profile roots and the `logs` folders, also a file with a second hard link) or a location other than a fixed local drive; refused, nothing changed |
 | `13` | The startup record could not be read; nothing changed |
-| other | The repair did not complete (a backup may already have been written, for example when the permissions changed during it, or, for the installation-state chain and the profile roots, an entry added or changed during it would now be refused or changed by the check before the first change); export diagnostics |
+| other | The repair did not complete (a backup may already have been written, for example when the permissions changed during it, or, for the installation-state chain, the profile roots and the `logs` folders, an entry added or changed during it would now be refused or changed by the check before the first change); export diagnostics |
 
 #### From an administrator PowerShell
 
@@ -525,7 +575,10 @@ the administrator's SID. The SID is a local (`S-1-5-21-…`) or Microsoft Entra 
 `-Target DesktopOwnerRoot` to repair that user's
 `Gesher Protected Android\<desktop SID>` directory instead of the container;
 for a failure at `data.desktop-private-root.validate`, add
-`-Target DesktopPrivateRoot` to repair that user's profile roots, as above.
+`-Target DesktopPrivateRoot` to repair that user's profile roots, as above;
+for a failure at `data.protected-directories.validate` with
+`protected_directory=logs`, add `-Target ProtectedLogs` to repair that user's
+`logs` folders and the log files in them, as above.
 For a failure at `data.installation-state-root`, `data.installation-state-owner`
 or `data.installation-state-profile`, add `-Target InstallationStateRoot`,
 `-Target InstallationStateOwner` or `-Target InstallationStateProfile`: the
@@ -600,7 +653,11 @@ A protected startup failure while checking a private directory now records
 The code is a closed literal such as `open`, `owner_untrusted`,
 `ace_desktop_user`, `ace_capability` or `owner_normalize_set`; it contains no
 path, SID, account name or security descriptor. The desktop-owner and profile
-root stages distinguish validation from the later grant operation.
+root stages distinguish validation from the later grant operation. At the
+`data.protected-directories.*` stages the record also names the folder that
+failed with `protected_directory=<token>`, a fixed token (`data`, `stage`,
+`logs`, `tmp`, `media`, `media-0`, `data-data`, `user_de` or `user_de-0`) just
+before the reason, never a path.
 
 These diagnostics describe the operation that failed. They do not establish
 who changed a directory, repair an ACL, change a validation decision or resolve

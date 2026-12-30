@@ -27,6 +27,10 @@ Assert-Repair ((Get-GesherStartupRepairTarget (New-StartupRecord 'data.desktop-o
 Assert-Repair ((Get-GesherStartupRepairTarget (New-StartupRecord 'data.desktop-private-root.validate')) -ceq 'DesktopPrivateRoot') 'Profile-root grant not recognized'
 Assert-Repair ((Get-GesherStartupRepairTarget ((New-StartupRecord 'data.protected-parent.validate').TrimEnd())) -ceq 'ProtectedParent') 'A record without its line end was not recognized'
 Assert-Repair ((Get-GesherStartupRepairTarget (New-StartupRecord 'data.desktop-owner-root.validate' -Middle ' broker_exit=0xc0000135 runtime_acl_phase=query-dacl runtime_acl_path=a b')) -ceq 'DesktopOwnerRoot') 'Optional fields hid the reason'
+# The logs folder below a profile root (issue #868): data.protected-directories.validate names
+# the folder it refused in protected_directory=<token>, just before the reason.
+Assert-Repair ((Get-GesherStartupRepairTarget (New-StartupRecord 'data.protected-directories.validate' -Middle ' protected_directory=logs')) -ceq 'ProtectedLogs') 'Logs-folder grant not recognized'
+Assert-Repair ((Get-GesherStartupRepairTarget (New-StartupRecord 'data.protected-directories.validate' -Middle ' broker_exit=0x00000001 protected_directory=logs')) -ceq 'ProtectedLogs') 'Optional fields hid the logs folder'
 # The broker's installation-state directories (issue #944): each stage names its level of the chain.
 foreach ($case in @(@{ Stage = 'data.installation-state-root'; Target = 'InstallationStateRoot'; Level = 0 },
         @{ Stage = 'data.installation-state-owner'; Target = 'InstallationStateOwner'; Level = 1 },
@@ -47,6 +51,23 @@ foreach ($case in @(
         @{ Name = 'the private root with another error'; Record = (New-StartupRecord 'data.desktop-private-root.validate' -Win32 '2') },
         # Continue there reached the application data below them: never repaired.
         @{ Name = 'a protected directory'; Record = (New-StartupRecord 'data.protected-directories.validate') },
+        @{ Name = 'the data folder'; Record = (New-StartupRecord 'data.protected-directories.validate' -Middle ' protected_directory=data') },
+        @{ Name = 'the stage folder'; Record = (New-StartupRecord 'data.protected-directories.validate' -Middle ' protected_directory=stage') },
+        @{ Name = 'the tmp folder'; Record = (New-StartupRecord 'data.protected-directories.validate' -Middle ' protected_directory=tmp') },
+        @{ Name = 'the media folder'; Record = (New-StartupRecord 'data.protected-directories.validate' -Middle ' protected_directory=media') },
+        @{ Name = 'the media-0 folder'; Record = (New-StartupRecord 'data.protected-directories.validate' -Middle ' protected_directory=media-0') },
+        @{ Name = 'the data-data folder'; Record = (New-StartupRecord 'data.protected-directories.validate' -Middle ' protected_directory=data-data') },
+        @{ Name = 'the user_de folder'; Record = (New-StartupRecord 'data.protected-directories.validate' -Middle ' protected_directory=user_de') },
+        @{ Name = 'the user_de-0 folder'; Record = (New-StartupRecord 'data.protected-directories.validate' -Middle ' protected_directory=user_de-0') },
+        @{ Name = 'the logs folder with a package'; Record = (New-StartupRecord 'data.protected-directories.validate' -Reason 'ace_package' -Middle ' protected_directory=logs') },
+        @{ Name = 'the logs folder with another error'; Record = (New-StartupRecord 'data.protected-directories.validate' -Win32 '2' -Middle ' protected_directory=logs') },
+        @{ Name = 'the logs folder without a reason'; Record = (New-StartupRecord 'data.protected-directories.validate' -Reason '' -Middle ' protected_directory=logs') },
+        @{ Name = 'the logs folder being adopted'; Record = (New-StartupRecord 'data.protected-directories.adopt' -Middle ' protected_directory=logs') },
+        @{ Name = 'the logs folder grant stage'; Record = (New-StartupRecord 'data.protected-directories.grant' -Middle ' protected_directory=logs') },
+        @{ Name = 'the logs folder not before the reason'; Record = (New-StartupRecord 'data.protected-directories.validate' -Middle ' protected_directory=logs extra=1') },
+        @{ Name = 'a longer folder token'; Record = (New-StartupRecord 'data.protected-directories.validate' -Middle ' protected_directory=logsx') },
+        @{ Name = 'an upper-case folder token'; Record = (New-StartupRecord 'data.protected-directories.validate' -Middle ' protected_directory=LOGS') },
+        @{ Name = 'a logs path'; Record = (New-StartupRecord 'data.protected-directories.validate' -Middle ' protected_directory=x\logs') },
         # Not fatal: the session removes and makes it again, or starts without it.
         @{ Name = 'the abstract transport directory'; Record = (New-StartupRecord 'data.abstract-transport.validate') },
         @{ Name = 'a protected directory being adopted'; Record = (New-StartupRecord 'data.protected-directories.adopt') },
@@ -91,8 +112,9 @@ $firstChange = $helperSource.IndexOf('backups.Add(RemoveAce(file.Handle')
 Assert-Repair ($helperSource.Contains('} else if (runtime != null && (sid == runtime || PackageSid(sid))) {') -and
     $helperSource.Contains('repaired[i] = ValidatedAcl(originals[i], desktop, null, true);') -and
     $helperSource.Contains('for (int i=0; i<pins.Count; i++) StillReal(pins[i], pinned[i]);') -and
-    # Twice for the installation-state chain (files, then directories), once for the profile roots.
-    ([regex]::Matches($helperSource, [regex]::Escape('if (backups.Count == 0) throw;'))).Count -eq 3 -and
+    # Twice for the installation-state chain (files, then directories), once for the profile
+    # roots and twice for the logs folders (files, then folders).
+    ([regex]::Matches($helperSource, [regex]::Escape('if (backups.Count == 0) throw;'))).Count -eq 5 -and
     $helperSource.IndexOf('if (!named) throw Refuse(') -ge 0 -and $firstChange -ge 0 -and
     $helperSource.IndexOf('if (!named) throw Refuse(') -lt $helperSource.IndexOf('InspectEntries(handles[i], paths[i], i, chains[i], desktop, files, true);') -and
     $helperSource.IndexOf('InspectEntries(handles[i], paths[i], i, chains[i], desktop, files, true);') -lt $firstChange -and
@@ -173,6 +195,45 @@ Assert-Repair ($helperSource.Contains('} else if (sid == runtime || PackageSid(s
     $helperSource.IndexOf('if (!repairFiles) { CheckKeptFile(original, desktop, child); return null; }') -lt $helperSource.IndexOf('var repaired = ValidatedFileAcl(original, desktop, child);') -and
     $helperSource.Contains('if (NamesDesktop(original, desktop))') -and
     $helperSource.Contains('if (original.Owner == null || original.Owner.Value == "S-1-3-4" || !TrustedFileTrustee(original.Owner.Value))')) 'A profile root or a file in it is no longer validated as the broker creates them'
+# The logs folders below the profile roots (issue #868): validated as the broker validates them
+# (as a profile root); every logs folder that names the desktop user, and every entry directly
+# in each one to repair, is validated before the first change; the log files lose their
+# inherited copy of the grant before their folder loses the grant; any folder in logs is
+# refused; and the entries are checked again after the last change. Nothing outside the logs
+# folders is changed.
+$logsStart = $helperSource.IndexOf('public static string RepairLogsAtAnchor(')
+$logsEnd = $helperSource.IndexOf('public static string ProgramFilesX64(', $logsStart)
+Assert-Repair ($logsStart -ge 0 -and $logsEnd -gt $logsStart) 'The logs repair is missing'
+$logsSource = $helperSource.Substring($logsStart, $logsEnd - $logsStart)
+$logsFirstChange = $logsSource.IndexOf('backups.Add(RemoveAce(file.Handle')
+$logsLastChange = $logsSource.IndexOf('backups.Add(RemoveGrant(handles[i]')
+Assert-Repair ($logsFirstChange -ge 0 -and $logsLastChange -gt $logsFirstChange -and
+    $logsSource.Contains('repaired[i] = ValidatedPrivateRootAcl(originals[i], desktop, runtime); named = true;') -and
+    $logsSource.IndexOf('if (!named) throw Refuse(') -lt $logsSource.IndexOf('InspectLogEntries(handles[i], paths[i], i, desktop, files);') -and
+    $logsSource.IndexOf('InspectLogEntries(handles[i], paths[i], i, desktop, files);') -lt $logsFirstChange -and
+    $logsSource.IndexOf('for (int i=0; i<pins.Count; i++) StillReal(pins[i], pinned[i]);') -lt $logsFirstChange -and
+    $logsSource.IndexOf('unrepaired.AddRange(UnrepairedLogs(handles[i], paths[i], desktop, MaximumEntries + written[i]));') -gt $logsLastChange -and
+    $logsSource.Contains('if (unrepaired.Count > 0) throw LateEntries(unrepaired, backups);') -and
+    $logsSource.Contains('var ownerHandle = PinTargetAccess(owner, ListDirectory | ReadAttributes | ReadControl);') -and
+    $logsSource.Contains('pins.Add(PinTarget(profile, false)); pinned.Add(profile);') -and
+    $logsSource.Contains('string logs = Path.Combine(profile, Logs);') -and
+    $logsSource.Contains('if (handles.Count == 0) throw new Missing(') -and
+    -not $logsSource.Contains('InspectEntries(') -and -not $logsSource.Contains('Unrepaired(')) 'The logs folders are no longer validated whole, with what is directly in them, before any change'
+Assert-Repair ($helperSource.Contains('throw Refuse("The folder " + child + " is in a logs folder, where Gesher keeps no folder; no repair performed");') -and
+    $helperSource.Contains('foreach (Entry entry in ListEntries(root, path, MaximumEntries)) {') -and
+    $helperSource.Contains('var repaired = ValidatedLogFileAcl(original, desktop, child);') -and
+    $helperSource.Contains('if (original.Owner == null || original.Owner.Value == "S-1-3-4" || !TrustedFileTrustee(original.Owner.Value))')) 'A file or folder in a logs folder is no longer validated'
+# The broker names the folder in its record with a fixed token, never a path, just before the
+# reason (the helper above reads it there): the nine folders of PrepareData's loop, logs among them.
+$session = [IO.File]::ReadAllText((Join-Path $package '../../compat/usb_storage/protected_runtime_session.cc'))
+$loopStart = $session.IndexOf('protected_directories[] = {')
+$loop = if ($loopStart -ge 0) { $session.Substring($loopStart, $session.IndexOf('};', $loopStart) - $loopStart) } else { '' }
+$tokens = @([regex]::Matches($loop, '\{[^{}]*?, "(?<token>[a-z0-9_-]+)"\}') | ForEach-Object { $_.Groups['token'].Value })
+Assert-Repair (($tokens -join ',') -ceq 'data,stage,logs,tmp,media,media-0,data-data,user_de,user_de-0') "The protected folders' record tokens changed: $($tokens -join ',')"
+Assert-Repair ($session.Contains('protected_directory ? " protected_directory=" : "", protected_directory ? protected_directory : "",') -and
+    $session.IndexOf('protected_directory ? " protected_directory=" : ""') -lt $session.IndexOf('private_directory_reason ? " private_directory_reason=" : ""') -and
+    $session.Contains('startup_stage_ = protected_directory_stage_ = "data.protected-directories.validate";') -and
+    $session.Contains('protected_directory_stage_ = protected_directory_ = nullptr;')) 'The record no longer names the protected folder just before the reason'
 $partial = [InvalidOperationException]::new('Write root DACL. Already repaired, with backups: a', [ComponentModel.Win32Exception]::new(5))
 Assert-Repair ((Get-WrappedExit $partial) -eq 1) 'A partly repaired chain was not reported as an unfinished repair'
 Assert-Repair ($helperSource.Contains('if (ownerRoot) pins.Add(PinTarget(container, false));') -and $helperSource.Contains('var root = PinTarget(path, true); pins.Add(root);') -and
@@ -197,6 +258,10 @@ if ($onWindows) {
         # So is the profile roots' directory.
         try { [void][GesherPermissionRepair]::RepairPrivateRootAtAnchor([IO.Path]::GetTempPath(), $sid, 'S-1-5-18') } catch { $refused = $true }
         Assert-Repair $refused "A profile-root repair accepted the SID $sid"
+        $refused = $false
+        # And the one above the logs folders.
+        try { [void][GesherPermissionRepair]::RepairLogsAtAnchor([IO.Path]::GetTempPath(), $sid, 'S-1-5-18') } catch { $refused = $true }
+        Assert-Repair $refused "A logs repair accepted the SID $sid"
         $refused = $false
         # The installation-state owner directory is named by the SID too.
         try { [void][GesherPermissionRepair]::RepairInstallationStateAtAnchor([IO.Path]::GetTempPath(), $sid, 1) } catch { $refused = $true }
