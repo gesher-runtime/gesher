@@ -1267,10 +1267,12 @@ try {
     # user owns, or that is owned by anyone but SYSTEM, Administrators or the
     # protected runtime itself (another service, a package); any other entry for
     # the desktop user: the broker's read/write entry on system_server.logcat or
-    # on a file that is not a .logcat, two copies of it, another mask, an
+    # on a file that is not a .logcat, another mask, an inheritable copy, an
     # explicit full-control entry, that entry without the grant's inherited
-    # copy, an inherited entry with another mask, two inherited copies, a deny;
-    # another trustee, an inherited entry on a protected file, and any folder.
+    # copy, an inherited entry with another mask, a deny; another trustee, an
+    # inherited entry on a protected file, and any folder. (Windows merges two
+    # identical entries when it stores a DACL, so duplicates cannot be set up
+    # here; the helper still refuses them.)
     $notGrant = 'is not the inherited Explorer grant'
     foreach ($case in @(
             @{ Name = 'logs-user-file'; Leaf = 'note.log'; Sddl = "O:${desktop}G:SYD:AI$logInherited$logGrant"; Reason = 'is not owned by' },
@@ -1279,13 +1281,11 @@ try {
             @{ Name = 'logs-desktop-system-logcat'; Leaf = 'system_server.logcat'; Sddl = "O:SYG:SYD:AI$logcatDesktop(A;;0x12019f;;;$package)$logInherited$logGrant"; Reason = $notGrant },
             @{ Name = 'logs-desktop-system-logcat-case'; Leaf = 'System_Server.logcat'; Sddl = "O:SYG:SYD:AI$logcatDesktop$logInherited$logGrant"; Reason = $notGrant },
             @{ Name = 'logs-desktop-log'; Leaf = 'com.example.app.0.log'; Sddl = "O:SYG:SYD:AI$logcatDesktop$logInherited$logGrant"; Reason = $notGrant },
-            @{ Name = 'logs-desktop-logcat-twice'; Leaf = $unisolatedLogcat; Sddl = "O:SYG:SYD:AI$logcatDesktop$logcatDesktop$logInherited$logGrant"; Reason = $notGrant },
             @{ Name = 'logs-desktop-logcat-mask'; Leaf = $unisolatedLogcat; Sddl = "O:SYG:SYD:AI(A;;FR;;;$desktop)$logInherited$logGrant"; Reason = $notGrant },
             @{ Name = 'logs-desktop-logcat-inheritable'; Leaf = $unisolatedLogcat; Sddl = "O:SYG:SYD:AI(A;OI;0x12019f;;;$desktop)$logInherited$logGrant"; Reason = $notGrant },
             @{ Name = 'logs-desktop-logcat-alone'; Leaf = $unisolatedLogcat; Sddl = "O:SYG:SYD:AI$logcatDesktop$logInherited"; Reason = 'comes without the inherited Explorer grant' },
             @{ Name = 'logs-desktop-explicit-fa'; Leaf = $unisolatedLogcat; Sddl = "O:SYG:SYD:AI$logInherited(A;;FA;;;$desktop)"; Reason = $notGrant },
             @{ Name = 'logs-desktop-inherited-fr'; Leaf = 'note.log'; Sddl = "O:SYG:SYD:AI$logInherited(A;ID;FR;;;$desktop)"; Reason = $notGrant },
-            @{ Name = 'logs-desktop-two-grants'; Leaf = 'note.log'; Sddl = "O:SYG:SYD:AI$logInherited$logGrant$logGrant"; Reason = $notGrant },
             @{ Name = 'logs-desktop-deny'; Leaf = 'note.log'; Sddl = "O:SYG:SYD:AI(D;;FW;;;$desktop)$logInherited$logGrant"; Reason = $notGrant },
             @{ Name = 'logs-other-trustee'; Leaf = 'note.log'; Sddl = "O:SYG:SYD:AI$logInherited$logGrant(A;;FR;;;BU)"; Reason = 'Unrecognized trustee' },
             @{ Name = 'logs-other-trustee-kept'; Leaf = 'note.log'; Sddl = "O:SYG:SYD:AI$logInherited(A;;FR;;;BU)"; Reason = 'Unrecognized trustee' },
