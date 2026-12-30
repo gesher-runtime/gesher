@@ -3749,9 +3749,103 @@ void* EmitGuestCode(const uint32_t* insns, size_t count) {
   return p;
 }
 
+// Writes `addr` as object+offset, or as a bare address outside every object.
+void FormatGuestAddress(uint64_t addr, char* out, size_t size) {
+  const char* object = nullptr;
+  const void* base = nullptr;
+  const char* symbol = nullptr;
+  const void* symbol_addr = nullptr;
+  if (g_host != nullptr && g_host->describe != nullptr &&
+      g_host->describe(reinterpret_cast<const void*>(addr), &object, &base, &symbol,
+                       &symbol_addr)) {
+    std::snprintf(out, size, "%s+0x%llx", object ? object : "?",
+                  static_cast<unsigned long long>(addr - reinterpret_cast<uint64_t>(base)));
+  } else {
+    std::snprintf(out, size, "0x%llx", static_cast<unsigned long long>(addr));
+  }
+}
+
+// The instruction word at `addr`, if its page can be read (committed,
+// readable, not a guard page): a crash report must not fault on it.
+bool ReadGuestWord(uint64_t addr, uint32_t* word) {
+  if (addr < 0x10000 || (addr & 3) != 0) return false;
+  MEMORY_BASIC_INFORMATION mbi;
+  constexpr DWORD kReadable = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
+                              PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE |
+                              PAGE_EXECUTE_WRITECOPY;
+  if (VirtualQuery(reinterpret_cast<const void*>(addr), &mbi, sizeof(mbi)) != sizeof(mbi) ||
+      mbi.State != MEM_COMMIT || (mbi.Protect & kReadable) == 0 ||
+      (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0) {
+    return false;
+  }
+  std::memcpy(word, reinterpret_cast<const void*>(addr), sizeof(*word));
+  return true;
+}
+
+// `lines` lines of four instruction words from `from` (16-byte aligned), as
+// debuggerd's "code around pc": what lets a report be disassembled without
+// the app's library. A word that cannot be read prints as "----------". Words
+// carry 0x: the diagnostics filter takes a run of bare 8-digit groups for a
+// phone number.
+void PrintGuestCode(const char* title, uint64_t at, uint64_t from, int lines) {
+  char where[256];
+  FormatGuestAddress(at, where, sizeof(where));
+  std::fprintf(stderr, "code around %s (%s):\n", title, where);
+  from &= ~uint64_t{15};
+  uint32_t words[64];
+  bool readable[64];
+  bool any = false;
+  lines = lines < 16 ? lines : 16;
+  for (int i = 0; i < lines * 4; ++i) {
+    readable[i] = ReadGuestWord(from + static_cast<uint64_t>(i) * 4, &words[i]);
+    any = any || readable[i];
+  }
+  if (!any) {
+    std::fprintf(stderr, "      (not readable)\n");
+    return;
+  }
+  for (int line = 0; line < lines; ++line) {
+    FormatGuestAddress(from + static_cast<uint64_t>(line) * 16, where, sizeof(where));
+    std::fprintf(stderr, "      %s ", where);
+    for (int i = line * 4; i < line * 4 + 4; ++i) {
+      if (readable[i]) {
+        std::fprintf(stderr, " 0x%08x", words[i]);
+      } else {
+        std::fprintf(stderr, " ----------");
+      }
+    }
+    std::fprintf(stderr, "\n");
+  }
+}
+
+// The instruction before a return address (the call), decoded when it is a
+// BL (its target: the called function's entry) or a BLR.
+void PrintGuestCallSite(int frame, uint64_t ret) {
+  char site[256];
+  const uint64_t at = ret - 4;
+  FormatGuestAddress(at, site, sizeof(site));
+  uint32_t word;
+  if (!ReadGuestWord(at, &word)) {
+    std::fprintf(stderr, "      #%02d %s  ----------\n", frame, site);
+    return;
+  }
+  if ((word & 0xFC000000u) == 0x94000000u) {  // BL imm26
+    int64_t offset = static_cast<int64_t>(word & 0x03FFFFFFu);
+    if ((offset & 0x02000000) != 0) offset -= 0x04000000;
+    char target[256];
+    FormatGuestAddress(at + static_cast<uint64_t>(offset * 4), target, sizeof(target));
+    std::fprintf(stderr, "      #%02d %s  0x%08x  bl %s\n", frame, site, word, target);
+  } else if ((word & 0xFFFFFC1Fu) == 0xD63F0000u) {  // BLR Xn
+    std::fprintf(stderr, "      #%02d %s  0x%08x  blr x%u\n", frame, site, word,
+                 (word >> 5) & 31);
+  } else {
+    std::fprintf(stderr, "      #%02d %s  0x%08x\n", frame, site, word);
+  }
+}
+
 // The calling thread's guest state, as a crash report prints it: the host
-// function it is in (if it called out of guest code), the registers and an
-// approximate backtrace.
+// function it is in (if it called out of guest code), the registers, an
+// approximate backtrace, the code around pc and lr, and each frame's call.
 void PrintGuestState() {
   Env* env = t_env_raw;
   if (env != nullptr && env->host_fn() != nullptr && !t_guest_running) {
@@ -3762,7 +3856,8 @@ void PrintGuestState() {
   if (jit != nullptr) {
     // dynarmic keeps the PC per block, so `pc` is the start of the faulting
     // block (or the instruction itself for an undefined one).
-    uint64_t frames[16];
+    constexpr int kMaxFrames = 32;
+    uint64_t frames[kMaxFrames];
     int n = 0;
     // The registers, as debuggerd prints them (as of the block's last sync).
     for (int r = 0; r < 30; r += 2) {
@@ -3777,7 +3872,7 @@ void PrintGuestState() {
     frames[n++] = jit->GetPC();
     frames[n++] = jit->GetRegister(30);
     uint64_t fp = jit->GetRegister(29);
-    while (n < 16 && fp != 0 && (fp & 7) == 0 && env->OnCommittedGuestStack(fp)) {
+    while (n < kMaxFrames && fp != 0 && (fp & 7) == 0 && env->OnCommittedGuestStack(fp)) {
       uint64_t next, lr;
       std::memcpy(&next, reinterpret_cast<void*>(fp), 8);
       std::memcpy(&lr, reinterpret_cast<void*>(fp + 8), 8);
@@ -3786,6 +3881,8 @@ void PrintGuestState() {
       if (next <= fp) break;
       fp = next;
     }
+    // Offsets carry 0x, as the code words do: the diagnostics filter takes a
+    // bare all-digit offset (0000000000012345) for a phone number.
     std::fprintf(stderr, "backtrace (guest, approximate):\n");
     for (int i = 0; i < n; ++i) {
       const char* object = nullptr;
@@ -3795,7 +3892,7 @@ void PrintGuestState() {
       if (g_host != nullptr && g_host->describe != nullptr &&
           g_host->describe(reinterpret_cast<const void*>(frames[i]), &object, &base, &symbol,
                            &symbol_addr)) {
-        std::fprintf(stderr, "      #%02d pc %016llx  %s", i,
+        std::fprintf(stderr, "      #%02d pc 0x%016llx  %s", i,
                      static_cast<unsigned long long>(frames[i] - reinterpret_cast<uint64_t>(base)),
                      object ? object : "?");
         if (symbol != nullptr) {
@@ -3805,10 +3902,21 @@ void PrintGuestState() {
         }
         std::fprintf(stderr, "\n");
       } else {
-        std::fprintf(stderr, "      #%02d pc %016llx  <unknown>\n", i,
+        std::fprintf(stderr, "      #%02d pc 0x%016llx  <unknown>\n", i,
                      static_cast<unsigned long long>(frames[i]));
       }
     }
+    // What pc is depends on how the thread stopped: the start of the faulting
+    // block for a memory fault in translated code (the faulting instruction is
+    // at or after it, and a block can be long), the instruction itself for an
+    // undefined one or a BRK, at or just after the target of a jump to no code,
+    // or just after the guest's call into the host for a thread in a host
+    // function. So the window starts just before pc and reads mostly forward:
+    // 16 lines, 64 words.
+    PrintGuestCode("pc", frames[0], frames[0] - 0x10, 16);
+    PrintGuestCode("lr", frames[1], frames[1] - 0x20, 3);
+    std::fprintf(stderr, "call sites (guest, the instruction before each return address):\n");
+    for (int i = 1; i < n; ++i) PrintGuestCallSite(i, frames[i]);
   }
 }
 
@@ -3826,9 +3934,10 @@ void PrintGuestState() {
                      : signo == kSigSys ? "SIGSYS"
                                        : "SIGABRT";
   std::fprintf(stderr,
-               "Fatal signal %d (%s), code %d (%s), fault addr 0x%llx in tid %lu (arm64 guest)\n",
+               "Fatal signal %d (%s), code %d (%s), fault addr 0x%llx in tid %lu (arm64 guest), "
+               "pid %lu\n",
                signo, name, code, code_name, static_cast<unsigned long long>(fault_addr),
-               GetCurrentThreadId());
+               GetCurrentThreadId(), GetCurrentProcessId());
   std::fprintf(stderr, "    Cause: %s\n", detail);
   if (signo == kSigSegv) {
     // What is at the fault address: which allocation, and how it is protected.

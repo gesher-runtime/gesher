@@ -111,6 +111,13 @@ Check 'arm64: translator DLL round-trips (host<->guest, dynarmic)' {
 # Guest faults end the process Android-style (never a hang).
 A64Crash 'arm64: a guest null dereference is a SIGSEGV crash report' "$a64/arm64_smoke_test.exe" `
   @('crash-segv') @('Fatal signal 11 (SIGSEGV), code 1 (SEGV_MAPERR), fault addr 0x0') 139
+# The report carries the guest code around pc and decodes each frame's call,
+# so a crash in an app's library can be disassembled from the report alone.
+A64Crash 'arm64: a guest crash report shows the code around pc and the call sites' `
+  "$a64/arm64_smoke_test.exe" @('crash-segv-call') @(
+    'Fatal signal 11 (SIGSEGV), code 1 (SEGV_MAPERR), fault addr 0x8', ', pid ',
+    '#00 pc 0x', 'code around pc (', ' 0xf9400420', 'code around lr (',
+    'call sites (guest, the instruction before each return address):', '  0x94000003  bl 0x') 139
 A64Crash 'arm64: an undefined guest instruction is a SIGILL crash report' "$a64/arm64_smoke_test.exe" `
   @('crash-ill') @('Fatal signal 4 (SIGILL)') 132
 A64Crash 'arm64: a guest jump to no code is a SIGSEGV crash report' "$a64/arm64_smoke_test.exe" `
