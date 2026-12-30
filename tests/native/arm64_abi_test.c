@@ -26,7 +26,13 @@
 //    IC IALLU is SIGILL (GESHER_ARM64_ABI_CRASH);
 //  - a writable, executable mapping moved by mremap; a function another
 //    thread rewrites version after version while several threads call it;
-//    a call of unmapped code is SIGSEGV (GESHER_ARM64_ABI_CRASH).
+//    a call of unmapped code is SIGSEGV (GESHER_ARM64_ABI_CRASH);
+//  - the translator's own memory (code caches, dispatch tables, host stubs)
+//    is one `---p` line of /proc/self/maps per allocation and no readable
+//    one; mincore, msync and madvise hints succeed there, discards are
+//    EINVAL and mprotect EACCES (at its base, inside it and at its end);
+//    munmap, mremap and MAP_FIXED leave it alone, a hint goes elsewhere, and
+//    every readable line of maps reads to its end (#1007).
 
 #include <android/log.h>
 #include <arpa/inet.h>
@@ -1567,6 +1573,311 @@ int gesher_hook_in_place(void* fn) {
   return mprotect((void*)first, span, PROT_READ | PROT_EXEC) == 0 ? 0 : -1;
 }
 
+// --- the translator's own memory is not the guest's (#1007) ------------------------------------
+// A device has no translator: none of its code caches, fast dispatch tables
+// or host stubs may show as readable in /proc/self/maps. Each is one
+// anonymous `---p` line from its base to its end, the reservation of a
+// mapping the guest may not change, so a search for free address space
+// (an inline-hook library placing a near trampoline) does not pick it:
+// mincore (nothing resident), msync and a madvise hint succeed there,
+// discarding advice is EINVAL, mprotect is EACCES, and munmap, mremap and
+// MAP_FIXED leave it. Max's shield (libe568.so) hashed the runs maps listed
+// and read a code cache's committed run up to its reserved rest, a fault
+// that ends the process; the walk below reads what such a shield would:
+// every byte of every readable line of code or of a file (and [vdso],
+// [stack]), and across each such line's end into the next one when that one
+// is walked too. Anonymous data lines are left out: the host's allocator may
+// decommit a freed heap block (procfs builds maps on the heap) between the
+// snapshot and the read, as Linux's malloc may unmap one, and that read would
+// end this test, not show a translator problem. arm64_elf_test registers the
+// fixtures, which ask gesher_arm64.dll's gesher_arm64_private_allocation.
+
+#ifndef MAP_FIXED_NOREPLACE
+#define MAP_FIXED_NOREPLACE 0x100000
+#endif
+
+struct maps_line {
+  uintptr_t start, end;
+  char perms[5];
+  // 'a' anonymous, 'f' a file's (a path), 'v' [vdso], 's' [stack], 'o' other.
+  char kind;
+};
+
+static int maps_lines(struct maps_line** out) {
+  FILE* maps = fopen("/proc/self/maps", "r");
+  if (maps == NULL) return -1;
+  int count = 0, capacity = 0;
+  struct maps_line* lines = NULL;
+  char text[512];
+  while (fgets(text, sizeof(text), maps) != NULL) {
+    unsigned long start, end;
+    char perms[5];
+    int name = 0;
+    if (sscanf(text, "%lx-%lx %4s %*x %*x:%*x %*u %n", &start, &end, perms, &name) < 3) continue;
+    if (count == capacity) {
+      capacity = capacity == 0 ? 256 : capacity * 2;
+      struct maps_line* grown = realloc(lines, (size_t)capacity * sizeof(*lines));
+      if (grown == NULL) break;
+      lines = grown;
+    }
+    struct maps_line* line = &lines[count++];
+    line->start = start;
+    line->end = end;
+    memcpy(line->perms, perms, sizeof(line->perms));
+    const char* named = name != 0 ? text + name : "";
+    line->kind = *named == '/'                          ? 'f'
+                 : strncmp(named, "[vdso]", 6) == 0      ? 'v'
+                 : strncmp(named, "[stack]", 7) == 0     ? 's'
+                 : *named == '\n' || *named == '\0'      ? 'a'
+                                                         : 'o';
+  }
+  fclose(maps);
+  *out = lines;
+  return count;
+}
+
+// Readable code, a file's mapping, [vdso] or [stack]: not heap data.
+static int maps_line_walked(const struct maps_line* line) {
+  return line->perms[0] == 'r' &&
+         (line->perms[2] == 'x' || line->kind == 'f' || line->kind == 'v' || line->kind == 's');
+}
+
+// The line of maps that covers `address`, in *out: 1 if one does, 0 if none,
+// -1 without maps.
+static int maps_line_at(uint64_t address, struct maps_line* out) {
+  struct maps_line* lines = NULL;
+  int count = maps_lines(&lines), found = count > 0 ? 0 : -1;
+  for (int i = 0; i < count; ++i) {
+    if (lines[i].start <= address && address < lines[i].end) {
+      *out = lines[i];
+      found = 1;
+    }
+  }
+  free(lines);
+  return found;
+}
+
+// Whether `line` is a reservation of the guest's that it may not change, as
+// maps lists Gesher's own memory: anonymous, `---p`.
+static int maps_line_reserved(const struct maps_line* line) {
+  return line->kind == 'a' && strcmp(line->perms, "---p") == 0;
+}
+
+static void test_translator_memory_hidden(void) {
+  typedef int64_t (*overlap_fn)(uint64_t start, uint64_t end);
+  typedef int64_t (*sample_fn)(uint64_t* base, uint64_t* size);
+  overlap_fn overlap = (overlap_fn)dlsym(RTLD_DEFAULT, "gesher_test_translator_private");
+  sample_fn sample = (sample_fn)dlsym(RTLD_DEFAULT, "gesher_test_translator_private_sample");
+  check("dlsym of the translator-memory fixtures", overlap != NULL && sample != NULL);
+  if (overlap == NULL || sample == NULL) return;
+  uint64_t base = 0, size = 0;
+  int64_t allocations = sample(&base, &size);
+  if (allocations < 0) {
+    printf("    no gesher_arm64.dll in this process: translator memory not checked\n");
+    return;
+  }
+  // This code runs from a code cache: at least the outermost one (256 MiB).
+  check("the translator has allocations of its own (a code cache)",
+        allocations > 0 && size >= 8u * 1024 * 1024);
+
+  // A mapping of the guest's own, writable and executable, stays listed. The
+  // arm64 guest's mmap gives the host pages without execute (guest_libc.cc's
+  // GuestProt: the translator runs them), so its line reads rw-p, as guest
+  // code does (docs/arm64.md).
+  long page = sysconf(_SC_PAGESIZE);
+  void* own = mmap(NULL, (size_t)page, PROT_READ | PROT_WRITE | PROT_EXEC,
+                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  struct maps_line* lines = NULL;
+  int count = maps_lines(&lines);
+  check("/proc/self/maps lines", count > 0);
+  // Every line that meets a translator allocation is one `---p` reservation
+  // for that one allocation, and no readable line meets one.
+  int listed_own = 0, readable_private = 0, other_private = 0, base_lines = 0, anonymous_rwx = 0;
+  struct maps_line base_line = {0, 0, "", 0};
+  for (int i = 0; i < count; ++i) {
+    const struct maps_line* line = &lines[i];
+    if (own != MAP_FAILED && line->start <= (uintptr_t)own && (uintptr_t)own < line->end &&
+        strncmp(line->perms, "rw", 2) == 0) {
+      listed_own = 1;
+    }
+    if (line->kind == 'a' && strcmp(line->perms, "rwxp") == 0) ++anonymous_rwx;
+    int64_t meets = overlap(line->start, line->end);
+    if (meets != 0) {
+      if (line->perms[0] != '-') {
+        printf("    %lx-%lx %s meets %lld translator allocation(s)\n", (unsigned long)line->start,
+               (unsigned long)line->end, line->perms, (long long)meets);
+        ++readable_private;
+      }
+      if (!maps_line_reserved(line) || meets != 1) ++other_private;
+    }
+    if (line->start < base + size && base < line->end) {
+      ++base_lines;
+      base_line = *line;
+    }
+  }
+  printf("    %d maps lines, %d anonymous rwxp; translator: %lld allocations, largest %llu MiB "
+         "(%lx-%lx %s)\n",
+         count, anonymous_rwx, (long long)allocations, (unsigned long long)(size >> 20),
+         (unsigned long)base_line.start, (unsigned long)base_line.end, base_line.perms);
+  check("no readable line of maps meets a translator allocation (code cache, dispatch table, "
+        "stubs)",
+        count > 0 && readable_private == 0);
+  check("each line that meets one is a single anonymous ---p reservation",
+        count > 0 && other_private == 0);
+  check("the largest translator allocation is one ---p line from its base to its end",
+        base_lines == 1 && base_line.start == base && base_line.end == base + size &&
+            maps_line_reserved(&base_line));
+  check("maps lists the guest's own writable mapping (rw, its PROT_EXEC is the translator's)",
+        listed_own);
+
+  // A mapping the guest may not change, as Linux answers for a special
+  // PROT_NONE mapping: mincore, msync and a hint succeed, and touch nothing.
+  unsigned char resident = 0xa5;
+  errno = 0;
+  int rc = base != 0 ? mincore((void*)(uintptr_t)base, (size_t)page, &resident) : -1;
+  check("mincore of translator memory succeeds, nothing resident",
+        base != 0 && rc == 0 && resident == 0);
+  errno = 0;
+  rc = base != 0 ? msync((void*)(uintptr_t)base, (size_t)page, MS_ASYNC) : -1;
+  check("msync of translator memory succeeds", rc == 0);
+  rc = base != 0 ? madvise((void*)(uintptr_t)base, (size_t)page, MADV_NORMAL) : -1;
+  check("a madvise hint on translator memory succeeds", rc == 0);
+  // Inside the allocation, not at its base: the check goes by the allocation
+  // VirtualQuery reports for each run, so every page of a cache answers so.
+  // The outermost code cache is committed from its start (its prelude and
+  // first blocks), so its second page is a committed run of its own; its
+  // last page is in its reserved rest unless the cache has filled.
+  const uint64_t inner = base + (uint64_t)page, last = base + size - (uint64_t)page;
+  resident = 0xa5;
+  rc = base != 0 ? mincore((void*)(uintptr_t)inner, (size_t)page, &resident) : -1;
+  check("mincore inside translator memory (past its base) succeeds, nothing resident",
+        rc == 0 && resident == 0);
+  resident = 0xa5;
+  rc = base != 0 ? mincore((void*)(uintptr_t)last, (size_t)page, &resident) : -1;
+  check("mincore of its reserved end succeeds, nothing resident", rc == 0 && resident == 0);
+  rc = base != 0 ? msync((void*)(uintptr_t)inner, (size_t)page, MS_SYNC) : -1;
+  check("msync inside translator memory succeeds", rc == 0);
+  rc = base != 0 ? madvise((void*)(uintptr_t)last, (size_t)page, MADV_WILLNEED) : -1;
+  check("MADV_WILLNEED on its reserved end succeeds", rc == 0);
+  rc = base != 0 ? munlock((void*)(uintptr_t)inner, (size_t)page) : -1;
+  check("munlock of translator memory succeeds", rc == 0);
+  errno = 0;
+  rc = base != 0 ? mlock((void*)(uintptr_t)inner, (size_t)page) : -1;
+  check("mlock of translator memory succeeds and locks nothing (or the guest may not lock)",
+        rc == 0 || errno == EPERM);
+  if (rc == 0) munlock((void*)(uintptr_t)inner, (size_t)page);
+  errno = 0;
+  rc = base != 0 ? mlock((void*)(uintptr_t)last, (size_t)page) : -1;
+  check("mlock of its reserved end succeeds (or the guest may not lock)",
+        rc == 0 || errno == EPERM);
+  if (rc == 0) munlock((void*)(uintptr_t)last, (size_t)page);
+  // Discarding it is EINVAL (the translator's code stays), and mprotect is
+  // EACCES for any protection, even PROT_NONE, and changes nothing: the
+  // translator keeps running from the cache this code runs from.
+  errno = 0;
+  rc = base != 0 ? madvise((void*)(uintptr_t)inner, (size_t)page, MADV_DONTNEED) : 0;
+  check("MADV_DONTNEED of translator memory is EINVAL", rc == -1 && errno == EINVAL);
+  errno = 0;
+  rc = base != 0 ? madvise((void*)(uintptr_t)inner, (size_t)page, MADV_FREE) : 0;
+  check("MADV_FREE of translator memory is EINVAL", rc == -1 && errno == EINVAL);
+  errno = 0;
+  rc = base != 0 ? mprotect((void*)(uintptr_t)inner, (size_t)page, PROT_NONE) : 0;
+  check("mprotect PROT_NONE of translator memory is EACCES", rc == -1 && errno == EACCES);
+  errno = 0;
+  rc = base != 0 ? mprotect((void*)(uintptr_t)last, (size_t)page, PROT_READ | PROT_WRITE) : 0;
+  check("mprotect of its reserved end is EACCES", rc == -1 && errno == EACCES);
+  // munmap of it succeeds and leaves it, as for any host memory maps lists,
+  // and the translator keeps running.
+  rc = base != 0 ? munmap((void*)(uintptr_t)inner, (size_t)page) : -1;
+  check("munmap of translator memory leaves it (0)",
+        rc == 0 && overlap(inner, inner + (uint64_t)page) == 1);
+  // mremap cannot move or resize it (EFAULT, Linux's answer for a mapping
+  // that cannot be remapped).
+  errno = 0;
+  void* moved = base != 0 ? mremap((void*)(uintptr_t)inner, (size_t)page, (size_t)page,
+                                   MREMAP_MAYMOVE)
+                          : NULL;
+  check("mremap of translator memory is EFAULT", base != 0 && moved == MAP_FAILED &&
+        errno == EFAULT);
+  // A MAP_FIXED mapping cannot replace it (at its base, which is on an
+  // allocation boundary: Gesher cannot map over memory that is not its own),
+  // MAP_FIXED_NOREPLACE finds it taken, and a hint inside it is placed
+  // elsewhere, as for any mapping maps lists.
+  errno = 0;
+  void* fixed = base != 0 ? mmap((void*)(uintptr_t)base, (size_t)page, PROT_READ | PROT_WRITE,
+                                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0)
+                          : NULL;
+  check("MAP_FIXED over translator memory fails (EINVAL)", base != 0 && fixed == MAP_FAILED &&
+        errno == EINVAL);
+  errno = 0;
+  void* taken = base != 0 ? mmap((void*)(uintptr_t)last, (size_t)page, PROT_READ | PROT_WRITE,
+                                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0)
+                          : NULL;
+  check("MAP_FIXED_NOREPLACE in translator memory is EEXIST", base != 0 &&
+        taken == MAP_FAILED && errno == EEXIST);
+  void* hinted = base != 0 ? mmap((void*)(uintptr_t)last, (size_t)page, PROT_READ | PROT_WRITE,
+                                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)
+                           : MAP_FAILED;
+  check("a hint inside translator memory is placed outside it",
+        hinted != MAP_FAILED && ((uintptr_t)hinted + (uintptr_t)page <= base ||
+                                 (uintptr_t)hinted >= base + size));
+  if (hinted != MAP_FAILED) munmap(hinted, (size_t)page);
+  struct maps_line after = {0, 0, "", 0};
+  check("translator memory is still one ---p line after those calls",
+        base != 0 && maps_line_at(inner, &after) == 1 && after.start == base &&
+            after.end == base + size && maps_line_reserved(&after));
+  check("mincore of the guest's own mapping",
+        own != MAP_FAILED && mincore(own, (size_t)page, &resident) == 0);
+
+  // A host-only stub page of Gesher's own (as the JNI bridge's) is listed the
+  // same way, and as itself again once it is not hidden.
+  typedef uint64_t (*hidden_fn)(uint64_t address, int op);
+  hidden_fn hidden = (hidden_fn)dlsym(RTLD_DEFAULT, "gesher_test_hidden_page");
+  uint64_t stub = hidden != NULL ? hidden(0, 1) : 0;
+  struct maps_line stub_line = {0, 0, "", 0}, shown_line = {0, 0, "", 0};
+  int stub_found = -1, stub_resident = -1, shown_found = -1;
+  if (stub != 0) {
+    stub_found = maps_line_at(stub, &stub_line);
+    resident = 0xa5;
+    stub_resident = mincore((void*)(uintptr_t)stub, (size_t)page, &resident) == 0 ? resident : -1;
+    hidden(stub, 0);
+    shown_found = maps_line_at(stub, &shown_line);
+    hidden(stub, 2);
+  }
+  check("a hidden host stub page is one ---p line and nothing resident to mincore",
+        stub != 0 && stub_found == 1 && stub_line.start == stub &&
+            stub_line.end == stub + 0x10000 && maps_line_reserved(&stub_line) &&
+            stub_resident == 0);
+  check("a page no longer hidden is listed as itself again (rwx, the host's)",
+        shown_found == 1 && strcmp(shown_line.perms, "rwxp") == 0);
+
+  // The shield's walk: every byte of every readable line of code or of a
+  // file, and across a line's end when the next line starts there and is
+  // walked too (a read that faults ends this process).
+  uint64_t sum = 0, bytes = 0;
+  int crossed = 0, walked = 0;
+  for (int i = 0; i < count; ++i) {
+    const struct maps_line* line = &lines[i];
+    if (!maps_line_walked(line)) continue;
+    ++walked;
+    for (uintptr_t at = line->start; at < line->end; at += sizeof(uint64_t)) {
+      sum += *(volatile const uint64_t*)at;
+    }
+    bytes += line->end - line->start;
+    if (i + 1 < count && lines[i + 1].start == line->end && maps_line_walked(&lines[i + 1])) {
+      uint64_t across;
+      memcpy(&across, (const void*)(line->end - sizeof(across) / 2), sizeof(across));
+      sum ^= across;
+      ++crossed;
+    }
+  }
+  printf("    read %llu MiB of %d readable code and file lines (%d line ends crossed, sum %llx)\n",
+         (unsigned long long)(bytes >> 20), walked, crossed, (unsigned long long)sum);
+  check("every readable code and file line of maps reads to its end", walked > 0 && bytes > 0);
+  free(lines);
+  if (own != MAP_FAILED) munmap(own, (size_t)page);
+}
+
 // --- the stack protector ------------------------------------------------------------------------
 static int __attribute__((noinline)) protected_frame(const char* s) {
   char buf[32];
@@ -1635,6 +1946,7 @@ int gesher_selftest(const char* dir) {
   failures += Arm64FpcrContracts();
   failures += Arm64FpsrContracts();
   test_signal_return();
+  test_translator_memory_hidden();
   printf(failures == 0 ? "arm64_abi_test: all passed\n" : "arm64_abi_test: %d failed\n", failures);
   fflush(stdout);
   return failures;

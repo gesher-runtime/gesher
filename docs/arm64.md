@@ -267,6 +267,94 @@ the design are [ADR 0047](decisions/0047-arm64-translation.md).
     library, `/proc/self/maps` shows the image's code without `x`: the host
     pages are not executable, and the translator runs them.
 
+- **The translator's own memory is not the guest's** (#1007): a device has no
+  translator, so the guest sees the address space only the translator uses
+  as a reservation of its own that it can neither read nor change.
+  - **What is hidden:** each Jit's code cache (a reservation of 256 MiB for a
+    thread's outermost Jit, 8 MiB for nested ones, committed
+    `PAGE_EXECUTE_READWRITE` as it fills), each Jit's fast dispatch table,
+    and the pages of the
+    `host_entry` stubs (x86-64 code the host calls). The patched dynarmic
+    reports its two (`gesher_arm64_note_private_allocation`, from
+    `patch-dynarmic-fpsr.py`) and the translator its stub pages; the
+    translator keeps them by allocation base and exports
+    `gesher_arm64_private_allocation(allocation_base)` (a shared lock and a
+    binary search). The arm64 runtime hands that export to gesher-base when
+    the DLL loads. Other host-only x86-64 code pages are hidden the same
+    way, in every process, through gesher-base's own table
+    (`gesher_procfs_hide_allocation`: hidden after the allocation, shown
+    again before it is freed): the JNI bridge's native-method stub pages
+    (code ART calls) and its caller-ABI stubs (`compat/bionic/jni_bridge.cc`,
+    code reached through ART's JNIEnv table (ART and packer code)), and the
+    ELF loader's stub pages for unresolved imports
+    (`compat/elf/elf_loader.cc`, one 4 KiB page per 128 stubs of an object,
+    freed with it). That table has no lock: chunks of 256 slots, the first
+    static, each further one its own `VirtualAlloc` (hidden in its own first
+    slot), linked once and never freed; a base hidden twice takes one slot,
+    and a show clears every slot that holds it. If a further chunk cannot be
+    allocated, that allocation stays listed run by run, as before.
+  - **Where:** `/proc/self/maps` (`compat/posix/src/procfs.cc`) lists each
+    such allocation as one line from its base to the end of its last run,
+    committed and reserved runs alike: `---p`, offset 0, device `00:00`,
+    inode 0 and no name, an anonymous `PROT_NONE` reservation. No readable
+    line shows its code, so a walk of the readable lines (the shield's)
+    skips it, and a search for free address space sees it taken: an
+    inline-hook library placing a near trampoline (Dobby maps its slot with
+    `MAP_FIXED` into the first gap of maps within 2 GiB of the function,
+    [ADR 0098](decisions/0098-art-symbol-layer.md); ShadowHook looks for
+    such a gap too) would pick a gap there and fail, since `MAP_FIXED`
+    cannot map there (EINVAL),
+    `MAP_FIXED_NOREPLACE` finds it taken (EEXIST) and a hint inside it is
+    placed elsewhere.
+  - **Calls on it** (`compat/posix/src/mman.cc`) answer as Linux does for a
+    `PROT_NONE` mapping the process may not change (a special mapping, as
+    `VM_PFNMAP`), and never touch the host's pages: `mincore` succeeds and
+    reports no page resident; `msync` succeeds and writes nothing; `madvise`
+    accepts a hint (`NORMAL`, `RANDOM`, `SEQUENTIAL`, `WILLNEED`, the fork
+    and huge-page preferences) and does nothing (no prefetch), and refuses
+    `DONTNEED`, `FREE` and `REMOVE` with EINVAL, Linux's answer for a
+    `VM_PFNMAP` or locked range; `mlock` and `munlock` succeed and lock
+    nothing (Linux's `mlock` skips `VM_SPECIAL` mappings; none of it is
+    recorded as locked, so it counts against `RLIMIT_MEMLOCK` only in the
+    request's own size check, as on Linux); `mprotect` fails with EACCES for any
+    protection, `PROT_NONE` included (the runs before the first such page
+    keep their new protection, as on Linux). EACCES is Linux's answer when a
+    mapping cannot be given the access asked for (a read-only file mapped
+    shared, then asked for `PROT_WRITE`); ENOMEM would say that nothing is
+    mapped there, against maps, and EPERM is the answer only of a sealed
+    mapping (`mseal`, Linux 6.10), which the Android kernels apps meet
+    mostly lack. Accepting `PROT_NONE` without a change would agree with
+    the listed `---p` too, but a refusal for every protection keeps one
+    rule and leaves the translator's code as it is. The others never touch
+    memory that gesher-base did not map, as for any host memory maps lists:
+    `munmap` leaves it and returns 0, `mremap` cannot resize or move it
+    (EFAULT, Linux's answer for a `VM_DONTEXPAND` or `VM_PFNMAP` mapping)
+    and `MAP_FIXED` (or `MREMAP_FIXED`) cannot map over it (EINVAL). So a
+    guest that checks a pointer with one of them agrees with maps, and no
+    guest call can read the code through maps, discard a code cache or
+    change its protection. No host code changes hidden memory through these
+    calls: the translator and dynarmic use `VirtualProtect` and
+    `VirtualFree` (gesher_arm64.dll does not link gesher-base), and so do the
+    JNI bridge and the ELF loader for their stubs.
+  - **Sizes:** `/proc/self/status` (`VmSize`, `VmPeak`), `/proc/self/stat`
+    (vsize) and `/proc/self/statm` still count these reservations, as Linux
+    counts a `PROT_NONE` mapping; RSS (the working set) counts those of
+    their pages that are resident, which a device would not have.
+  - **What stays:** memory the translator makes for the guest is listed as a
+    device has it: guest stacks and TLS blocks, the trampoline pages (guest
+    code, which guests hook in place), the vDSO and the libc.so image.
+  - **Why:** maps listed each code cache as an anonymous `rwxp` run followed
+    by the reserved rest of the cache (`---p`). Max's shield library
+    (`libe568.so`) hashed such runs and read one to its end, where the next
+    byte is reserved: a fault in guest code, which ends the process (Faults,
+    above).
+  - **Not covered:** Gesher has no `/proc/self/smaps`, `/proc/self/pagemap`
+    or `/proc/self/mem`, and `process_vm_readv` is ENOSYS, so there is
+    nothing else to filter. The guest can still read the memory through
+    fastmem if it has the address from elsewhere. Other host memory is still
+    listed as anonymous runs: the JNI table `InstallCallerAbiJniTable` makes
+    (data the app's code reads), ART's JIT, the heap.
+
 - **Instruction cache**: a guest's `IC IVAU` lines (CTR_EL0's IminLine,
   64 bytes) collect into a per-thread range that goes to every live Jit at
   the next `ISB` (`hook_isb`; `__builtin___clear_cache` ends with one), or
@@ -401,7 +489,9 @@ the empty entry is zero: the table is its own VirtualAlloc, never filled
 each Jit's code cache commits 4 MiB up front instead of 16 MiB; the constant
 pool is no longer memset (fresh committed pages are zero; code space is
 cleared only once reused after the prelude; it keeps its 2 MiB, now
-commit-only until used) - the exclusive monitor's `SetActiveProcessorCount` (above),
+commit-only until used); the code cache and the fast dispatch table are
+reported to the translator as its own memory, which the guest is not shown
+(above) - the exclusive monitor's `SetActiveProcessorCount` (above),
 and acquire loads: a fastmem LDAR/LDARH/LDARB/LDLAR is a plain x86 load instead
 of dynarmic's `lock xadd [m], 0` (x86-TSO loads are acquires and ordered stores
 stay `xchg`, so STLR followed by LDAR keeps its RCsc order). The locked form

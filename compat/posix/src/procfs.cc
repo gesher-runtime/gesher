@@ -49,6 +49,7 @@
 #include <algorithm>
 #include <atomic>
 #include <mutex>
+#include <new>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -514,6 +515,115 @@ extern "C" void gesher_auxv_set_arm64_images(const void* phdr, uint64_t phnum, c
   g_arm64_images.store(true, std::memory_order_release);
 }
 
+// Memory of Gesher's own that is not the app's and that no device has
+// (#1007), whose pages the guest is not shown (HiddenAllocation): maps lists
+// each such allocation as one inaccessible reservation (Vmas, below):
+//  - the arm64 translator's code caches, dispatch tables and host stubs, by
+//    its query (gesher_arm64.dll's gesher_arm64_private_allocation), given by
+//    arm64_runtime.cc once the DLL is loaded;
+//  - host-only pages of x86-64 code the host calls, by allocation base
+//    (gesher_procfs_hide_allocation): compat/bionic/jni_bridge.cc's
+//    native-method stubs and caller-ABI JNI stubs, and compat/elf's stubs for
+//    unresolved imports (one page per object that has any, freed with it).
+// The second is a table without a lock: maps is read often, and a guest fork
+// may clone the process at any moment. It is a chain of chunks of 256 slots;
+// the first is static, and each further one is its own VirtualAlloc (not the
+// heap, which a fork's clone may catch mid-change), hidden in its own first
+// slot, linked once and never freed, so a reader may walk the chain at any
+// time. A chunk that cannot be allocated leaves that allocation listed run by
+// run with its protections, as before #1007, and nothing else changes.
+namespace {
+std::atomic<int (*)(const void*)> g_arm64_private{nullptr};
+constexpr size_t kHiddenSlots = 256;
+struct HiddenChunk {
+  std::atomic<const void*> slots[kHiddenSlots]{};
+  std::atomic<size_t> used{0};  // slots at or past this one are empty
+  std::atomic<HiddenChunk*> next{nullptr};
+};
+HiddenChunk g_hidden;
+
+// Claims an empty slot of `chunk` for `base`; false if it has none.
+bool HiddenClaim(HiddenChunk* chunk, const void* base) {
+  for (size_t i = 0; i < kHiddenSlots; ++i) {
+    const void* expected = nullptr;
+    if (chunk->slots[i].load(std::memory_order_relaxed) != nullptr ||
+        !chunk->slots[i].compare_exchange_strong(expected, base)) {
+      continue;
+    }
+    size_t used = chunk->used.load(std::memory_order_relaxed);
+    while (used <= i && !chunk->used.compare_exchange_weak(used, i + 1)) {
+    }
+    return true;
+  }
+  return false;
+}
+
+// Whether gesher-base's own table holds `base`.
+bool HiddenInTable(const void* base) {
+  for (const HiddenChunk* chunk = &g_hidden; chunk != nullptr;
+       chunk = chunk->next.load(std::memory_order_acquire)) {
+    const size_t used = chunk->used.load(std::memory_order_acquire);
+    for (size_t i = 0; i < used; ++i) {
+      if (chunk->slots[i].load(std::memory_order_relaxed) == base) return true;
+    }
+  }
+  return false;
+}
+}  // namespace
+
+extern "C" void gesher_procfs_set_arm64_private(int (*query)(const void* allocation_base)) {
+  g_arm64_private.store(query, std::memory_order_release);
+}
+
+// `allocation_base` (a VirtualAlloc's base) is hidden (hide 1, after the
+// allocation) or no longer (hide 0, before it is freed). Any thread. A base
+// hidden twice takes one slot, and a show clears every slot that holds it, so
+// an owner that hides or shows twice cannot leave a freed base hidden (where
+// a later allocation of the same address would be listed as a reservation).
+extern "C" void gesher_procfs_hide_allocation(const void* allocation_base, int hide) {
+  if (allocation_base == nullptr) return;
+  if (hide == 0) {
+    for (HiddenChunk* chunk = &g_hidden; chunk != nullptr;
+         chunk = chunk->next.load(std::memory_order_acquire)) {
+      const size_t used = chunk->used.load(std::memory_order_acquire);
+      for (size_t i = 0; i < used; ++i) {
+        const void* expected = allocation_base;
+        chunk->slots[i].compare_exchange_strong(expected, nullptr);
+      }
+    }
+    return;
+  }
+  if (HiddenInTable(allocation_base)) return;
+  for (HiddenChunk* chunk = &g_hidden;;) {
+    if (HiddenClaim(chunk, allocation_base)) return;
+    HiddenChunk* next = chunk->next.load(std::memory_order_acquire);
+    if (next == nullptr) {
+      void* memory = VirtualAlloc(nullptr, sizeof(HiddenChunk), MEM_COMMIT | MEM_RESERVE,
+                                  PAGE_READWRITE);
+      if (memory == nullptr) return;  // stays listed
+      auto* fresh = new (memory) HiddenChunk();
+      fresh->slots[0].store(memory, std::memory_order_relaxed);
+      fresh->used.store(1, std::memory_order_relaxed);
+      if (chunk->next.compare_exchange_strong(next, fresh, std::memory_order_acq_rel,
+                                              std::memory_order_acquire)) {
+        next = fresh;
+      } else {
+        VirtualFree(memory, 0, MEM_RELEASE);  // another thread linked one first
+      }
+    }
+    chunk = next;
+  }
+}
+
+namespace gesher::procfs {
+bool HiddenAllocation(const void* allocation_base) {
+  if (allocation_base == nullptr) return false;
+  if (HiddenInTable(allocation_base)) return true;
+  int (*query)(const void*) = g_arm64_private.load(std::memory_order_acquire);
+  return query != nullptr && query(allocation_base) != 0;
+}
+}  // namespace gesher::procfs
+
 extern "C" void gesher_auxv_set_arm64_guest(uint64_t hwcap, uint64_t hwcap2, const void* vdso) {
   g_arm64_hwcap.store(hwcap, std::memory_order_relaxed);
   g_arm64_hwcap2.store(hwcap2, std::memory_order_relaxed);
@@ -729,6 +839,13 @@ std::string MappedFile(void* address) {
 // a PROT_NONE mapping. Gesher's ELF loader is mapped as /system/bin/linker64
 // first, as the dynamic linker is in every Android process: this is the only
 // place its mapping can be seen, so it is made the first time it is asked for.
+// Gesher's own memory (the arm64 translator's code caches, dispatch tables and
+// host stubs, the JNI bridge's and the ELF loader's stubs: HiddenAllocation)
+// is one inaccessible anonymous reservation to the guest, a line `---p` from
+// the allocation's base to its end with no name (#1007): a device has no such
+// code, so no readable line may show it, and a gap there would tell a guest
+// that looks for free address space (an inline-hook library placing a near
+// trampoline) that it may map where it cannot.
 struct Vma {
   unsigned long long start = 0, end = 0;
   char perms[5] = "---p";
@@ -790,11 +907,40 @@ std::vector<Vma> Vmas(bool inodes) {
   if (default_heap != nullptr) {
     VirtualQuery(default_heap, &heap_info, sizeof(heap_info));
   }
+  // Gesher's own allocations (the translator's, host stubs) are not the
+  // guest's (#1007): all the runs of one are a single `---p` line (the Vma
+  // defaults), so its committed code is never readable to a walk of maps and
+  // a search for free address space sees it taken. Its runs follow each
+  // other, so the answer for the last allocation base is kept, and the line
+  // of the last one grows with each of its runs.
+  const void* last_allocation = nullptr;
+  bool last_private = false;
+  const void* reservation = nullptr;  // the allocation vmas.back() stands for
   while (address < si.lpMaximumApplicationAddress &&
          VirtualQuery(address, &info, sizeof(info)) == sizeof(info)) {
     char* base = static_cast<char*>(info.BaseAddress);
     address = base + info.RegionSize;
     if (info.State == MEM_FREE) continue;
+    if (info.Type == MEM_PRIVATE) {
+      if (info.AllocationBase != last_allocation) {
+        last_allocation = info.AllocationBase;
+        last_private = HiddenAllocation(info.AllocationBase);
+      }
+      if (last_private) {
+        if (reservation == info.AllocationBase && !vmas.empty() &&
+            vmas.back().end == reinterpret_cast<unsigned long long>(base)) {
+          vmas.back().end = reinterpret_cast<unsigned long long>(address);
+          continue;
+        }
+        Vma v;
+        v.start = reinterpret_cast<unsigned long long>(info.AllocationBase);
+        v.end = reinterpret_cast<unsigned long long>(address);
+        vmas.push_back(std::move(v));
+        reservation = info.AllocationBase;
+        continue;
+      }
+    }
+    reservation = nullptr;
     char perms[5];
     Perms(info, perms);
     std::string name;

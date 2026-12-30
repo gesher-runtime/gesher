@@ -263,6 +263,22 @@ closed three of this layer's leftovers:
   a 64-bit device has its linker; `/proc/self/maps` and `/proc/self/fd` name
   that file `/system/bin/linker64`, as `realpath` does; changes through that
   name fail with `EROFS`.
+  Some of Gesher's own memory that no device has is listed only as one
+  anonymous `---p` line per allocation, from its base to its end (offset 0,
+  `00:00`, inode 0, no name), never as its own runs: the arm64 translator's
+  code caches, fast dispatch tables and host stubs, the JNI bridge's
+  native-method stub pages and caller-ABI stubs (code reached through ART's
+  JNIEnv table (ART and packer code)), and the ELF loader's stub pages for
+  unresolved imports. It answers as a `PROT_NONE` mapping the process may not
+  change, without touching the host's pages: `mincore` succeeds with no page
+  resident, `msync` succeeds, a `madvise` hint succeeds and does nothing,
+  `MADV_DONTNEED`, `MADV_FREE` and `MADV_REMOVE` are EINVAL, `mlock` and
+  `munlock` succeed and lock nothing, and `mprotect` is EACCES for any
+  protection. `munmap` leaves it (0), `mremap` cannot resize or move it
+  (EFAULT), `MAP_FIXED` cannot map over it (EINVAL), `MAP_FIXED_NOREPLACE`
+  finds it taken (EEXIST) and a hint inside it is placed elsewhere, as for
+  other host memory maps lists. `VmSize` and `statm` still count it. Other
+  host memory is still listed run by run ([arm64.md](arm64.md), #1007).
   In a protected app's process, a mapped file in that app's own code cache
   whose long name has whitespace (the protected data root always does) is
   named under `/mnt/gesher/code_cache`, a second name for the code cache

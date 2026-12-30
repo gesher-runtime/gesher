@@ -10,6 +10,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <type_traits>
@@ -82,9 +83,22 @@ void* VirtualAlloc(void*, size_t bytes, int, int) {
   g_live.emplace(p, size);
   return p;
 }
+// gesher-base's table of host-only allocations the app's /proc/self/maps
+// lists as `---p` reservations (procfs.cc, #1007).
+std::set<const void*> g_hidden;
+void gesher_procfs_hide_allocation(const void* allocation_base, int hide) {
+  if (hide != 0) {
+    Require(g_live.count(const_cast<void*>(allocation_base)) != 0 &&
+                g_hidden.insert(allocation_base).second,
+            "a live allocation is hidden once");
+  } else {
+    g_hidden.erase(allocation_base);
+  }
+}
 bool VirtualFree(void* p, size_t, int) {
   auto it = g_live.find(p);
   Require(it != g_live.end(), "free owns a live allocation");
+  Require(g_hidden.count(p) == 0, "a hidden allocation is shown again before it is freed");
   Require(munmap(p, it->second) == 0, "fixture release");
   g_live.erase(it);
   return true;
@@ -408,7 +422,7 @@ int main(int argc, char** argv) {
   if (scenario != "success" && scenario != "concurrent" && scenario != "architecture" &&
       scenario != "proxy-identity") {
     LoadArtShimFor("libexec.so");
-    Require(g_override == nullptr && ReadHook() == nullptr && g_live.empty(),
+    Require(g_override == nullptr && ReadHook() == nullptr && g_live.empty() && g_hidden.empty(),
             "failed setup neither publishes nor leaks");
     g_failure.clear();
   }
@@ -434,7 +448,14 @@ int main(int argc, char** argv) {
           "x86-64 shells never take the arm64 stand-in");
   CheckDispatch();
   if (scenario == "proxy-identity") CheckProxyIdentity();
+  // The stubs' code is hidden from the app's maps, the table it reads is not.
+  const auto* code = reinterpret_cast<const void*>(
+      reinterpret_cast<uintptr_t>(g_override->entries[4]) & ~(kPage - 1));
+  Require(g_hidden.size() == 1 && g_hidden.count(code) == 1 &&
+              g_hidden.count(static_cast<const void*>(g_override)) == 0,
+          "the stub code is hidden from maps and the table is not (#1007)");
   Require(std::remove("libexec.so") == 0, "fixture shell removed");
+  g_hidden.clear();  // the process keeps them; the fixture frees them
   while (!g_live.empty()) VirtualFree(g_live.begin()->first, 0, MEM_RELEASE);
   std::printf("PASS ART JNI %s: publication, cleanup, retry, proxies and both ABIs\n", scenario.c_str());
 }

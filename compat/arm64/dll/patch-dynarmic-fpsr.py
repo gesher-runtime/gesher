@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Hash-check pinned x64 compiler and scalar ARM FZ status corrections,
 memory corrections (A64 fast dispatch table, code cache commit, constant
-pool clearing), the exclusive monitor's scan of the processor ids in use and
+pool clearing, the translator-private registration of both), the exclusive
+monitor's scan of the processor ids in use and
 plain (unlocked) acquire loads.
 
 Only source rewriting/hashing runs locally. Compilation and all native
@@ -271,6 +272,9 @@ CODE_PAGES_NEW = """void* AllocateZeroPages(size_t size) {
     if (p == MAP_FAILED) p = nullptr;
 #endif
     ASSERT_MSG(p != nullptr, "cannot allocate the fast dispatch table");
+#ifdef _WIN32
+    gesher_arm64_note_private_allocation(p, size, 1);
+#endif
     return p;
 }
 
@@ -294,7 +298,7 @@ void ZeroPages(void* pointer, size_t size) {
 
 void FreeZeroPages(void* pointer, size_t size) {
 #ifdef _WIN32
-    (void)size;
+    gesher_arm64_note_private_allocation(pointer, size, 0);
     VirtualFree(pointer, 0, MEM_RELEASE);
 #else
     munmap(pointer, size);
@@ -302,8 +306,51 @@ void FreeZeroPages(void* pointer, size_t size) {
 }
 
 void BlockOfCode::EnsurePatchLocationSize(CodePtr begin, size_t size) {"""
+# The code cache (reserved, committed as it fills) and the fast dispatch
+# tables are the translator's own memory, which no arm64 device has: the guest
+# must not find them readable in /proc/self/maps (#1007: a shield library
+# walked a code cache's committed run to its end and faulted on the reserved
+# rest). Both are reported to the translator (translator.cc,
+# gesher_arm64_note_private_allocation), and maps lists each as one `---p`
+# reservation the guest may not change.
+CODE_HIDE_DECL_OLD = """namespace {
+
+constexpr size_t CONSTANT_POOL_SIZE"""
+CODE_HIDE_DECL_NEW = """#ifdef _WIN32
+// Gesher: the translator's own allocations, hidden from the guest's view of
+// the address space (translator.cc). add 1 after allocating, 0 before freeing.
+extern "C" void gesher_arm64_note_private_allocation(const void* base, size_t size, int add);
+#endif
+
+namespace {
+
+constexpr size_t CONSTANT_POOL_SIZE"""
+CODE_HIDE_ALLOC_OLD = """        void* p = VirtualAlloc(nullptr, size, MEM_RESERVE, PAGE_READWRITE);
+        if (p == nullptr) {
+            throw Xbyak::Error(Xbyak::ERR_CANT_ALLOC);
+        }
+        return static_cast<uint8_t*>(p);
+    }
+
+    void free(uint8_t* p) override {
+        VirtualFree(static_cast<void*>(p), 0, MEM_RELEASE);
+    }"""
+CODE_HIDE_ALLOC_NEW = """        void* p = VirtualAlloc(nullptr, size, MEM_RESERVE, PAGE_READWRITE);
+        if (p == nullptr) {
+            throw Xbyak::Error(Xbyak::ERR_CANT_ALLOC);
+        }
+        // Gesher: a code cache is the translator's own memory.
+        gesher_arm64_note_private_allocation(p, size, 1);
+        return static_cast<uint8_t*>(p);
+    }
+
+    void free(uint8_t* p) override {
+        gesher_arm64_note_private_allocation(p, 0, 0);
+        VirtualFree(static_cast<void*>(p), 0, MEM_RELEASE);
+    }"""
 CODE_REPLACEMENTS = [(CODE_OLD, CODE_NEW), (CODE_MEMSET_OLD, CODE_MEMSET_NEW),
-                     (CODE_PAGES_OLD, CODE_PAGES_NEW)]
+                     (CODE_PAGES_OLD, CODE_PAGES_NEW), (CODE_HIDE_DECL_OLD, CODE_HIDE_DECL_NEW),
+                     (CODE_HIDE_ALLOC_OLD, CODE_HIDE_ALLOC_NEW)]
 
 # Exclusive monitor: the translator gives every live Jit its own processor id
 # (two threads sharing one overwrote each other's reservation and saved LDXR

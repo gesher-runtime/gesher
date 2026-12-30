@@ -42,6 +42,9 @@ struct PSAPI_WORKING_SET_EX_INFORMATION {
   struct { bool Valid = true, Locked = false, LargePage = false; } VirtualAttributes;
 };
 bool physically_locked = false, prefetch_ok = true;
+// The page as the arm64 translator's own memory (#1007): procfs.cc's
+// HiddenAllocation, which mman.cc's HiddenFromGuest asks.
+bool translator_owned = false;
 MEMORY_BASIC_INFORMATION page;
 std::mutex page_lock;
 std::mutex pause_lock;
@@ -52,6 +55,10 @@ int failures = 0, assertions = 0;
 void Check(const char* label, bool ok) {
   ++assertions;
   if (!ok) { ++failures; std::fprintf(stderr, "FAIL %s\n", label); }
+}
+
+[[maybe_unused]] bool HiddenFromGuest(const MEMORY_BASIC_INFORMATION& info) {
+  return translator_owned && info.Type == MEM_PRIVATE;
 }
 
 size_t VirtualQuery(const void*, MEMORY_BASIC_INFORMATION* info, size_t) {
@@ -253,6 +260,58 @@ void AdviceAdmission() {
   errno = 0;
   Check("prefetch error is propagated", madvise(bytes, kPage, MADV_WILLNEED) == -1 && errno == EIO);
   prefetch_ok = true;
+  // Native memory that is the translator's own is a `---p` reservation the
+  // guest may not change (#1007): hints are accepted and do nothing, discards
+  // are EINVAL, and mprotect is EACCES for any protection.
+  state().regions.erase(reinterpret_cast<uintptr_t>(bytes));
+  translator_owned = true;
+  {
+    std::lock_guard<std::mutex> guard(page_lock);
+    page.Protect = PAGE_EXECUTE_READWRITE;
+  }
+  prefetch_ok = false;  // a prefetch of the translator's page would fail the hint
+  bool hints = true;
+  for (int advice : {MADV_NORMAL, MADV_RANDOM, MADV_SEQUENTIAL, MADV_WILLNEED, MADV_DONTFORK,
+                     MADV_DOFORK, MADV_HUGEPAGE, MADV_NOHUGEPAGE}) {
+    hints &= madvise(bytes, kPage, advice) == 0;
+  }
+  prefetch_ok = true;
+  Check("translator memory takes every hint and prefetches nothing", hints);
+  for (int advice : {MADV_DONTNEED, MADV_FREE, MADV_REMOVE}) {
+    errno = 0;
+    Check("translator memory is never discarded (EINVAL)",
+          madvise(bytes, kPage, advice) == -1 && errno == EINVAL && bytes[0] == 0x5a &&
+              page.State == MEM_COMMIT);
+  }
+  {
+    std::lock_guard<std::mutex> guard(page_lock);
+    page.State = MEM_RESERVE;
+    page.Protect = 0;
+  }
+  Check("its reserved rest takes a hint", madvise(bytes, kPage, MADV_WILLNEED) == 0 &&
+                                              page.State == MEM_RESERVE);
+  errno = 0;
+  Check("its reserved rest is never discarded (EINVAL)",
+        madvise(bytes, kPage, MADV_DONTNEED) == -1 && errno == EINVAL);
+  errno = 0;
+  Check("its reserved rest takes no mprotect (EACCES) and stays reserved",
+        mprotect(bytes, kPage, PROT_READ) == -1 && errno == EACCES && page.State == MEM_RESERVE);
+  {
+    std::lock_guard<std::mutex> guard(page_lock);
+    page.State = MEM_COMMIT;
+    page.Protect = PAGE_EXECUTE_READWRITE;
+  }
+  for (int prot : {PROT_NONE, PROT_READ, PROT_READ | PROT_WRITE, PROT_READ | PROT_EXEC}) {
+    errno = 0;
+    Check("translator memory takes no mprotect (EACCES, #1007)",
+          mprotect(bytes, kPage, prot) == -1 && errno == EACCES);
+  }
+  Check("refused mprotect leaves the translator's protection",
+        page.Protect == PAGE_EXECUTE_READWRITE && page.State == MEM_COMMIT);
+  translator_owned = false;
+  Check("other native memory still takes a hint", madvise(bytes, kPage, MADV_NORMAL) == 0);
+  Check("other native memory still takes mprotect",
+        mprotect(bytes, kPage, PROT_READ | PROT_WRITE) == 0 && page.Protect == PAGE_READWRITE);
 }
 }  // namespace
 

@@ -7,20 +7,41 @@
 
 constexpr size_t kPage = 4096;
 constexpr int MS_ASYNC = 1, MS_INVALIDATE = 2, MS_SYNC = 4;
-constexpr int MEM_COMMIT = 0x1000, MEM_MAPPED = 0x40000;
+constexpr int MEM_COMMIT = 0x1000, MEM_RESERVE = 0x2000, MEM_PRIVATE = 0x20000,
+              MEM_MAPPED = 0x40000;
 using SIZE_T = size_t;
 struct State { size_t page_size = kPage; };
 State& state() { static State value; return value; }
 size_t RoundUp(size_t x, size_t n) { return (x + n - 1) / n * n; }
-struct MEMORY_BASIC_INFORMATION { void* BaseAddress; size_t RegionSize; int State, Type; };
+struct MEMORY_BASIC_INFORMATION { void* BaseAddress; void* AllocationBase; size_t RegionSize; int State, Type; };
 int query_calls, flush_calls, writeback_calls;
 size_t flushed_length;
 size_t VirtualQuery(void* address, MEMORY_BASIC_INFORMATION* info, size_t) {
   ++query_calls;
   uintptr_t start = reinterpret_cast<uintptr_t>(address);
+  if (start >= 0x30000 && start < 0x31000) {  // the arm64 translator's own memory
+    *info = {reinterpret_cast<void*>(0x30000), reinterpret_cast<void*>(0x30000), kPage, MEM_COMMIT,
+             MEM_PRIVATE};
+    return sizeof(*info);
+  }
+  if (start >= 0x31000 && start < 0x33000) {  // its reserved rest
+    *info = {reinterpret_cast<void*>(0x31000), reinterpret_cast<void*>(0x30000), 2 * kPage,
+             MEM_RESERVE, MEM_PRIVATE};
+    return sizeof(*info);
+  }
+  if (start >= 0x40000 && start < 0x41000) {  // reserved memory of no one's
+    *info = {reinterpret_cast<void*>(0x40000), reinterpret_cast<void*>(0x40000), kPage, MEM_RESERVE,
+             MEM_PRIVATE};
+    return sizeof(*info);
+  }
   if (start < 0x10000 || start >= 0x12000) return 0;
-  *info = {reinterpret_cast<void*>(0x10000), 2 * kPage, MEM_COMMIT, MEM_MAPPED};
+  *info = {reinterpret_cast<void*>(0x10000), reinterpret_cast<void*>(0x10000), 2 * kPage, MEM_COMMIT,
+           MEM_MAPPED};
   return sizeof(*info);
+}
+// procfs.cc's HiddenAllocation through mman.cc's HiddenFromGuest.
+bool HiddenFromGuest(const MEMORY_BASIC_INFORMATION& info) {
+  return info.Type == MEM_PRIVATE && info.AllocationBase == reinterpret_cast<void*>(0x30000);
 }
 bool FlushViewOfFile(void*, size_t length) { ++flush_calls; flushed_length = length; return true; }
 int g_lazy_lock;
@@ -52,6 +73,25 @@ int main() {
     Check("partial page flush covers full page", flushed_length == kPage);
     errno = 0;
     Check("unmapped page is ENOMEM", sync(reinterpret_cast<void*>(0x20000), kPage, MS_SYNC) == -1 && errno == ENOMEM);
+    errno = 0;
+    Check("reserved memory outside Gesher's own is ENOMEM",
+          sync(reinterpret_cast<void*>(0x40000), kPage, MS_SYNC) == -1 && errno == ENOMEM);
+    // Gesher's own memory is one `---p` reservation in maps (#1007): msync
+    // succeeds over all of it, committed or reserved, and flushes nothing.
+    flush_calls = writeback_calls = 0;
+    Check("translator-private committed page succeeds (#1007)",
+          sync(reinterpret_cast<void*>(0x30000), kPage, MS_ASYNC) == 0);
+    Check("translator-private reservation succeeds as one mapping",
+          sync(reinterpret_cast<void*>(0x30000), 3 * kPage, MS_SYNC | MS_INVALIDATE) == 0);
+    Check("translator-private memory has no flush", flush_calls == 0);
+    Check("plain msync writes nothing back there", sync != &msync || writeback_calls == 0);
+    errno = 0;
+    Check("a range from it into a hole is ENOMEM",
+          sync(reinterpret_cast<void*>(0x31000), 3 * kPage, MS_SYNC) == -1 && errno == ENOMEM);
+    errno = 0;
+    Check("invalid flags are EINVAL there too",
+          sync(reinterpret_cast<void*>(0x30000), kPage, MS_SYNC | MS_ASYNC) == -1 &&
+              errno == EINVAL);
   }
   return failures != 0;
 }

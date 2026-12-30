@@ -32,6 +32,8 @@ def main():
         section(mapper, "size_t RoundUp(", "// Validate before rounding or forming a range end."),
         section(mapper, "std::map<uintptr_t, Region>::iterator FindRegion(",
                 "\nstd::map<uintptr_t, Region>::iterator AddRegion("),
+        section(mapper, "template <typename Fn>\nbool ForEachRun(",
+                "// Query in bounded stack batches"),
         section(mapper, "template <typename Fn>\nbool ForEachWorkingSetBatch(",
                 "// Only pass runs known to be locked."),
         section(mapper, "bool IsMappedRange(", "// The native allocator can retire"),

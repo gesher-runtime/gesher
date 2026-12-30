@@ -9,6 +9,7 @@
 #include <mutex>
 #include <shared_mutex>
 #include <cstring>
+#include <vector>
 #define WINAPI
 #define CALLBACK
 #define TRUE 1
@@ -98,6 +99,9 @@ namespace elf_host_platform {
 size_t LiveReservations();
 size_t ReservedBytes();
 void FailNextVirtualProtect();
+// Allocations the app's /proc/self/maps lists as `---p` reservations, through
+// gesher_procfs_hide_allocation (gesher-base's procfs.cc, #1007).
+std::vector<const void*> HiddenAllocations();
 // No Windows VEH, TEB-based execution, stack growth or file-view semantics are
 // emulated. Tests run ordinary x86 code and use the production copy mapping path.
 }

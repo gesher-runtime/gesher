@@ -32,6 +32,21 @@ void Allocate(elf::Library* lib, bool multiple_pages) {
   auto* second = static_cast<uint8_t*>(elf::MakeUnresolvedData(lib, lib->strtab));
   Check(first != nullptr && second == first + elf::kDataSlot, "production data placeholders use owned slots");
   Check(lib->unresolved_pages.size() == (multiple_pages ? 2u : 1u), "every stub arena is retained by its owner");
+  const auto hidden = elf_host_platform::HiddenAllocations();
+  for (uint8_t* page : lib->unresolved_pages) {
+    Check(std::find(hidden.begin(), hidden.end(), page) != hidden.end(),
+          "every stub page is hidden from the app's maps (#1007)");
+  }
+}
+// Exactly the stub pages of `owners` are hidden.
+bool OnlyHidden(const std::vector<elf::Library*>& owners) {
+  std::vector<const void*> expected;
+  for (elf::Library* lib : owners) expected.insert(expected.end(), lib->unresolved_pages.begin(),
+                                                   lib->unresolved_pages.end());
+  std::sort(expected.begin(), expected.end());
+  auto hidden = elf_host_platform::HiddenAllocations();
+  std::sort(hidden.begin(), hidden.end());
+  return hidden == expected;
 }
 }  // namespace
 
@@ -53,10 +68,12 @@ int main() {
     Check(elf_host_platform::LiveReservations() == retained_allocations &&
           elf_host_platform::ReservedBytes() == retained_bytes,
           "all discarded stub pages and data reservations return to the baseline");
+    Check(OnlyHidden({retained}), "discarded stub pages are shown again before they are freed");
     Check(std::strcmp(retained->unresolved_data_names.front(), "missing_import") == 0,
           "retained diagnostic names remain mapped and intact");
   }
   elf::DiscardLibrary(retained);
+  Check(elf_host_platform::HiddenAllocations().empty(), "no freed stub page stays hidden");
   Check(elf::g_data_owners.size() == empty_owners &&
         elf_host_platform::LiveReservations() == empty_allocations &&
         elf_host_platform::ReservedBytes() == empty_bytes,

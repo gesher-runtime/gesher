@@ -163,8 +163,11 @@ Check 'arm64: bionic libstdc++.so (new/delete, __cxa_guard_*) through the shim' 
 # The guest-ABI checks (tests/native/arm64_abi_test.c): ELF TLS through
 # TLSDESC in several threads, the stack protector, setjmp/longjmp, struct stat
 # and epoll_event layouts, arm64 syscall numbers, AT_HWCAP, C11 atomics,
-# va_list conversion, a host pointer called by guest code; and the overhead
-# of the translated compiled kernel against the same code built natively.
+# va_list conversion, a host pointer called by guest code, the translator's
+# own memory as one `---p` reservation per allocation in /proc/self/maps that
+# mincore, msync and madvise accept and mprotect refuses (#1007); and the
+# overhead of the translated compiled kernel against the same code built
+# natively.
 Check 'arm64: guest ABI (TLS, stack protector, setjmp, stat, epoll, syscall, atomics, va_list)' {
   A64Run "$a64/arm64_elf_test.exe" @((NoDrive "$a64/arm64_abi_test.so"), (NoDrive "$a64"))
 } @('arm64_abi_test: all passed', 'arm64_elf_test all passed', 'INFO  arm64 perf: compiled C kernel',

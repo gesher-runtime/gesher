@@ -29,6 +29,10 @@ extern "C" void gesher_auxv_set_arm64_guest(uint64_t hwcap, uint64_t hwcap2, con
 extern "C" void gesher_auxv_set_arm64_images(const void* phdr, uint64_t phnum, const void* libc,
                                              size_t libc_size, const char* libc_path);
 extern "C" const char* gesher_auxv_execfn(void);
+// The translator's own allocations, which the guest's /proc/self/maps lists
+// only as `---p` reservations it may not change (compat/posix/src/procfs.cc
+// and mman.cc, #1007).
+extern "C" void gesher_procfs_set_arm64_private(int (*query)(const void* allocation_base));
 
 namespace gesher::arm64 {
 
@@ -255,6 +259,10 @@ void Load() {
     g_api = nullptr;
     return;
   }
+  // Its code caches, dispatch tables and host stubs: no arm64 device has them,
+  // and a guest that walks what maps lists must not meet them (#1007).
+  gesher_procfs_set_arm64_private(reinterpret_cast<int (*)(const void*)>(
+      reinterpret_cast<void*>(GetProcAddress(dll, "gesher_arm64_private_allocation"))));
   InstallVdso();
   InstallLibc();
   g_ok = true;

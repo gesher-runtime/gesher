@@ -1,0 +1,393 @@
+// Production table of Gesher's own host-only allocations that the app's
+// /proc/self/maps lists as one `---p` reservation each (compat/posix/src/
+// procfs.cc, #1007): growth past a chunk, slot reuse, a base hidden or shown
+// twice, a chunk that cannot be allocated, the translator's query, and
+// concurrent writers with readers. Only VirtualAlloc/VirtualFree are
+// modelled (anonymous Linux mappings). Then procfs.cc's Vmas() and Maps()
+// over a modelled VirtualQuery address space.
+#include <sys/mman.h>
+#include <sys/stat.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cstdarg>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <new>
+#include <string>
+#include <thread>
+#include <vector>
+
+using DWORD = unsigned long;
+constexpr DWORD MEM_COMMIT = 0x1000, MEM_RESERVE = 0x2000, MEM_RELEASE = 0x8000;
+constexpr DWORD PAGE_READWRITE = 4;
+
+std::atomic<int> chunk_allocations{0}, chunk_frees{0};  // frees: a lost race to link
+std::atomic<bool> fail_allocations{false};
+std::vector<void*> chunks;  // only the single-threaded phases look at it
+std::atomic<bool> record_chunks{true};
+
+void* VirtualAlloc(void* address, size_t size, DWORD type, DWORD protection) {
+  if (address != nullptr || type != (MEM_COMMIT | MEM_RESERVE) || protection != PAGE_READWRITE) {
+    std::fprintf(stderr, "FAIL unexpected VirtualAlloc\n");
+    std::abort();
+  }
+  if (fail_allocations.load()) return nullptr;
+  void* p = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (p == MAP_FAILED) return nullptr;
+  chunk_allocations.fetch_add(1);
+  if (record_chunks.load()) chunks.push_back(p);
+  return p;
+}
+bool VirtualFree(void* address, size_t size, DWORD type) {
+  if (size != 0 || type != MEM_RELEASE) std::abort();
+  chunk_frees.fetch_add(1);
+  return munmap(address, 4096) == 0;
+}
+
+@HIDDEN_TABLE@
+
+// What Vmas() reads of Windows and of the rest of procfs.cc: an address space
+// of runs (VirtualQuery), no file names, no stack, vDSO or libc image.
+using ULONG_PTR = uintptr_t;
+using HANDLE = void*;
+constexpr DWORD MEM_FREE = 0x10000, MEM_PRIVATE = 0x20000, MEM_MAPPED = 0x40000,
+                MEM_IMAGE = 0x1000000;
+constexpr DWORD PAGE_NOACCESS = 1, PAGE_READONLY = 2, PAGE_WRITECOPY = 8, PAGE_EXECUTE = 0x10,
+                PAGE_EXECUTE_READ = 0x20, PAGE_EXECUTE_READWRITE = 0x40,
+                PAGE_EXECUTE_WRITECOPY = 0x80, PAGE_GUARD = 0x100;
+struct MEMORY_BASIC_INFORMATION {
+  void* BaseAddress;
+  void* AllocationBase;
+  DWORD AllocationProtect;
+  size_t RegionSize;
+  DWORD State, Protect, Type;
+};
+struct SYSTEM_INFO {
+  void* lpMinimumApplicationAddress;
+  void* lpMaximumApplicationAddress;
+};
+struct Run {
+  uintptr_t allocation;
+  size_t size;
+  DWORD state, protect, type;
+};
+std::map<uintptr_t, Run> address_space;  // by run start; gaps are free
+constexpr uintptr_t kMinimum = 0x10000, kMaximum = 0x7fffffff0000;
+void GetSystemInfo(SYSTEM_INFO* si) {
+  si->lpMinimumApplicationAddress = reinterpret_cast<void*>(kMinimum);
+  si->lpMaximumApplicationAddress = reinterpret_cast<void*>(kMaximum);
+}
+size_t VirtualQuery(const void* address, MEMORY_BASIC_INFORMATION* info, size_t) {
+  const auto at = reinterpret_cast<uintptr_t>(address);
+  auto run = address_space.upper_bound(at);
+  if (run != address_space.begin() && at < std::prev(run)->first + std::prev(run)->second.size) {
+    --run;
+    *info = {reinterpret_cast<void*>(run->first),
+             reinterpret_cast<void*>(run->second.allocation), PAGE_READWRITE, run->second.size,
+             run->second.state, run->second.protect, run->second.type};
+    return sizeof(*info);
+  }
+  const uintptr_t end = run == address_space.end() ? kMaximum : run->first;
+  *info = {reinterpret_cast<void*>(at), nullptr, 0, end - at, MEM_FREE, 0, 0};
+  return sizeof(*info);
+}
+void GetCurrentThreadStackLimits(ULONG_PTR* low, ULONG_PTR* high) { *low = *high = 0; }
+const void* gesher_auxv_sysinfo_ehdr() { return nullptr; }
+HANDLE GetProcessHeap() { return nullptr; }
+
+namespace gesher::procfs {
+namespace system_linker {
+void EnsureMapped() {}
+}  // namespace system_linker
+int MappedViewPrivate(const void*) { return 0; }
+namespace {
+const char* g_arm64_libc = nullptr;
+size_t g_arm64_libc_size = 0;
+const char* g_arm64_libc_path = nullptr;
+std::atomic<bool> g_arm64_images{false};
+std::string MappedFile(void*) { return ""; }
+
+@MAPS@
+}  // namespace
+}  // namespace gesher::procfs
+
+namespace {
+int checks = 0, failures = 0;
+void Check(const char* label, bool ok) {
+  ++checks;
+  if (!ok) {
+    ++failures;
+    std::fprintf(stderr, "FAIL %s\n", label);
+  }
+}
+const void* Base(size_t i) { return reinterpret_cast<const void*>((i + 1) * 0x10000); }
+bool Hidden(const void* base) { return gesher::procfs::HiddenAllocation(base); }
+
+int TranslatorQuery(const void* base) {
+  return base == reinterpret_cast<const void*>(0x7f0000000000) ? 1 : 0;
+}
+
+// The lines of Maps(), as start, end, perms and the rest.
+struct Line {
+  unsigned long long start, end;
+  std::string perms, rest;
+};
+std::vector<Line> MapsLines() {
+  std::vector<Line> lines;
+  const std::string text = gesher::procfs::Maps();
+  size_t at = 0;
+  while (at < text.size()) {
+    const size_t eol = text.find('\n', at);
+    const std::string line = text.substr(at, eol - at);
+    at = eol == std::string::npos ? text.size() : eol + 1;
+    unsigned long long start = 0, end = 0;
+    char perms[8] = {};
+    int consumed = 0;
+    if (std::sscanf(line.c_str(), "%llx-%llx %7s %n", &start, &end, perms, &consumed) < 3) {
+      Check("maps line parses", false);
+      continue;
+    }
+    lines.push_back({start, end, perms, line.substr(static_cast<size_t>(consumed))});
+  }
+  return lines;
+}
+
+// A code cache's shape: committed rwx runs at its base and within, reserved
+// runs between and after them, next to guest mappings on both sides.
+void MapsChecks() {
+  // Far above every Base() the checks before hid.
+  constexpr uintptr_t kAt = 0x7e0000000000;
+  constexpr uintptr_t kGuestBefore = kAt + 0x100000, kCache = kAt + 0x200000,
+                      kGuestAfter = kAt + 0x600000, kStub = kAt + 0x700000,
+                      kStubTwo = kAt + 0x710000, kListed = kAt + 0x720000;
+  constexpr DWORD kCommit = 0x1000, kReserve = 0x2000;
+  address_space = {
+      {kGuestBefore, {kGuestBefore, 0x100000, kCommit, PAGE_EXECUTE_READ, MEM_PRIVATE}},
+      {kCache, {kCache, 0x10000, kCommit, PAGE_EXECUTE_READWRITE, MEM_PRIVATE}},
+      {kCache + 0x10000, {kCache, 0x30000, kReserve, 0, MEM_PRIVATE}},
+      {kCache + 0x40000, {kCache, 0x1000, kCommit, PAGE_READWRITE | PAGE_GUARD, MEM_PRIVATE}},
+      {kCache + 0x41000, {kCache, 0x3bf000, kReserve, 0, MEM_PRIVATE}},
+      {kGuestAfter, {kGuestAfter, 0x10000, kCommit, PAGE_READWRITE, MEM_PRIVATE}},
+      // Two hidden allocations next to each other, then a listed one.
+      {kStub, {kStub, 0x10000, kCommit, PAGE_EXECUTE_READWRITE, MEM_PRIVATE}},
+      {kStubTwo, {kStubTwo, 0x10000, kCommit, PAGE_EXECUTE_READWRITE, MEM_PRIVATE}},
+      {kListed, {kListed, 0x10000, kCommit, PAGE_EXECUTE_READWRITE, MEM_PRIVATE}},
+  };
+  auto find = [](const std::vector<Line>& lines, uintptr_t address) {
+    return std::find_if(lines.begin(), lines.end(),
+                        [&](const Line& l) { return l.start <= address && address < l.end; });
+  };
+  std::vector<Line> before = MapsLines();
+  Check("an allocation not hidden is listed run by run",
+        before.size() == 9 && find(before, kCache)->perms == "rwxp" &&
+            find(before, kCache + 0x10000)->perms == "---p");
+
+  gesher_procfs_hide_allocation(reinterpret_cast<const void*>(kCache), 1);
+  gesher_procfs_hide_allocation(reinterpret_cast<const void*>(kStub), 1);
+  gesher_procfs_hide_allocation(reinterpret_cast<const void*>(kStubTwo), 1);
+  std::vector<Line> lines = MapsLines();
+  for (const Line& l : lines) std::printf("    %llx-%llx %s %s\n", l.start, l.end, l.perms.c_str(),
+                                          l.rest.c_str());
+  auto cache = find(lines, kCache);
+  Check("a hidden allocation is one line from its base to its end",
+        cache != lines.end() && cache->start == kCache && cache->end == kCache + 0x400000);
+  Check("that line is ---p, offset 0, 00:00, inode 0, no name",
+        cache != lines.end() && cache->perms == "---p" && cache->rest == "00000000 00:00 0");
+  bool one_line = true, none_readable = true;
+  for (const Line& l : lines) {
+    const bool meets = l.start < kCache + 0x400000 && kCache < l.end;
+    if (meets && &l != &*cache) one_line = false;
+    for (uintptr_t base : {kCache, kStub, kStubTwo}) {
+      const uintptr_t end = base == kCache ? kCache + 0x400000 : base + 0x10000;
+      if (l.start < end && base < l.end && l.perms[0] != '-') none_readable = false;
+    }
+  }
+  Check("no other line meets it", one_line);
+  Check("no readable line meets a hidden allocation", none_readable);
+  auto stub = find(lines, kStub), stub_two = find(lines, kStubTwo);
+  Check("adjacent hidden allocations are a line each",
+        stub != lines.end() && stub_two != lines.end() && stub->start == kStub &&
+            stub->end == kStub + 0x10000 && stub_two->start == kStubTwo &&
+            stub_two->end == kStubTwo + 0x10000 && stub->perms == "---p" &&
+            stub_two->perms == "---p");
+  auto guest_before = find(lines, kGuestBefore), guest_after = find(lines, kGuestAfter),
+       listed = find(lines, kListed);
+  Check("the runs around them keep their lines",
+        guest_before != lines.end() && guest_before->perms == "r-xp" &&
+            guest_before->end == kCache && guest_after != lines.end() &&
+            guest_after->perms == "rw-p" && guest_after->start == kGuestAfter &&
+            listed != lines.end() && listed->perms == "rwxp" && listed->start == kListed);
+  Check("nine runs are six lines", lines.size() == 6);
+  bool covered = true;
+  for (const auto& [start, run] : address_space) covered &= find(lines, start) != lines.end();
+  Check("no run of the address space is a gap in maps", covered);
+  gesher_procfs_hide_allocation(reinterpret_cast<const void*>(kCache), 0);
+  gesher_procfs_hide_allocation(reinterpret_cast<const void*>(kStub), 0);
+  gesher_procfs_hide_allocation(reinterpret_cast<const void*>(kStubTwo), 0);
+  Check("shown again, it is listed run by run as before", MapsLines().size() == 9);
+  address_space.clear();
+}
+}  // namespace
+
+int main() {
+  // Far more allocations than one chunk holds (unresolved-import stubs of many
+  // objects, the JNI bridge's stubs): every one is hidden.
+  constexpr size_t kMany = 1000;
+  for (size_t i = 0; i < kMany; ++i) gesher_procfs_hide_allocation(Base(i), 1);
+  bool all = true;
+  for (size_t i = 0; i < kMany; ++i) all &= Hidden(Base(i));
+  Check("1000 hidden allocations, past one chunk of 256, are all hidden", all);
+  Check("the table grew by whole chunks (256 static, 255 more in each)",
+        chunk_allocations.load() == 3 && chunk_frees.load() == 0);
+  bool chunks_hidden = !chunks.empty();
+  for (void* chunk : chunks) chunks_hidden &= Hidden(chunk);
+  Check("each further chunk hides itself (no device has it)", chunks_hidden);
+  Check("an allocation never hidden is listed", !Hidden(Base(kMany)) && !Hidden(nullptr));
+
+  // Shown again before it is freed: its slot is reused, so the table stops
+  // growing while allocations come and go.
+  for (size_t i = 0; i < kMany; i += 2) gesher_procfs_hide_allocation(Base(i), 0);
+  bool shown = true, kept = true;
+  for (size_t i = 0; i < kMany; ++i) (i % 2 == 0 ? shown : kept) &= Hidden(Base(i)) == (i % 2 != 0);
+  Check("an allocation shown again is listed", shown);
+  Check("the others stay hidden", kept);
+  for (size_t i = kMany; i < kMany + kMany / 2; ++i) gesher_procfs_hide_allocation(Base(i), 1);
+  all = true;
+  for (size_t i = kMany; i < kMany + kMany / 2; ++i) all &= Hidden(Base(i));
+  Check("new allocations reuse the freed slots", all && chunk_allocations.load() == 3);
+  gesher_procfs_hide_allocation(Base(5 * kMany), 0);
+  Check("showing an allocation that is not hidden changes nothing",
+        Hidden(Base(1)) && !Hidden(Base(5 * kMany)));
+
+  // A base hidden twice (an owner that hides it again) takes one slot, and
+  // one show lists it again: a freed base never stays hidden, so a later
+  // allocation at that address is listed as itself.
+  {
+    const void* twice = Base(7 * kMany);
+    auto slots_holding = [](const void* base) {
+      int n = 0;
+      for (const HiddenChunk* chunk = &g_hidden; chunk != nullptr; chunk = chunk->next.load()) {
+        for (size_t i = 0; i < kHiddenSlots; ++i) n += chunk->slots[i].load() == base;
+      }
+      return n;
+    };
+    gesher_procfs_hide_allocation(twice, 1);
+    gesher_procfs_hide_allocation(twice, 1);
+    Check("a base hidden twice takes one slot", Hidden(twice) && slots_holding(twice) == 1);
+    gesher_procfs_hide_allocation(twice, 0);
+    Check("one show lists it again", !Hidden(twice) && slots_holding(twice) == 0);
+    // Two slots that hold one base (as a hide racing another hide of it
+    // could leave): a show clears both.
+    gesher_procfs_hide_allocation(twice, 1);
+    for (HiddenChunk* chunk = &g_hidden; chunk != nullptr && !HiddenClaim(chunk, twice);
+         chunk = chunk->next.load()) {
+    }
+    Check("two slots hold the base", slots_holding(twice) == 2);
+    gesher_procfs_hide_allocation(twice, 0);
+    Check("a show clears every slot that holds it", !Hidden(twice) && slots_holding(twice) == 0);
+    gesher_procfs_hide_allocation(twice, 0);
+    Check("a second show changes nothing", !Hidden(twice) && Hidden(Base(1)));
+  }
+
+  // A full table whose next chunk cannot be allocated leaves the allocation
+  // listed (as before #1007), and nothing else changes.
+  fail_allocations = true;
+  const int allocations = chunk_allocations.load();
+  size_t next = 2 * kMany;
+  for (; next < 3 * kMany; ++next) {
+    gesher_procfs_hide_allocation(Base(next), 1);
+    if (!Hidden(Base(next))) break;
+  }
+  Check("an allocation past a chunk that cannot be made stays listed",
+        next < 3 * kMany && !Hidden(Base(next)) && chunk_allocations.load() == allocations);
+  all = true;
+  for (size_t i = 1; i < kMany; i += 2) all &= Hidden(Base(i));
+  for (size_t i = 2 * kMany; i < next; ++i) all &= Hidden(Base(i));
+  Check("a failed chunk leaves the hidden ones hidden", all);
+  fail_allocations = false;
+  gesher_procfs_hide_allocation(Base(next), 1);
+  Check("once a chunk can be made, the allocation is hidden",
+        Hidden(Base(next)) && chunk_allocations.load() == allocations + 1);
+
+  // The translator's own allocations, by its query.
+  const void* translator = reinterpret_cast<const void*>(0x7f0000000000);
+  Check("without the translator's query its memory is listed", !Hidden(translator));
+  gesher_procfs_set_arm64_private(&TranslatorQuery);
+  Check("the translator's query hides its memory", Hidden(translator) && Hidden(Base(1)) &&
+                                                       !Hidden(Base(0)));
+  gesher_procfs_set_arm64_private(nullptr);
+
+  // Writers hiding and showing their own allocations while readers look up
+  // allocations that stay hidden and ones never hidden: a reader never misses
+  // the first or finds the second, and no slot is lost or doubled.
+  record_chunks = false;
+  constexpr int kWriters = 8, kRounds = 4000;
+  std::atomic<bool> stop{false};
+  std::atomic<int> wrong{0};
+  std::vector<std::thread> threads;
+  for (int r = 0; r < 4; ++r) {
+    threads.emplace_back([&] {
+      while (!stop.load(std::memory_order_relaxed)) {
+        for (size_t i = 1; i < kMany; i += 98) {  // odd: hidden throughout
+          if (!Hidden(Base(i))) wrong.fetch_add(1);
+        }
+        if (Hidden(Base(100 * kMany))) wrong.fetch_add(1);
+      }
+    });
+  }
+  std::vector<std::thread> writers;
+  for (int w = 0; w < kWriters; ++w) {
+    writers.emplace_back([&, w] {
+      const size_t first = 10 * kMany + static_cast<size_t>(w) * 600;
+      for (int round = 0; round < kRounds; ++round) {
+        const size_t n = 1 + static_cast<size_t>(round % 600);
+        for (size_t i = 0; i < n; i += 37) gesher_procfs_hide_allocation(Base(first + i), 1);
+        for (size_t i = 0; i < n; i += 37) {
+          if (!Hidden(Base(first + i))) wrong.fetch_add(1);
+        }
+        for (size_t i = 0; i < n; i += 37) gesher_procfs_hide_allocation(Base(first + i), 0);
+        for (size_t i = 0; i < n; i += 37) {
+          if (Hidden(Base(first + i))) wrong.fetch_add(1);
+        }
+      }
+    });
+  }
+  for (auto& writer : writers) writer.join();
+  stop = true;
+  for (auto& thread : threads) thread.join();
+  Check("concurrent writers and readers always agree with the writers", wrong.load() == 0);
+
+  // Writers that find the last chunk full at once each make a chunk; one is
+  // linked, the others are freed and their writers go on in the linked one.
+  // Every allocation is hidden whichever thread wins.
+  constexpr int kGrowers = 8;
+  constexpr size_t kEach = 3000;
+  for (int round = 0; round < 4; ++round) {
+    std::atomic<int> ready{0};
+    std::vector<std::thread> growers;
+    for (int g = 0; g < kGrowers; ++g) {
+      growers.emplace_back([&, g, round] {
+        const size_t first = 100 * kMany + (static_cast<size_t>(round) * kGrowers + g) * kEach;
+        ready.fetch_add(1);
+        while (ready.load() < kGrowers) {
+        }
+        for (size_t i = 0; i < kEach; ++i) gesher_procfs_hide_allocation(Base(first + i), 1);
+      });
+    }
+    for (auto& grower : growers) grower.join();
+  }
+  all = true;
+  for (size_t i = 0; i < 4 * kGrowers * kEach; ++i) all &= Hidden(Base(100 * kMany + i));
+  std::printf("    concurrent growth: %d chunks made, %d freed after a lost race\n",
+              chunk_allocations.load(), chunk_frees.load());
+  Check("writers growing the table at once hide every allocation", all);
+
+  MapsChecks();
+  std::printf("procfs hidden allocations: %d checks, %d failures\n", checks, failures);
+  return failures != 0 ? 1 : 0;
+}

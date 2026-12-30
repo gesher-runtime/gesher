@@ -3,9 +3,11 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <map>
 #include <mutex>
 #include <set>
+#include <utility>
 #include <vector>
 
 #define BIONIC_SYSV
@@ -16,6 +18,12 @@ struct Region { size_t size; std::vector<bool> live; };
 struct State { size_t page_size = kPage; std::mutex lock; std::map<uintptr_t, Region> regions; };
 State& state() { static State value; return value; }
 struct MEMORY_BASIC_INFORMATION { void* BaseAddress; size_t RegionSize; int State; };
+// The arm64 translator's own allocations (#1007), by base: procfs.cc's
+// HiddenAllocation, which mman.cc's HiddenFromGuest asks.
+std::set<uintptr_t> translator_owned;
+bool HiddenFromGuest(const MEMORY_BASIC_INFORMATION& info) {
+  return translator_owned.count(reinterpret_cast<uintptr_t>(info.BaseAddress)) != 0;
+}
 struct PSAPI_WORKING_SET_EX_INFORMATION {
   void* VirtualAddress;
   struct { bool Valid; } VirtualAttributes;
@@ -59,6 +67,7 @@ void Reset() {
   state().regions.clear();
   native.clear();
   resident.clear();
+  translator_owned.clear();
   query_calls = working_set_calls = largest_batch = 0;
   fail_working_set = false;
   errno = 0;
@@ -110,6 +119,29 @@ int main() {
     resident.insert(begin);
     Check("native working-set validity is reported", call(Address(begin), 1, vec) == 0 && vec[0] == 1);
     Check("range crossing unmapped memory fails", call(Address(begin), 2 * kPage, vec) == -1 && errno == ENOMEM);
+    // Gesher's own memory is one `---p` reservation in maps (#1007): mapped,
+    // committed or reserved, and never resident to the guest.
+    translator_owned.insert(begin);
+    vec[0] = 0xa5;
+    Check("the translator's own committed memory is mapped and not resident (#1007)",
+          call(Address(begin), 1, vec) == 0 && vec[0] == 0);
+
+    Reset();
+    Map(begin, 1, MEM_COMMIT, false);
+    Map(begin + kPage, 2, MEM_RESERVE, false);
+    Map(begin + 3 * kPage, 1, MEM_COMMIT, false);
+    translator_owned.insert(begin + kPage);
+    resident.insert(begin);
+    resident.insert(begin + kPage);  // the host's page, not the guest's
+    resident.insert(begin + 3 * kPage);
+    unsigned char four[5] = {0xa5, 0xa5, 0xa5, 0xa5, 0xa5};
+    Check("a range across the translator's reserved memory is mapped",
+          call(Address(begin), 4 * kPage, four) == 0 && four[0] == 1 && four[1] == 0 &&
+              four[2] == 0 && four[3] == 1 && four[4] == 0xa5);
+    translator_owned.clear();
+    errno = 0;
+    Check("the same reservation of no one's is unmapped",
+          call(Address(begin), 4 * kPage, four) == -1 && errno == ENOMEM);
 
     Reset();
     Map(begin, 3, MEM_COMMIT, false);

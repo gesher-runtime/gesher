@@ -152,6 +152,59 @@ std::atomic<uint64_t> g_code_generation{1};
 // guest unmapping a JIT buffer drops only that buffer's translations.)
 std::atomic<uint64_t> g_regions_epoch{1};
 
+// --- the translator's own memory (#1007) -----------------------------------
+// Address space that only the translator uses: dynarmic's code caches
+// (reserved, committed as they fill) and fast dispatch tables
+// (patch-dynarmic-fpsr.py reports both through
+// gesher_arm64_note_private_allocation), and the pages of the host_entry
+// stubs (x86-64 code the host calls). An arm64 device has none of it, so the
+// guest is not shown its pages where it enumerates its address space:
+// /proc/self/maps lists each allocation as one `---p` reservation, and the
+// calls that tell a mapped page from an unmapped one answer as for a mapping
+// the guest may not change (compat/posix/src/procfs.cc and mman.cc ask
+// gesher_arm64_private_allocation by allocation base). A shield library that
+// hashed every executable run of maps read a code cache to the end of its
+// committed part and faulted on the reserved rest, which ends the process
+// (#1007). Memory the translator makes
+// for the guest stays visible, as a device has it too: guest stacks and TLS
+// blocks, the trampoline pages (guest code, which guests hook in place), the
+// vDSO and libc.so images.
+//
+// Sorted by base. A leaf lock: nothing else is taken while it is held. It is
+// read for every allocation of the process a maps read meets, and written
+// only when a Jit or a stub page comes or goes.
+struct PrivateAllocation {
+  uintptr_t base;
+  size_t size;
+};
+std::shared_mutex g_private_mutex;
+std::vector<PrivateAllocation> g_private;
+
+void NotePrivate(const void* base, size_t size, bool add) {
+  if (base == nullptr) return;
+  const auto at = reinterpret_cast<uintptr_t>(base);
+  std::unique_lock<std::shared_mutex> lock(g_private_mutex);
+  auto it = std::lower_bound(g_private.begin(), g_private.end(), at,
+                             [](const PrivateAllocation& a, uintptr_t b) { return a.base < b; });
+  const bool present = it != g_private.end() && it->base == at;
+  if (add) {
+    // An address is only ever one live allocation: a base freed without
+    // being reported (never by dynarmic) is replaced.
+    if (present) it->size = size;
+    else g_private.insert(it, {at, size});
+  } else if (present) {
+    g_private.erase(it);
+  }
+}
+
+bool IsPrivateAllocation(const void* allocation_base) {
+  const auto at = reinterpret_cast<uintptr_t>(allocation_base);
+  std::shared_lock<std::shared_mutex> lock(g_private_mutex);
+  auto it = std::lower_bound(g_private.begin(), g_private.end(), at,
+                             [](const PrivateAllocation& a, uintptr_t b) { return a.base < b; });
+  return it != g_private.end() && it->base == at;
+}
+
 // --- guest instruction cache maintenance -----------------------------------
 // A guest that writes instructions (an inline hook a packer places on a
 // function, a JIT's code) makes them visible to execution as on ARM: with
@@ -2578,6 +2631,8 @@ void* MakeHostEntry(const void* fn) {
           VirtualAlloc(nullptr, g_entry_cap, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
       g_entry_used = 0;
       if (g_entry_page == nullptr) return nullptr;
+      // Host code, never the guest's: kept out of its maps (never freed).
+      NotePrivate(g_entry_page, g_entry_cap, true);
     }
     p = g_entry_page + g_entry_used;
     g_entry_used += kEntryStub;
@@ -3373,7 +3428,8 @@ void GESHER_SYSV HaltForExternalWrites() {
 // The bionic shim clones the process for a guest fork with gesher-base's
 // fork set held (gesher/fork.h) and these hooks: every translator lock is
 // held across the clone (only tried: when one is busy the shim releases
-// everything and starts again), and the exclusive monitor's address locks last.
+// everything and starts again), and the exclusive monitor's address locks and
+// the registry of the translator's own allocations last.
 // No thread is then inside them, so the child's copies of the tables they
 // guard are consistent.
 namespace {
@@ -3415,6 +3471,7 @@ bool TryHoldJits() {
 void ReleaseHeld() {
   // Reverse order of TryForkPrepare.
   int n = g_fork_held;
+  if (n > 14) g_private_mutex.unlock();
   if (n > 13) UnlockMonitor();
   for (size_t i = g_fork_jits_held; i-- > 0;) g_live_jits[i]->UnlockForFork();
   g_fork_jits_held = 0;
@@ -3447,7 +3504,9 @@ int GESHER_SYSV TryForkPrepare() {
                     // The guest pages' protection record and the live Jits
                     // with their page records (instruction-cache maintenance).
                     TryHold(g_clean_exec_mutex) && TryHold(g_live_jits_mutex) && TryHoldJits() &&
-                    (TryLockMonitor() ? (++g_fork_held, true) : false);
+                    (TryLockMonitor() ? (++g_fork_held, true) : false) &&
+                    // The translator's own allocations (a leaf lock).
+                    TryHold(g_private_mutex);
   if (!held) ReleaseHeld();
   else g_fork_holds_all.store(true, std::memory_order_release);
   return held ? 1 : 0;
@@ -3483,6 +3542,7 @@ void GESHER_SYSV ForkChild() {
   // run again here, but an invalidation still reaches them harmlessly).
   for (JitCode* code : g_live_jits) code->RenewForChild();
   g_fork_jits_held = 0;
+  Renew(g_private_mutex);
   Renew(g_live_jits_mutex);
   Renew(g_clean_exec_mutex);
   Renew(g_ids_mutex);
@@ -3979,6 +4039,23 @@ extern "C" __declspec(dllexport) int gesher_arm64_interrupt_thread(uint32_t tid)
   if (found == g_attached.end()) return 0;
   found->second->Interrupt();
   return 1;
+}
+
+// From the patched dynarmic (patch-dynarmic-fpsr.py): a code cache or fast
+// dispatch table was allocated (add 1, `size` bytes) or is about to be freed
+// (add 0). Not exported: dynarmic is linked into this DLL.
+extern "C" void gesher_arm64_note_private_allocation(const void* base, size_t size, int add) {
+  NotePrivate(base, size, add != 0);
+}
+
+// For the guest's view of its address space (compat/posix/src/procfs.cc's
+// /proc/self/maps and mman.cc's mincore, msync, madvise, mlock and munlock,
+// given this by arm64_runtime.cc): 1 if `allocation_base` (VirtualQuery's
+// AllocationBase) is one of the translator's own allocations, which no arm64
+// device has and the guest is not shown; else 0. Any thread; cheap (a shared
+// lock and a binary search).
+extern "C" __declspec(dllexport) int gesher_arm64_private_allocation(const void* allocation_base) {
+  return IsPrivateAllocation(allocation_base) ? 1 : 0;
 }
 
 extern "C" __declspec(dllexport) const gesher_arm64_api* gesher_arm64_init(

@@ -71,6 +71,9 @@ extern "C" std::atomic<void*> gesher_art_load_class_hook;
 // ART's JNIEnv table and its override (runtime/jni/jni_env_ext.cc,
 // patches/art/0801).
 extern "C" const JNINativeInterface* gesher_art_jni_function_table();
+// Host-only pages that the app's /proc/self/maps lists only as a `---p`
+// reservation (procfs.cc, #1007).
+extern "C" void gesher_procfs_hide_allocation(const void* allocation_base, int hide);
 extern "C" void gesher_art_set_jni_table_override(const JNINativeInterface* table);
 // Runtime's verifier controls and OatHeader::kOatVersion (runtime/runtime.cc,
 // patches/art/0802) for the arm64 stand-in's functions. They act only on this
@@ -279,6 +282,10 @@ void* EmitStubLocked(uint8_t rex, uint8_t op, void* ctx, void* entry) {
         VirtualAlloc(nullptr, kStubPageSize, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
     if (g_stub_page == nullptr) return nullptr;
     g_stub_used = 0;
+    // Code ART calls, never the app's: a device has no such anonymous rwx
+    // mapping, and a shield walking those met the translator's (#1007), so
+    // maps lists it as a `---p` reservation. Never freed.
+    gesher_procfs_hide_allocation(g_stub_page, 1);
   }
   uint8_t* p = g_stub_page + g_stub_used;
   g_stub_used += kStubSize;
@@ -1023,8 +1030,17 @@ bool InstallCallerAbiJniTable() {
                                                   MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
   auto* table = static_cast<void**>(VirtualAlloc(nullptr, sizeof(JNINativeInterface),
                                                  MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+  // The stubs are code reached through ART's JNIEnv table (ART and packer
+  // code), never a mapping of the app's: a device has no such anonymous
+  // executable page, and a shield walking those met the translator's
+  // (#1007), so maps lists it as a `---p` reservation. The table stays
+  // listed as itself: the app's code reads it.
+  if (code != nullptr) gesher_procfs_hide_allocation(code, 1);
   auto discard = [&] {
-    if (code != nullptr) VirtualFree(code, 0, MEM_RELEASE);
+    if (code != nullptr) {
+      gesher_procfs_hide_allocation(code, 0);
+      VirtualFree(code, 0, MEM_RELEASE);
+    }
     if (table != nullptr) VirtualFree(table, 0, MEM_RELEASE);
   };
   if (code == nullptr || table == nullptr) {
