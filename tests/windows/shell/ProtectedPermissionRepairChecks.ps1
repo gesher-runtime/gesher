@@ -36,9 +36,9 @@ public static class PermissionRepairFixture {
         return found.ToArray();
     }
     // The same check for one held logs folder (issue #868).
-    public static string[] UnrepairedLogs(Type repairType, SafeFileHandle root, string path, string desktop, int limit) {
+    public static string[] UnrepairedLogs(Type repairType, SafeFileHandle root, string path, string desktop, string runtime, int limit) {
         var found = (List<string>)repairType.GetMethod("UnrepairedLogs", BindingFlags.NonPublic | BindingFlags.Static)
-            .Invoke(null, new object[]{root, path, desktop, limit});
+            .Invoke(null, new object[]{root, path, desktop, runtime, limit});
         return found.ToArray();
     }
     // The extended-length form of a full drive path, as the helper opens it,
@@ -1183,13 +1183,18 @@ try {
     # The device's own logs, created with the folder's inherited permissions: one
     # the broker created, the .logcat with the broker's explicit read/write entry
     # for its process's package (MakeLogs), one the device created (owned by the
-    # protected runtime), and one an earlier grant on the folder gave explicit
-    # entries (container::Grant), owned by Administrators.
+    # protected runtime), one an earlier grant on the folder gave explicit
+    # entries (container::Grant), owned by Administrators, and the .logcat of an
+    # app that runs without isolation, with the broker's explicit read/write
+    # entry for the desktop user (StartEntry), which goes with the grant's copy.
+    $logcatDesktop = "(A;;0x12019f;;;$desktop)"
+    $unisolatedLogcat = 'com.example.app.0.logcat'
     $logsFiles = [ordered]@{
         'system_server.log' = "O:SYG:SYD:AI$logInherited$logGrant"
         'system_server.logcat' = "O:SYG:SYD:AI(A;;0x12019f;;;$package)$logInherited$logGrant"
         'ready' = "O:${runtime}G:SYD:AI$logInherited$logGrant"
-        'dexopt.log' = "O:BAG:SYD:AI(A;;FA;;;$runtime)(A;;FA;;;$package)$logInherited$logGrant" }
+        'dexopt.log' = "O:BAG:SYD:AI(A;;FA;;;$runtime)(A;;FA;;;$package)$logInherited$logGrant"
+        $unisolatedLogcat = "O:SYG:SYD:AI$logcatDesktop$logInherited$logGrant" }
     foreach ($leaf in $logsFiles.Keys) { New-StateFile (Join-Path $logsRoot $leaf) $logsFiles[$leaf] $leaf }
     # Left as they are: the protected transport note, a log without the grant,
     # the profile root above and another profile's logs folder without the grant.
@@ -1224,8 +1229,16 @@ try {
                 ($after.ControlFlags -band [Security.AccessControl.ControlFlags]::DiscretionaryAclProtected) -eq 0) "File owner or inheritance changed on $path"
             Assert-Repair ([IO.File]::ReadAllText($path) -ceq $leaf) "File content changed: $path"
             $backup = @($logsBackups | Where-Object { (Split-Path -Leaf $_).StartsWith('.gesher-file-dacl-') -and [IO.File]::ReadAllText($_).Contains("Path: $path`r`n") })
-            Assert-Repair ($backup.Count -eq 1 -and (Split-Path -Parent $backup[0]) -ceq $logsRoot -and
-                (Test-InheritedGrant (Get-BackupSddl $backup[0]))) "File backup missing or outside the logs folder for $path, or without the inherited grant"
+            Assert-Repair ($backup.Count -eq 1 -and (Split-Path -Parent $backup[0]) -ceq $logsRoot) "File backup missing or outside the logs folder for $path"
+            $backupSddl = Get-BackupSddl $backup[0]
+            if ($leaf -ceq $unisolatedLogcat) {
+                # The backup keeps both of the desktop user's entries that were removed.
+                $saved = @(Get-DesktopEntries $backupSddl)
+                Assert-Repair ($saved.Count -eq 2 -and @($saved | Where-Object { $_ -is [Security.AccessControl.CommonAce] -and
+                        $_.AceQualifier -eq [Security.AccessControl.AceQualifier]::AccessAllowed -and $_.AceFlags -eq [Security.AccessControl.AceFlags]::None -and
+                        $_.AccessMask -eq 0x12019f }).Count -eq 1 -and @($saved | Where-Object { $_.AceFlags -eq [Security.AccessControl.AceFlags]::Inherited -and
+                        $_.AccessMask -eq 0x1f01ff }).Count -eq 1) "The backup of $path does not hold the broker's read/write entry and the inherited grant"
+            } else { Assert-Repair (Test-InheritedGrant $backupSddl) "The file backup for $path is without the inherited grant" }
         }
         foreach ($key in $logsKept.Keys) {
             Assert-RawUnchanged $logsKeptBefore[$key] ([PermissionRepairFixture]::Snapshot($logsObservers[$key])) "Logs entry $key"
@@ -1251,13 +1264,29 @@ try {
         Assert-LogsRefused $refusedAnchor 11 @((Get-PrivatePath $refusedAnchor $profileA, 'logs'), (Get-PrivatePath $refusedAnchor $profileB, 'logs'))
     }
     # Refusals for what is directly in a logs folder to repair: a file the desktop
-    # user owns, any other entry for the desktop user (the explicit read/write entry
-    # the broker gives an app that runs without isolation on its .logcat included),
+    # user owns, or that is owned by anyone but SYSTEM, Administrators or the
+    # protected runtime itself (another service, a package); any other entry for
+    # the desktop user: the broker's read/write entry on system_server.logcat or
+    # on a file that is not a .logcat, two copies of it, another mask, an
+    # explicit full-control entry, that entry without the grant's inherited
+    # copy, an inherited entry with another mask, two inherited copies, a deny;
     # another trustee, an inherited entry on a protected file, and any folder.
+    $notGrant = 'is not the inherited Explorer grant'
     foreach ($case in @(
             @{ Name = 'logs-user-file'; Leaf = 'note.log'; Sddl = "O:${desktop}G:SYD:AI$logInherited$logGrant"; Reason = 'is not owned by' },
-            @{ Name = 'logs-desktop-logcat'; Leaf = 'com.example.app.0.logcat'; Sddl = "O:SYG:SYD:AI(A;;0x12019f;;;$desktop)$logInherited$logGrant"; Reason = 'is not the inherited Explorer grant' },
-            @{ Name = 'logs-desktop-deny'; Leaf = 'note.log'; Sddl = "O:SYG:SYD:AI(D;;FW;;;$desktop)$logInherited$logGrant"; Reason = 'is not the inherited Explorer grant' },
+            @{ Name = 'logs-service-owner'; Leaf = 'note.log'; Sddl = "O:S-1-5-80-1-2-3-4-5G:SYD:AI$logInherited$logGrant"; Reason = 'is not owned by' },
+            @{ Name = 'logs-package-owner'; Leaf = 'note.log'; Sddl = "O:${package}G:SYD:AI$logInherited$logGrant"; Reason = 'is not owned by' },
+            @{ Name = 'logs-desktop-system-logcat'; Leaf = 'system_server.logcat'; Sddl = "O:SYG:SYD:AI$logcatDesktop(A;;0x12019f;;;$package)$logInherited$logGrant"; Reason = $notGrant },
+            @{ Name = 'logs-desktop-system-logcat-case'; Leaf = 'System_Server.logcat'; Sddl = "O:SYG:SYD:AI$logcatDesktop$logInherited$logGrant"; Reason = $notGrant },
+            @{ Name = 'logs-desktop-log'; Leaf = 'com.example.app.0.log'; Sddl = "O:SYG:SYD:AI$logcatDesktop$logInherited$logGrant"; Reason = $notGrant },
+            @{ Name = 'logs-desktop-logcat-twice'; Leaf = $unisolatedLogcat; Sddl = "O:SYG:SYD:AI$logcatDesktop$logcatDesktop$logInherited$logGrant"; Reason = $notGrant },
+            @{ Name = 'logs-desktop-logcat-mask'; Leaf = $unisolatedLogcat; Sddl = "O:SYG:SYD:AI(A;;FR;;;$desktop)$logInherited$logGrant"; Reason = $notGrant },
+            @{ Name = 'logs-desktop-logcat-inheritable'; Leaf = $unisolatedLogcat; Sddl = "O:SYG:SYD:AI(A;OI;0x12019f;;;$desktop)$logInherited$logGrant"; Reason = $notGrant },
+            @{ Name = 'logs-desktop-logcat-alone'; Leaf = $unisolatedLogcat; Sddl = "O:SYG:SYD:AI$logcatDesktop$logInherited"; Reason = 'comes without the inherited Explorer grant' },
+            @{ Name = 'logs-desktop-explicit-fa'; Leaf = $unisolatedLogcat; Sddl = "O:SYG:SYD:AI$logInherited(A;;FA;;;$desktop)"; Reason = $notGrant },
+            @{ Name = 'logs-desktop-inherited-fr'; Leaf = 'note.log'; Sddl = "O:SYG:SYD:AI$logInherited(A;ID;FR;;;$desktop)"; Reason = $notGrant },
+            @{ Name = 'logs-desktop-two-grants'; Leaf = 'note.log'; Sddl = "O:SYG:SYD:AI$logInherited$logGrant$logGrant"; Reason = $notGrant },
+            @{ Name = 'logs-desktop-deny'; Leaf = 'note.log'; Sddl = "O:SYG:SYD:AI(D;;FW;;;$desktop)$logInherited$logGrant"; Reason = $notGrant },
             @{ Name = 'logs-other-trustee'; Leaf = 'note.log'; Sddl = "O:SYG:SYD:AI$logInherited$logGrant(A;;FR;;;BU)"; Reason = 'Unrecognized trustee' },
             @{ Name = 'logs-other-trustee-kept'; Leaf = 'note.log'; Sddl = "O:SYG:SYD:AI$logInherited(A;;FR;;;BU)"; Reason = 'Unrecognized trustee' },
             @{ Name = 'logs-protected-file'; Leaf = 'note.log'; Sddl = "O:SYG:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)$logGrant"; Reason = 'protected file' },
@@ -1300,7 +1329,7 @@ try {
     New-StateFile (Join-Path $logsVerifyRoot '.gesher-file-dacl-0123.txt') 'O:BAG:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;RC;;;OW)' 'B'
     function Get-LogsUnrepaired {
         $held = [PermissionRepairFixture]::Pin([GesherPermissionRepair], $logsVerifyRoot, $true)
-        try { return @([PermissionRepairFixture]::UnrepairedLogs([GesherPermissionRepair], $held, $logsVerifyRoot, $desktop, 4096)) }
+        try { return @([PermissionRepairFixture]::UnrepairedLogs([GesherPermissionRepair], $held, $logsVerifyRoot, $desktop, $runtime, 4096)) }
         finally { $held.Dispose() }
     }
     $logsOwn = @(Get-LogsUnrepaired)
@@ -1311,7 +1340,7 @@ try {
     [PermissionRepairFixture]::Directory($logsLateDirectory, "O:SYG:SYD:P$basic")
     $logsLate = @(Get-LogsUnrepaired)
     Assert-Repair ($logsLate.Count -eq 2 -and $logsLate -ccontains $logsLateFile -and $logsLate -ccontains $logsLateDirectory) "The check after the logs repair did not find each late entry: $($logsLate -join ', ')"
-    Write-Output 'Logs repair: the exact grants and their inherited copies on the log files removed in one run; the runtime and package entries, the protected transport note, the profile roots, other logs folders, refusals and links passed.'
+    Write-Output 'Logs repair: the exact grants and their inherited copies on the log files (with the broker''s read/write entry for the desktop user on an unisolated app''s .logcat) removed in one run; the runtime and package entries, the protected transport note, the profile roots, other logs folders, refusals and links passed.'
     Write-Output 'Protected permission repair: exact grant removed; backup, data, descendant ACLs, trust boundaries and reparse refusal passed.'
 } finally {
     if ($null -ne $childObserver) { $childObserver.Dispose() }

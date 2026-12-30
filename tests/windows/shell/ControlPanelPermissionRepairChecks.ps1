@@ -209,10 +209,10 @@ $logsFirstChange = $logsSource.IndexOf('backups.Add(RemoveAce(file.Handle')
 $logsLastChange = $logsSource.IndexOf('backups.Add(RemoveGrant(handles[i]')
 Assert-Repair ($logsFirstChange -ge 0 -and $logsLastChange -gt $logsFirstChange -and
     $logsSource.Contains('repaired[i] = ValidatedPrivateRootAcl(originals[i], desktop, runtime); named = true;') -and
-    $logsSource.IndexOf('if (!named) throw Refuse(') -lt $logsSource.IndexOf('InspectLogEntries(handles[i], paths[i], i, desktop, files);') -and
-    $logsSource.IndexOf('InspectLogEntries(handles[i], paths[i], i, desktop, files);') -lt $logsFirstChange -and
+    $logsSource.IndexOf('if (!named) throw Refuse(') -lt $logsSource.IndexOf('InspectLogEntries(handles[i], paths[i], i, desktop, runtime, files);') -and
+    $logsSource.IndexOf('InspectLogEntries(handles[i], paths[i], i, desktop, runtime, files);') -lt $logsFirstChange -and
     $logsSource.IndexOf('for (int i=0; i<pins.Count; i++) StillReal(pins[i], pinned[i]);') -lt $logsFirstChange -and
-    $logsSource.IndexOf('unrepaired.AddRange(UnrepairedLogs(handles[i], paths[i], desktop, MaximumEntries + written[i]));') -gt $logsLastChange -and
+    $logsSource.IndexOf('unrepaired.AddRange(UnrepairedLogs(handles[i], paths[i], desktop, runtime, MaximumEntries + written[i]));') -gt $logsLastChange -and
     $logsSource.Contains('if (unrepaired.Count > 0) throw LateEntries(unrepaired, backups);') -and
     $logsSource.Contains('var ownerHandle = PinTargetAccess(owner, ListDirectory | ReadAttributes | ReadControl);') -and
     $logsSource.Contains('pins.Add(PinTarget(profile, false)); pinned.Add(profile);') -and
@@ -221,8 +221,38 @@ Assert-Repair ($logsFirstChange -ge 0 -and $logsLastChange -gt $logsFirstChange 
     -not $logsSource.Contains('InspectEntries(') -and -not $logsSource.Contains('Unrepaired(')) 'The logs folders are no longer validated whole, with what is directly in them, before any change'
 Assert-Repair ($helperSource.Contains('throw Refuse("The folder " + child + " is in a logs folder, where Gesher keeps no folder; no repair performed");') -and
     $helperSource.Contains('foreach (Entry entry in ListEntries(root, path, MaximumEntries)) {') -and
-    $helperSource.Contains('var repaired = ValidatedLogFileAcl(original, desktop, child);') -and
-    $helperSource.Contains('if (original.Owner == null || original.Owner.Value == "S-1-3-4" || !TrustedFileTrustee(original.Owner.Value))')) 'A file or folder in a logs folder is no longer validated'
+    $helperSource.Contains('var repaired = ValidatedLogFileAcl(original, desktop, runtime, leaf, child);') -and
+    $helperSource.Contains('var file = InspectLogEntry(root, path, entry.Name, desktop, runtime);')) 'A file or folder in a logs folder is no longer validated'
+# A log file is owned by SYSTEM, Administrators or exactly the protected runtime (no other service
+# or package). Beside the inherited copy of the grant, only one explicit allow entry for the desktop
+# user, with exactly the broker's read/write mask, on an app's .logcat (never system_server.logcat)
+# is removed with it; that entry alone, a second copy or any other entry for the desktop user is refused.
+$logFileStart = $helperSource.IndexOf('static RawAcl ValidatedLogFileAcl(RawSecurityDescriptor original, string desktop, string runtime, string leaf, string path) {')
+$logFileEnd = $helperSource.IndexOf('static FileRepair InspectLogEntry(', [Math]::Max($logFileStart, 0))
+Assert-Repair ($logFileStart -ge 0 -and $logFileEnd -gt $logFileStart) 'The log file check is missing'
+$logFileSource = $helperSource.Substring($logFileStart, $logFileEnd - $logFileStart)
+Assert-Repair ($logFileSource.Contains('if (original.Owner == null || (original.Owner.Value != "S-1-5-18" && original.Owner.Value != "S-1-5-32-544" && original.Owner.Value != runtime))') -and
+    -not $logFileSource.Contains('TrustedFileTrustee(original.Owner.Value)') -and -not $logFileSource.Contains('PackageSid(original.Owner') -and
+    $logFileSource.Contains('if (ace.AceFlags == AceFlags.Inherited && ace.AccessMask == FullControl && ++removed == 1) continue;') -and
+    $logFileSource.Contains('if (ace.AceFlags == AceFlags.None && ace.AccessMask == LogcatReadWrite && UnisolatedLogcat(leaf) && ++broker == 1) continue;') -and
+    $logFileSource.Contains('const int LogcatReadWrite = 0x12019f;') -and
+    $logFileSource.Contains('return leaf.Length > ".logcat".Length && leaf.EndsWith(".logcat", StringComparison.Ordinal) &&') -and
+    $logFileSource.Contains('!String.Equals(leaf, "system_server.logcat", StringComparison.OrdinalIgnoreCase);') -and
+    $logFileSource.Contains('if (broker == 0) return null;') -and
+    $logFileSource.IndexOf('if (broker == 0) return null;') -lt $logFileSource.IndexOf('if ((original.ControlFlags & ControlFlags.DiscretionaryAclProtected) != 0)')) 'A log file''s owner or the desktop user''s entries on it are no longer checked as the broker makes them'
+# -FromStartupRecord dispatches ProtectedLogs to the logs repair, and both of the helper's
+# ValidateSets (the script's and Repair-GesherProtectedRootPermissions') accept it.
+Assert-Repair ($helperSource.Contains("    if (`$Target -eq 'ProtectedLogs') { return [GesherPermissionRepair]::RepairLogs(`$anchor, `$DesktopSid) }") -and
+    $helperSource.IndexOf("if (`$Target -eq 'ProtectedLogs') { return [GesherPermissionRepair]::RepairLogs(") -gt $helperSource.IndexOf('function Repair-GesherProtectedRootPermissions(')) 'ProtectedLogs is no longer dispatched to the logs repair'
+$validateSets = @([regex]::Matches($helperSource, '\[ValidateSet\((?<values>[^)]*)\)\]') | ForEach-Object { $_.Groups['values'].Value })
+Assert-Repair ($validateSets.Count -eq 2 -and @($validateSets | Where-Object { $_.Split(',') -ccontains "'ProtectedLogs'" }).Count -eq 2) "A ValidateSet of the helper does not accept ProtectedLogs: $($validateSets -join ' | ')"
+$helperAst = [Management.Automation.Language.Parser]::ParseInput($helperSource, [ref]$null, [ref]$null)
+$scriptTarget = @($helperAst.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -ceq 'Target' })
+$scriptSet = @($scriptTarget | ForEach-Object { $_.Attributes } | Where-Object { $_.TypeName.Name -ceq 'ValidateSet' } |
+    ForEach-Object { $_.PositionalArguments } | ForEach-Object { $_.Value })
+$functionSet = (Get-Command Repair-GesherProtectedRootPermissions).Parameters['Target'].Attributes |
+    Where-Object { $_ -is [Management.Automation.ValidateSetAttribute] } | ForEach-Object { $_.ValidValues }
+Assert-Repair ($scriptSet -ccontains 'ProtectedLogs' -and @($functionSet) -ccontains 'ProtectedLogs') 'The script or Repair-GesherProtectedRootPermissions no longer accepts -Target ProtectedLogs'
 # The broker names the folder in its record with a fixed token, never a path, just before the
 # reason (the helper above reads it there): the nine folders of PrepareData's loop, logs among them.
 $session = [IO.File]::ReadAllText((Join-Path $package '../../compat/usb_storage/protected_runtime_session.cc'))
@@ -234,6 +264,16 @@ Assert-Repair ($session.Contains('protected_directory ? " protected_directory=" 
     $session.IndexOf('protected_directory ? " protected_directory=" : ""') -lt $session.IndexOf('private_directory_reason ? " private_directory_reason=" : ""') -and
     $session.Contains('startup_stage_ = protected_directory_stage_ = "data.protected-directories.validate";') -and
     $session.Contains('protected_directory_stage_ = protected_directory_ = nullptr;')) 'The record no longer names the protected folder just before the reason'
+# Each of the three places that write a failed startup's record passes the folder on, and the
+# getter names it only while one of the loop's stages is still the reported stage.
+Assert-Repair ($session.Contains('session_->private_directory_reason(), session_->protected_directory());') -and
+    $session.Contains('const char* failed_directory = session_->protected_directory();  // Static literal.') -and
+    $session.Contains('{}, nullptr, LifecycleLog::kStartup, failed_reason, failed_directory);') -and
+    $session.Contains('protected_directory = session.protected_directory();') -and
+    $session.Contains('LifecycleLog::kStartup, private_directory_reason, protected_directory);') -and
+    $session.Contains('startup_stage_ = protected_directory_stage_ = "data.protected-directories.adopt";') -and
+    $session.Contains('startup_stage_ = protected_directory_stage_ = "data.protected-directories.grant";') -and
+    $session.Contains("  const char* protected_directory() const {`n    return protected_directory_stage_ && protected_directory_stage_ == startup_stage_ ? protected_directory_ : nullptr;`n  }")) 'A startup record no longer receives the protected folder, or the folder outlives its stage'
 $partial = [InvalidOperationException]::new('Write root DACL. Already repaired, with backups: a', [ComponentModel.Win32Exception]::new(5))
 Assert-Repair ((Get-WrappedExit $partial) -eq 1) 'A partly repaired chain was not reported as an unfinished repair'
 Assert-Repair ($helperSource.Contains('if (ownerRoot) pins.Add(PinTarget(container, false));') -and $helperSource.Contains('var root = PinTarget(path, true); pins.Add(root);') -and

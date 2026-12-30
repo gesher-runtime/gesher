@@ -948,21 +948,29 @@ public static class GesherPermissionRepair {
     // permissions; the broker also gives each process's .logcat an explicit
     // read/write entry for that process's AppContainer package (MakeLogs), and
     // a grant the broker adds to the folder gives the files already there an
-    // explicit entry of their own (container::Grant). Explorer's Continue on
-    // logs gave every file there that inherits its permissions an inherited
-    // copy of the grant (INHERITED_ACE, full control). Returns that file's
-    // DACL without the copy, or null when the file holds no entry for the
-    // desktop user (it is then left as it is). The file must be owned by
-    // SYSTEM, Administrators, a service (the protected runtime, for a file the
-    // device created) or an AppContainer package, never by the desktop user,
-    // and grant access only to trusted trustees (TrustedFileTrustee), whether
-    // the entry is explicit or inherited; any other entry for the desktop user
-    // (explicit, another mask, a deny) is refused.
-    static RawAcl ValidatedLogFileAcl(RawSecurityDescriptor original, string desktop, string path) {
-        if (original.Owner == null || original.Owner.Value == "S-1-3-4" || !TrustedFileTrustee(original.Owner.Value))
-            throw Refuse("The file " + path + " is not owned by SYSTEM, Administrators, a service or an AppContainer package; no repair performed");
+    // explicit entry of their own (container::Grant). For an app that runs
+    // without isolation the broker also gives the desktop user an explicit
+    // read/write entry on that app's .logcat on each start (StartEntry), never
+    // on system_server.logcat. Explorer's Continue on logs gave every file
+    // there that inherits its permissions an inherited copy of the grant
+    // (INHERITED_ACE, full control). Returns that file's DACL without the
+    // copy, or null when the file holds no entry for the desktop user (it is
+    // then left as it is). The file must be owned by SYSTEM, Administrators or
+    // exactly the protected runtime (runtime: a file the device created),
+    // never by the desktop user, and grant access only to trusted trustees
+    // (TrustedFileTrustee), whether the entry is explicit or inherited. Beside
+    // the inherited copy, one explicit allow entry for the desktop user with
+    // exactly the broker's read/write mask on an app's .logcat (leaf) is
+    // removed with it: the helper cannot tell the broker's entry from one
+    // planted there, and the broker gives it again on the app's next start.
+    // Any other entry for the desktop user (another explicit entry, another
+    // mask, a second copy, a deny, or that entry without the inherited copy)
+    // is refused.
+    static RawAcl ValidatedLogFileAcl(RawSecurityDescriptor original, string desktop, string runtime, string leaf, string path) {
+        if (original.Owner == null || (original.Owner.Value != "S-1-5-18" && original.Owner.Value != "S-1-5-32-544" && original.Owner.Value != runtime))
+            throw Refuse("The file " + path + " is not owned by SYSTEM, Administrators or the protected runtime; no repair performed");
         if (original.DiscretionaryAcl == null) throw Refuse("A file without access control: " + path + "; no repair performed");
-        int removed = 0;
+        int removed = 0, broker = 0;
         var result = new RawAcl(original.DiscretionaryAcl.Revision, original.DiscretionaryAcl.Count);
         foreach (GenericAce item in original.DiscretionaryAcl) {
             var qualified = item as QualifiedAce;
@@ -970,10 +978,11 @@ public static class GesherPermissionRepair {
             string sid = qualified.SecurityIdentifier.Value;
             if (sid == desktop) {
                 var ace = item as CommonAce;
-                if (ace == null || ace.IsCallback || ace.AceQualifier != AceQualifier.AccessAllowed ||
-                    ace.AceFlags != AceFlags.Inherited || ace.AccessMask != FullControl || ++removed != 1)
-                    throw Refuse("The desktop user's entry on " + path + " is not the inherited Explorer grant; no repair performed");
-                continue;
+                if (ace != null && !ace.IsCallback && ace.AceQualifier == AceQualifier.AccessAllowed) {
+                    if (ace.AceFlags == AceFlags.Inherited && ace.AccessMask == FullControl && ++removed == 1) continue;
+                    if (ace.AceFlags == AceFlags.None && ace.AccessMask == LogcatReadWrite && UnisolatedLogcat(leaf) && ++broker == 1) continue;
+                }
+                throw Refuse("The desktop user's entry on " + path + " is not the inherited Explorer grant or the broker's read/write entry on an app's .logcat; no repair performed");
             }
             if (qualified.AceQualifier == AceQualifier.AccessAllowed) {
                 if (!TrustedFileTrustee(sid)) throw Refuse("Unrecognized trustee " + sid + " on " + path + "; no repair performed");
@@ -981,17 +990,30 @@ public static class GesherPermissionRepair {
                 throw Refuse("Unsupported ACE on " + path + "; no repair performed");
             result.InsertAce(result.Count, item.Copy());
         }
-        if (removed == 0) return null;
+        if (removed == 0) {
+            if (broker == 0) return null;
+            throw Refuse("The desktop user's read/write entry on " + path + " comes without the inherited Explorer grant; no repair performed");
+        }
         if ((original.ControlFlags & ControlFlags.DiscretionaryAclProtected) != 0)
             throw Refuse("An inherited entry on the protected file " + path + "; no repair performed");
         return result;
+    }
+    // FILE_GENERIC_READ | FILE_GENERIC_WRITE: the desktop user's entry that
+    // StartEntry gives (container::Grant, no inheritance) on the .logcat of
+    // an app that runs without isolation.
+    const int LogcatReadWrite = 0x12019f;
+    // A .logcat the broker gives the desktop user that entry on:
+    // <package>.<installation>.logcat, never the system server's.
+    static bool UnisolatedLogcat(string leaf) {
+        return leaf.Length > ".logcat".Length && leaf.EndsWith(".logcat", StringComparison.Ordinal) &&
+            !String.Equals(leaf, "system_server.logcat", StringComparison.OrdinalIgnoreCase);
     }
     // Opens one direct entry of the held logs folder root (path) relative to
     // root without following links, and checks it (ValidatedLogFileAcl).
     // Gesher keeps no folder in logs, so any folder there is refused, as is a
     // link or a file with a second hard link (as a link). Returns the file to
     // repair, held with READ_CONTROL, or null when the file is left as it is.
-    static FileRepair InspectLogEntry(SafeFileHandle root, string path, string leaf, string desktop) {
+    static FileRepair InspectLogEntry(SafeFileHandle root, string path, string leaf, string desktop, string runtime) {
         string child = Path.Combine(path, leaf);
         SafeFileHandle handle;
         try { handle = OpenRelative(root, leaf, ReadControl | ReadAttributes | Synchronize, 7, 1, 0x20 | 0x00200000, IntPtr.Zero, "Open " + child); }
@@ -1009,7 +1031,7 @@ public static class GesherPermissionRepair {
                 throw Refuse("The folder " + child + " is in a logs folder, where Gesher keeps no folder; no repair performed");
             if (info.Links != 1) throw new Refused("A file with another hard link: " + child + "; no repair performed", true);
             var original = Read(handle);
-            var repaired = ValidatedLogFileAcl(original, desktop, child);
+            var repaired = ValidatedLogFileAcl(original, desktop, runtime, leaf, child);
             if (repaired == null) return null;
             kept = true;
             return new FileRepair { Handle=handle, Path=child, Original=original, Repaired=repaired };
@@ -1018,9 +1040,9 @@ public static class GesherPermissionRepair {
     // Inspects, before the first change, every direct entry (at most 4096) of
     // the held logs folder root (path) with InspectLogEntry. Files to repair
     // are added to files, held with WRITE_DAC.
-    static void InspectLogEntries(SafeFileHandle root, string path, int folder, string desktop, List<FileRepair> files) {
+    static void InspectLogEntries(SafeFileHandle root, string path, int folder, string desktop, string runtime, List<FileRepair> files) {
         foreach (Entry entry in ListEntries(root, path, MaximumEntries)) {
-            var file = InspectLogEntry(root, path, entry.Name, desktop);
+            var file = InspectLogEntry(root, path, entry.Name, desktop, runtime);
             if (file != null) files.Add(Writable(file, folder));
         }
     }
@@ -1028,7 +1050,7 @@ public static class GesherPermissionRepair {
     // that InspectLogEntries would not leave as they are now (see Unrepaired).
     // An entry that disappeared meanwhile is skipped. limit is the number of
     // entries checked before plus the backups written here since.
-    static List<string> UnrepairedLogs(SafeFileHandle root, string path, string desktop, int limit) {
+    static List<string> UnrepairedLogs(SafeFileHandle root, string path, string desktop, string runtime, int limit) {
         var found = new List<string>();
         List<Entry> entries;
         try { entries = ListEntries(root, path, limit); }
@@ -1036,7 +1058,7 @@ public static class GesherPermissionRepair {
         foreach (Entry entry in entries) {
             string child = Path.Combine(path, entry.Name);
             try {
-                var file = InspectLogEntry(root, path, entry.Name, desktop);
+                var file = InspectLogEntry(root, path, entry.Name, desktop, runtime);
                 if (file != null) { file.Handle.Dispose(); found.Add(child); }
             } catch (Refused) { found.Add(child); }
             catch (Win32Exception e) {
@@ -1054,8 +1076,9 @@ public static class GesherPermissionRepair {
     // its Explorer grant, in one run; at least one must carry it. Continue on
     // logs also gave every file directly in it that inherits its permissions
     // an inherited copy of the grant, which removing the folder's entry does
-    // not undo: those copies are removed too, files first
-    // (ValidatedLogFileAcl). Gesher keeps no folder in logs, so a folder there
+    // not undo: those copies are removed too, files first, with the broker's
+    // own read/write entry for the desktop user on an unisolated app's
+    // .logcat (ValidatedLogFileAcl). Gesher keeps no folder in logs, so a folder there
     // is refused, as is a link or a file with a second hard link. Nothing below
     // logs exists to change, and nothing outside the logs folders (the
     // profile roots and the other folders the broker validates there) is
@@ -1120,7 +1143,7 @@ public static class GesherPermissionRepair {
             // inherited copy of the grant: they are validated too, still
             // before the first change.
             for (int i=0; i<handles.Count; i++)
-                if (repaired[i] != null) InspectLogEntries(handles[i], paths[i], i, desktop, files);
+                if (repaired[i] != null) InspectLogEntries(handles[i], paths[i], i, desktop, runtime, files);
             for (int i=0; i<pins.Count; i++) StillReal(pins[i], pinned[i]);
             var backups = new List<string>();
             var written = new int[handles.Count];
@@ -1149,7 +1172,7 @@ public static class GesherPermissionRepair {
             try {
                 for (int i=0; i<handles.Count; i++) {
                     if (repaired[i] == null) continue;
-                    unrepaired.AddRange(UnrepairedLogs(handles[i], paths[i], desktop, MaximumEntries + written[i]));
+                    unrepaired.AddRange(UnrepairedLogs(handles[i], paths[i], desktop, runtime, MaximumEntries + written[i]));
                 }
             } catch (Exception e) { throw Unfinished(e, backups); }
             if (unrepaired.Count > 0) throw LateEntries(unrepaired, backups);
@@ -1290,7 +1313,7 @@ if ($MyInvocation.InvocationName -ne '.') {
         } elseif ($recordTarget -eq 'DesktopPrivateRoot') {
             Write-Output "Removed only the matching Explorer grants from the desktop user's profile roots ($recordTarget). DACL backups: $backup"
         } elseif ($recordTarget -eq 'ProtectedLogs') {
-            Write-Output "Removed only the matching Explorer grants (and their inherited copies on the files directly in them) from the desktop user's logs folders ($recordTarget). DACL backups: $backup"
+            Write-Output "Removed only the matching Explorer grants (and their inherited copies on the files directly in them, with the desktop user's read/write entry on an app's .logcat) from the desktop user's logs folders ($recordTarget). DACL backups: $backup"
         } else { Write-Output "Removed the matching Explorer grant ($recordTarget) only. DACL backup: $backup" }
         exit $script:GesherRepairExit.Repaired
     }
@@ -1301,7 +1324,9 @@ if ($MyInvocation.InvocationName -ne '.') {
         elseif ($script:GesherInstallationStateLevels.ContainsKey($Target)) { "the desktop user's installation-state directories that carried it" }
         else { 'the protected container' }
     Write-Output "Removed the matching Explorer grant from $what only. DACL backup: $backup"
-    if ($script:GesherInstallationStateLevels.ContainsKey($Target) -or $Target -eq 'ProtectedLogs') {
+    if ($Target -eq 'ProtectedLogs') {
+        Write-Output "Only the inherited copies of that grant, and on an app's .logcat the desktop user's read/write entry that Gesher gives again when the app starts, were removed from the files directly in those folders; no application files were changed. Sign out of Windows or restart, then try starting Gesher again; export diagnostics if another failure remains."
+    } elseif ($script:GesherInstallationStateLevels.ContainsKey($Target)) {
         Write-Output "Only the inherited copies of that grant were removed from the files directly in those directories; no application files were changed. Try starting Gesher again; export diagnostics if another failure remains."
     } else { Write-Output 'No application files or descendant permissions were changed. Try starting Gesher again; export diagnostics if another failure remains.' }
 }

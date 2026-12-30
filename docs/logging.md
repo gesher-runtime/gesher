@@ -515,16 +515,25 @@ has protected permissions of its own. **Continue** gave each log file that
 inherits the folder's permissions an inherited copy of the grant, which
 removing the folder's entry does not undo, so the helper removes that copy
 from those files in the same run, before it changes the folders, and keeps
-every other entry on them, explicit or inherited. A log file there that the
-desktop user owns, that has any other entry for the desktop user (an explicit
-one, such as the read and write entry the broker gives an app that runs
-without isolation on its `.logcat`, another access mask or a deny), that has
-an inherited entry while its own permissions are protected, that is owned by
-anyone but SYSTEM, Administrators, a service (the protected runtime, for a
-file the device created) or an AppContainer package, or that gives access to
-anyone other than SYSTEM, Administrators, OWNER RIGHTS, a service or an
-AppContainer package is refused (exit code `11`); so is any folder in `logs`,
-where Gesher keeps none. A link, or a file with a second hard link, is
+every other entry on them, explicit or inherited, but one. The `.logcat` of
+an app that runs without isolation (any `.logcat` but `system_server.logcat`)
+also carries an explicit read and write entry for the desktop user, which the
+broker gives it each time that app starts. The helper cannot tell that entry
+from one that someone else added, so it removes it together with the
+inherited copy (the file's backup holds both) rather than keep it; the broker
+gives it again when the app next starts. It accepts one such entry only:
+allowed, explicit, with no inheritance flags, with exactly the broker's read
+and write access (`0x12019F`), on such a `.logcat`, and beside the inherited
+copy. A log file there that the desktop user owns, that has any other entry
+for the desktop user (that entry on `system_server.logcat` or on a file that
+is not a `.logcat`, a second copy of it, or that entry without the inherited
+copy; another explicit entry, another access mask, a second inherited copy or
+a deny), that has an inherited entry while its own permissions are protected,
+that is owned by anyone but SYSTEM, Administrators or the protected runtime
+itself (for a file the device created), or that gives access to anyone other
+than SYSTEM, Administrators, OWNER RIGHTS, a service or an AppContainer
+package is refused (exit code `11`); so is any folder in `logs`, where Gesher
+keeps none. A link, or a file with a second hard link, is
 refused as a link (exit code `12`). Every `logs` folder that names the
 desktop user, and every entry directly in each one to repair (at most 4096),
 is checked before the first change, so a refusal changes nothing; a profile
@@ -535,6 +544,16 @@ again and reports an unfinished repair (exit code `1`) naming any that the
 check before the first change would refuse or change. The backups it writes
 there sit beside the logs, so a diagnostics export collects them with the
 logs (the filtered export removes the desktop user's SID and paths from them).
+After **Repair permissions…**, sign out of Windows or restart before starting
+Gesher, so that handles opened earlier by the desktop user's processes are gone.
+This target covers only the `logs` folders of the installed device's profile
+roots. A protected session that is not the installed device (the USB service
+mode, `RunProtectedAndroid` without `persistent_device`) uses the desktop
+user's `Gesher Protected Android\<desktop SID>` directory itself as its root
+and keeps its logs in `Gesher Protected Android\<desktop SID>\logs`, which this
+target does not cover: for that folder the helper finds no profile's `logs`
+folder with the grant and changes nothing (exit code `10`, or `11` when the
+profile roots have `logs` folders without it).
 
 The repair does not cover the other folders of
 `data.protected-directories.validate` (`data`, `stage` and `tmp` below a
@@ -551,7 +570,7 @@ the folder), the helper reports that the record does not show this grant
 
 | Helper exit code (`-FromStartupRecord`) | Meaning |
 | --- | --- |
-| `0` | The grant was removed and verified (for the installation-state chain and the `logs` folders, from each folder that carried it and, as its inherited copy, from the files directly in those folders; for the profile roots, from each profile root that carried it); a backup was written in each folder repaired, and one for each file repaired in its folder |
+| `0` | The grant was removed and verified (for the installation-state chain and the `logs` folders, from each folder that carried it and, as its inherited copy, from the files directly in those folders, with the desktop user's read and write entry on an app's `.logcat`; for the profile roots, from each profile root that carried it); a backup was written in each folder repaired, and one for each file repaired in its folder |
 | `10` | The last startup record does not show this grant (at `data.protected-directories.validate`, it names a folder other than `logs`, or none), or the directory it names no longer exists (for `data.installation-state-profile` or `data.desktop-private-root.validate`, there is no profile folder; for `protected_directory=logs`, no profile folder or no `logs` folder in any); nothing changed |
 | `11` | Different or unexpected permissions or ownership; refused, nothing changed |
 | `12` | A link (for the installation-state chain, the profile roots and the `logs` folders, also a file with a second hard link) or a location other than a fixed local drive; refused, nothing changed |
