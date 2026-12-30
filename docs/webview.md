@@ -804,6 +804,38 @@ it; installing the certificate in `LocalMachine\Root` makes such a filter's
 pages load. (Android's own TLS, Conscrypt, reads both stores from the desktop
 resources.)
 
+### Text services and mouse clicks in isolated apps (issue #915)
+
+In an isolated app, WebView2's browser process (a child of the app, with its
+AppContainer token and desktop) can close with `0xc0000005` on the first mouse
+click in a page. The reporters' dumps (WebView2 159) show
+`EmbeddedBrowserMainDesktopWindowTreeHostWin::RefocusTextInputClientIfNecessary`
+using `ui::TSFBridge::GetInstance()` without checking it: Chromium creates the
+bridge only when Windows' text services (TSF) start on the browser's UI thread,
+and they do not start in the isolated process. Gesher's own TSF adapter fails
+there too (`gesher-ime: TSF attach failed 0x80004005 at <step>`). Unisolated,
+the same app works. Chromium has no switch that creates the bridge without TSF;
+whether a WebView2 feature controls the unchecked call is not known.
+
+The isolated app's desktop handle lacks `DESKTOP_HOOKCONTROL`
+(`PrepareRuntimeDesktop`), and a thread-local window hook needs it. Whether
+TSF fails for that reason is not established yet. To find out, when an
+isolated app creates its first WebView2 environment, a thread of its own
+checks whether it can set a window hook and start TSF as Chromium does
+(`compat/input/text_services_check.h`) and logs the result. Nothing waits for
+that thread, so the WebView's thread is never held up by the check, and the
+line can come after the environment's own:
+
+```text
+gesher-webview: text services in this app's container: window hook denied (error 5), TSF failed at ITfThreadMgr::Activate (0x80004005); WebView2 may close on a mouse click (issue #915)
+```
+
+`probes/windows4/text_services_desktop_probe.cc` (the `windows4-probes`
+workflow) repeats the check on a thread that joins its own desktop with only
+the isolated app's access, then with `DESKTOP_HOOKCONTROL` added. Granting that
+right to isolated apps would be a security change (window hooks on the user's
+desktop) and is not made.
+
 ## Tests
 
 - **The probe** (`probes/webview/webview2_probe.cc`, built by

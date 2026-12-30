@@ -66,6 +66,15 @@ target_link_libraries(windows4_ime_tsf_probe PRIVATE user32 imm32 ole32 uuid)
 set_target_properties(windows4_ime_tsf_probe PROPERTIES EXCLUDE_FROM_ALL ON)
 add_dependencies(windows4_ime_tsf_probe windows4_tsf_service)
 
+# Issue #915: TSF under an isolated app's desktop access (docs/webview.md).
+add_executable(windows4_text_services_desktop_probe
+  ${CMAKE_SOURCE_DIR}/probes/windows4/text_services_desktop_probe.cc)
+set_property(TARGET windows4_text_services_desktop_probe PROPERTY LINK_LIBRARIES "")
+target_include_directories(windows4_text_services_desktop_probe PRIVATE ${CMAKE_SOURCE_DIR}/compat/input)
+target_compile_options(windows4_text_services_desktop_probe PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(windows4_text_services_desktop_probe PRIVATE user32 ole32 uuid)
+set_target_properties(windows4_text_services_desktop_probe PROPERTIES EXCLUDE_FROM_ALL ON)
+
 # Standalone production frame geometry/drawing checks, without a VM or renderer.
 add_executable(window_frame_test EXCLUDE_FROM_ALL
   ${CMAKE_SOURCE_DIR}/tests/native/window_frame_test.cc)

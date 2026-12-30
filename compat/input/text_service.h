@@ -6,8 +6,11 @@
 namespace gesher::input {
 class TextService {
  public:
+  // On failure, *result is the failed call's HRESULT and *step (when given)
+  // names that call, for the log (issue #915: isolated apps).
   static std::shared_ptr<TextService> Attach(HWND window, TextDocument initial,
-      TextStore::Emit emit, TextStore::Schedule schedule, HRESULT* result);
+      TextStore::Emit emit, TextStore::Schedule schedule, HRESULT* result,
+      const char** step = nullptr);
   ~TextService();
   // Restore this owner's HWND association before another editor is attached.
   // Active COM calls retain the disconnected context until their lease ends.
