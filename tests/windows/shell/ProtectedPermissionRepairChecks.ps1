@@ -1286,7 +1286,7 @@ try {
             @{ Name = 'logs-desktop-logcat-alone'; Leaf = $unisolatedLogcat; Sddl = "O:SYG:SYD:AI$logcatDesktop$logInherited"; Reason = 'comes without the inherited Explorer grant' },
             @{ Name = 'logs-desktop-explicit-fa'; Leaf = $unisolatedLogcat; Sddl = "O:SYG:SYD:AI$logInherited(A;;FA;;;$desktop)"; Reason = $notGrant },
             @{ Name = 'logs-desktop-inherited-fr'; Leaf = 'note.log'; Sddl = "O:SYG:SYD:AI$logInherited(A;ID;FR;;;$desktop)"; Reason = $notGrant },
-            @{ Name = 'logs-desktop-deny'; Leaf = 'note.log'; Sddl = "O:SYG:SYD:AI(D;;FW;;;$desktop)$logInherited$logGrant"; Reason = $notGrant },
+            @{ Name = 'logs-desktop-deny'; Leaf = 'note.log'; Sddl = "O:SYG:SYD:AI(D;;0x116;;;$desktop)$logInherited$logGrant"; Reason = $notGrant },
             @{ Name = 'logs-other-trustee'; Leaf = 'note.log'; Sddl = "O:SYG:SYD:AI$logInherited$logGrant(A;;FR;;;BU)"; Reason = 'Unrecognized trustee' },
             @{ Name = 'logs-other-trustee-kept'; Leaf = 'note.log'; Sddl = "O:SYG:SYD:AI$logInherited(A;;FR;;;BU)"; Reason = 'Unrecognized trustee' },
             @{ Name = 'logs-protected-file'; Leaf = 'note.log'; Sddl = "O:SYG:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)$logGrant"; Reason = 'protected file' },
