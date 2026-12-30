@@ -1,0 +1,33 @@
+diff --git a/libs/minikin/FontCollection.cpp b/libs/minikin/FontCollection.cpp
+index 6a299c8..edc352b 100644
+--- a/libs/minikin/FontCollection.cpp
++++ b/libs/minikin/FontCollection.cpp
+@@ -140,8 +140,16 @@ void extentFontMetrics(const HbFontUniquePtr& hbFont, const MinikinFont& font,
+     float fontSize = paint.size;
+     float scaleX = paint.scaleX;
+ 
+-    hb_font_set_ppem(hbFont.get(), fontSize * scaleX, fontSize);
+-    hb_font_set_scale(hbFont.get(), HBFloatToFixed(fontSize * scaleX), HBFloatToFixed(fontSize));
++    // Gesher: hbFont is the font's shared base font or one of its cached variation sub-fonts.
++    // Scale a sub-font of our own instead of hbFont, as LayoutPiece does: a text size of 0 set
++    // on the base font made every later query through its sub-fonts divide by a zero parent
++    // scale, which traps on x86-64. The sub-font keeps hbFont's variations and measures exactly
++    // what hbFont did at this size, a size of 0 included; hbFont keeps the units-per-em scale it
++    // was made with, so nothing divides by 0.
++    HbFontUniquePtr sizedFont(hb_font_create_sub_font(hbFont.get()));
++    hb_font_set_ppem(sizedFont.get(), fontSize * scaleX, fontSize);
++    hb_font_set_scale(sizedFont.get(), HBFloatToFixed(fontSize * scaleX),
++                      HBFloatToFixed(fontSize));
+ 
+     // In the extent table, only horizontal/vertical direction needs to be considered.
+     hb_direction_t direction = paint.verticalText ? HB_DIRECTION_TTB : HB_DIRECTION_LTR;
+@@ -158,7 +166,8 @@ void extentFontMetrics(const HbFontUniquePtr& hbFont, const MinikinFont& font,
+         hb_language_t language = localeList.getHbLanguage(i);
+         hb_script_t script = locale.getHbScript();
+ 
+-        if (hb_ot_layout_get_font_extents2(hbFont.get(), direction, script, language, &hbextent)) {
++        if (hb_ot_layout_get_font_extents2(sizedFont.get(), direction, script, language,
++                                           &hbextent)) {
+             ascent = std::min(-HBFixedToFloat(hbextent.ascender), ascent);
+             descent = std::max(-HBFixedToFloat(hbextent.descender), descent);
+         }

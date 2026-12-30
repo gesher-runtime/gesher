@@ -22,6 +22,8 @@ on:
       - 'tools/gen/bp_cc.py'
       - 'probes/graphics/**'
       - 'compat/hwui/**'
+      - 'tests/text-extent/**'
+      - 'tools/test_text_zero_scale.py'
       - 'aosp.lock'
       - 'patches/**'
       - '.github/workflows/graphics.yml'
@@ -91,6 +93,14 @@ jobs:
         with:
           name: graphics-build-log
           path: '*-build.log'
+
+      # HarfBuzz patch 0001 and minikin patch 0002 (#1000): measuring text
+      # after a text size of 0, on the fetched sources, with unpatched
+      # HarfBuzz required to trap. Last, so that a failure here skips neither
+      # the library build nor its log; it runs even when the build failed.
+      - name: Text measurement after a zero text size
+        if: ${{ !cancelled() }}
+        run: python3 tools/test_text_zero_scale.py --sanitize --negative-control
 
   # The probes alone, when this workflow runs on its own; ci.yml's test jobs
   # run them with everything else (tests/windows/tracks/30-graphics.ps1).
