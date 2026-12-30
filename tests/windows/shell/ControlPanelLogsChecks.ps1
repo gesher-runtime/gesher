@@ -39,7 +39,8 @@ function Assert-FilteredCollectionReport([string] $ZipPath, [string[]] $Expected
         '^Protected collection: not run$',
         '^Protected collection exit code: -?\d+$',
         '^Protected report: (present|missing)$',
-        '^Text files included: \d+$', '^Files omitted by format/report policy: \d+$', '^Files omitted after filtering failure: \d+$')
+        '^Text files included: \d+$', '^Files omitted by format/report policy: \d+$', '^Files omitted after filtering failure: \d+$',
+        '^Files cut short at an unclear value: \d+$')
     foreach ($line in $lines) {
         if (-not @($allowed | Where-Object { $line -cmatch $_ }).Count) { throw "Filtered collection report has an unlisted line: $line" }
     }
@@ -248,7 +249,8 @@ LSID=g.SAFE_MARKER
                 try { $combined += $reader.ReadToEnd() } finally { $reader.Dispose() }
             }
         } finally { $archive.Dispose() }
-        Assert-FilteredCollectionReport $filteredZip @('Collection complete: True', 'Protected collection: not run', 'Files omitted after filtering failure: 3')
+        Assert-FilteredCollectionReport $filteredZip @('Collection complete: True', 'Protected collection: not run', 'Files omitted after filtering failure: 3',
+            'Files cut short at an unclear value: 0')
         foreach ($private in @(@('SAFE_MARKER','fSAFEMARKER','APA91b','U0FGRV9NQVJLRVI=','person@example.test','972-50-123-4567','192.0.2.42','fe80::42','12:34:56:78:9a:bc','S-1-12-1-', $profile, $runtime) + $encodedPrivate)) {
             if ($combined.Contains($private)) { throw "Private fixture survived filtering: $private" }
         }
@@ -256,8 +258,10 @@ LSID=g.SAFE_MARKER
             if (-not $combined.Contains($technical)) { throw "Useful diagnostics lost: $technical" }
         }
         if ([IO.File]::ReadAllText($personal) -cne $fixture) { throw 'Filtering changed source bytes' }
-        # Every ambiguous physical multiline credential omits its whole copy.
+        # Every ambiguous physical multiline credential cuts its copy short:
+        # nothing of the value, and nothing after it, is kept (issue #986).
         . (Join-Path $package 'gesher-diagnostics-filter.ps1')
+        $cutMarker = '[rest of file removed by the diagnostics filter]'
         $cases = @(
             "Authorization: Bearer`n  SAFE_MARKER",
             "Authorization: Basic`n SAFE_MARKER",
@@ -299,8 +303,86 @@ LSID=g.SAFE_MARKER
             [IO.File]::WriteAllText((Join-Path $caseSource ('case-{0}.log' -f $caseNumber)), $case)
         }
         $caseTarget = Join-Path $scratch 'case-filtered'
-        if (Write-FilteredDiagnostics $caseSource $caseTarget $true) { throw 'Ambiguous physical continuations accepted' }
-        if (@(Get-ChildItem -LiteralPath $caseTarget).Count -ne 1) { throw 'Ambiguous file contents leaked' }
+        if (Write-FilteredDiagnostics $caseSource $caseTarget $true) { throw 'Ambiguous physical continuations reported a complete export' }
+        if (@(Get-ChildItem -LiteralPath $caseTarget -Filter 'log-*.txt').Count -ne $cases.Count) { throw 'A file cut short was omitted' }
+        foreach ($cut in Get-ChildItem -LiteralPath $caseTarget -Filter 'log-*.txt') {
+            $cutText = [IO.File]::ReadAllText($cut.FullName)
+            if ($cutText.Contains('SAFE_MARKER') -or -not $cutText.EndsWith($cutMarker + [Environment]::NewLine)) { throw "Ambiguous file contents leaked: $cutText" }
+        }
+        $caseReport = [IO.File]::ReadAllLines((Join-Path $caseTarget 'collection.txt'))
+        if ($caseReport -cnotcontains "Files cut short at an unclear value: $($cases.Count)" -or $caseReport -cnotcontains 'Files omitted after filtering failure: 0' -or
+            $caseReport -cnotcontains "Text files included: $($cases.Count)") { throw 'Files cut short were miscounted' }
+        # A file is cut at the first record that may hold part of an unclear
+        # value. The records before it are kept, filtered as usual, and one
+        # marker line replaces the rest, also when a value seems to close.
+        # The value may start before the record that makes it unclear: an
+        # element left open in other text whose end tag comes later, a
+        # value whose opening quote or key is on an earlier record, and an
+        # element that the previous XML record left open.
+        $head = @('I App: started', 'I Net: password=SAFE_MARKER ok', 'I Net: mail SAFE_MARKER@example.test')
+        $headFiltered = @('I App: started', 'I Net: <filtered>', 'I Net: mail <filtered>')
+        $cutCases = [ordered]@{
+            'quote-earlier' = @(@('D Auth: password: "SAFE_MARKER', 'SAFE_MARKER"', 'I App: after the value'), @())
+            'key-then-value' = @(@('password:', 'SAFE_MARKER', 'I App: after the value'), @())
+            'bearer-then-token' = @(@('Authorization: Bearer', 'SAFE_MARKER', 'I App: after'), @())
+            'folded' = @(@('password: SAFE_MARKER', '  SAFE_MARKER', 'I App: after'), @('<filtered>'))
+            'list-item' = @(@('api_keys:', '- SAFE_MARKER', 'I App: after'), @('api_keys:'))
+            'element-then-text' = @(@('<settings><Password>', 'SAFE_MARKER', '</Password></settings>', 'I App: after'), @())
+            'element-and-text' = @(@('<Token>SAFE_MARKER', 'SAFE_MARKER</Token>', 'I App: after'), @())
+            'closing-tag-later' = @(@('E Config: unexpected element <Token>', 'SAFE_MARKER', 'SAFE_MARKER</Token>', 'I App: after'), @())
+            'closing-tag-encoded' = @(@('E Config: unexpected element <Token>', 'SAFE_MARKER', 'x%3C%2FToken%3E', 'I App: after'), @())
+            'closing-tag-after-cut' = @(@('usage: --token <Token>', 'SAFE_MARKER', 'password:', 'SAFE_MARKER</Token>'), @())
+            'closing-tag-encoded-after-cut' = @(@('usage: --token <Token>', 'SAFE_MARKER', 'password:', 'x%3C%2FToken%3E'), @())
+            'closing-tag-on-cut-line' = @(@('usage: --token <Token>', 'SAFE_MARKER', 'password: v', '  SAFE_MARKER</Token>'), @())
+            'first-open-element' = @(@('usage: --token <Token>', 'SAFE_MARKER', 'usage: --password <Password>', 'SAFE_MARKER', '</Password>'), @())
+            'closing-tag-far' = @((@('usage: --token <Token>', 'SAFE_MARKER', 'password: "x" (primary)') + @('I App: filler') * 20 + @('x</Password>')), @())
+            'open-element-unclosed' = @(@('usage: --token <token>', 'I App: kept', 'password:', 'SAFE_MARKER', '<Token>x</Token>'), @('usage: <filtered>', 'I App: kept'))
+            'okhttp' = @(@('D/OkHttp: {', 'D/OkHttp:   "password":', 'D/OkHttp:     "SAFE_MARKER', 'D/OkHttp: SAFE_MARKER"', 'D/OkHttp: }'), @('D/OkHttp: {'))
+            'okhttp-threadtime' = @(@('12-30 10:00:00.123  1234  5678 D OkHttp  : {', '12-30 10:00:00.124  1234  5678 D OkHttp  :   "password":',
+                '12-30 10:00:00.125  1234  5678 D OkHttp  :     "SAFE_MARKER', '12-30 10:00:00.126  1234  5678 D OkHttp  : SAFE_MARKER"'),
+                @('12-30 10:00:00.123  <filtered> D OkHttp  : {'))
+            'okhttp-element' = @(@('D/OkHttp: <creds>', 'D/OkHttp: <Password>', 'D/OkHttp: SAFE_MARKER', 'D/OkHttp: </Password>'), @('D/OkHttp: <creds>'))
+            'private-key' = @(@('key: -----BEGIN PRIVATE KEY-----', 'SAFE_MARKER', '-----END PRIVATE KEY-----', 'password: "SAFE_MARKER', 'SAFE_MARKER"'),
+                @('key: <filtered>', '<filtered>', '<filtered>'))
+            'decoded-newline' = @(@('I App: note a%0Ab', 'password: "SAFE_MARKER', 'SAFE_MARKER"'), @('I App: note a', 'b'))
+        }
+        $cutSource = Join-Path $scratch 'cut'
+        [void][IO.Directory]::CreateDirectory($cutSource)
+        $cutNames = @($cutCases.Keys)
+        for ($i = 0; $i -lt $cutNames.Count; ++$i) {
+            [IO.File]::WriteAllText((Join-Path $cutSource ('{0:D2}-{1}.log' -f $i, $cutNames[$i])), ((@($head) + $cutCases[$cutNames[$i]][0]) -join "`n") + "`n")
+        }
+        # The same records, CRLF-terminated and without a final line end.
+        [IO.File]::WriteAllText((Join-Path $cutSource 'zz-crlf.log'), ((@($head) + @('password:', 'SAFE_MARKER')) -join "`r`n"))
+        $cutTarget = Join-Path $scratch 'cut-filtered'
+        if (Write-FilteredDiagnostics $cutSource $cutTarget $true) { throw 'A file cut short reported a complete export' }
+        for ($i = 0; $i -lt $cutNames.Count; ++$i) {
+            $actual = [IO.File]::ReadAllLines((Join-Path $cutTarget ('log-{0:D4}.txt' -f ($i + 1)))) -join '|'
+            $expected = (@($headFiltered) + @($cutCases[$cutNames[$i]][1]) + @($cutMarker)) -join '|'
+            if ($actual -cne $expected) { throw "File cut changed ($($cutNames[$i])): $actual" }
+        }
+        $crlf = [IO.File]::ReadAllText((Join-Path $cutTarget ('log-{0:D4}.txt' -f ($cutNames.Count + 1))))
+        # A filtered field takes its record's CR with it, as before.
+        $crlfExpected = @("I App: started`r", 'I Net: <filtered>', "I Net: mail <filtered>`r", $cutMarker)
+        if ($crlf -cne (($crlfExpected -join [Environment]::NewLine) + [Environment]::NewLine)) { throw "CRLF file cut changed: $crlf" }
+        $cutReport = [IO.File]::ReadAllLines((Join-Path $cutTarget 'collection.txt'))
+        if ($cutReport -cnotcontains "Files cut short at an unclear value: $($cutNames.Count + 1)" -or $cutReport -cnotcontains 'Files omitted after filtering failure: 0') { throw 'Files cut short were miscounted' }
+        # Text that cannot be read as log text omits the whole file, also
+        # when it comes after an unclear value or before one.
+        $wholeSource = Join-Path $scratch 'whole'
+        [void][IO.Directory]::CreateDirectory($wholeSource)
+        $utf8NoBom = [Text.UTF8Encoding]::new($false)
+        [IO.File]::WriteAllBytes((Join-Path $wholeSource 'a-invalid-after.log'), [byte[]]($utf8NoBom.GetBytes("I App: started`npassword:`nSAFE_MARKER ") + @(255, 254, 10)))
+        [IO.File]::WriteAllBytes((Join-Path $wholeSource 'b-invalid-before.log'), [byte[]]($utf8NoBom.GetBytes('I App: SAFE_MARKER ') + @(255, 10) + $utf8NoBom.GetBytes("password:`n")))
+        [IO.File]::WriteAllText((Join-Path $wholeSource 'c-nul-after.log'), "I App: started`npassword:`nSAFE_MARKER`0`n")
+        [IO.File]::WriteAllText((Join-Path $wholeSource 'd-long-after.log'), "I App: started`npassword:`n" + ('x' * 65537) + "`n")
+        [IO.File]::WriteAllText((Join-Path $wholeSource 'e-control-before.log'), "I App: SAFE_MARKER`a`npassword:`n")
+        $wholeTarget = Join-Path $scratch 'whole-filtered'
+        if (Write-FilteredDiagnostics $wholeSource $wholeTarget $true) { throw 'Unreadable text reported a complete export' }
+        if (@(Get-ChildItem -LiteralPath $wholeTarget -Filter 'log-*.txt').Count) { throw 'Unreadable text was cut short instead of omitted' }
+        $wholeReport = [IO.File]::ReadAllLines((Join-Path $wholeTarget 'collection.txt'))
+        if ($wholeReport -cnotcontains 'Files omitted after filtering failure: 5' -or $wholeReport -cnotcontains 'Files cut short at an unclear value: 0' -or
+            $wholeReport -cnotcontains 'Text files included: 0') { throw 'Unreadable text was miscounted' }
         # Cookies, tokens and credentials of any service, by field, header,
         # query parameter or format. Each case pins what survives.
         $encodedGitHub = [Convert]::ToBase64String($utf8.GetBytes('id ghp_SAFE_MARKER1'))
@@ -522,11 +604,13 @@ LSID=g.SAFE_MARKER
         $linearTarget = Join-Path $scratch 'linear-filtered'
         if (-not (Write-FilteredDiagnostics $linearSource $linearTarget $true)) { throw 'Long separator whitespace omitted the file' }
         if (([IO.File]::ReadAllLines((Join-Path $linearTarget 'log-0001.txt')) -join '|') -cne ('tokens' + $spaces + ':|next')) { throw 'Long separator whitespace changed the file' }
-        # A value that may continue on an indented record still omits the file.
+        # A value that may continue on an indented record still cuts the file
+        # from its record on.
         $openSource = Join-Path $scratch 'open-element'
         [void][IO.Directory]::CreateDirectory($openSource)
         [IO.File]::WriteAllText((Join-Path $openSource 'open.log'), "<string name=`"auth_token`">`n    SAFE_MARKER`n</string>")
         if (Write-FilteredDiagnostics $openSource (Join-Path $scratch 'open-filtered') $true) { throw 'Open credential element accepted' }
+        if ([IO.File]::ReadAllText((Join-Path $scratch 'open-filtered/log-0001.txt')) -cne ($cutMarker + [Environment]::NewLine)) { throw 'Open credential element kept' }
         # Continued curl commands, placeholders, personal fields before list
         # items and logcat tags keep their file; only the values go.
         $keptSource = Join-Path $scratch 'kept'
@@ -663,4 +747,4 @@ LSID=g.SAFE_MARKER
     } finally { $env:USERNAME = $beforeUser }
 
 } finally { Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue }
-Write-Host 'PASS: full and default filtered ZIPs, credential/privacy patterns, multiline and binary omission, preserved diagnostics, fail-closed export and unchanged source logs'
+Write-Host 'PASS: full and default filtered ZIPs, credential/privacy patterns, multiline cuts and binary omission, preserved diagnostics, fail-closed export and unchanged source logs'

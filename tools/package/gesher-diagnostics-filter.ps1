@@ -268,6 +268,31 @@ public static class GesherDiagnosticsFilter {
         // A credential element was left open in other text: a later record
         // that closes one without opening it continues its value.
         public bool XmlWatch;
+        // Output positions: where the record being read starts, where the
+        // records that left an element open start (the first one, for
+        // XmlWatch), and where the first record starts that an unclear value
+        // in the record being read may reach back to.
+        public long Start, XmlCloseFrom, XmlWatchFrom, From;
+    }
+    // The line that replaces the rest of a file from an unclear value on.
+    public const string CutMarker = "[rest of file removed by the diagnostics filter]";
+    // A credential or personal value whose end cannot be told. From is the
+    // output position of the first record that may hold part of it: the
+    // record being read, or an earlier record that left a credential element
+    // open, which this value may continue.
+    sealed class UnclearValue : Exception {
+        public readonly long From;
+        public UnclearValue(long from) : base("Unclear sensitive value") { From = from; }
+    }
+    static UnclearValue Unclear(Continuation open) {
+        return new UnclearValue(open.From);
+    }
+    // Whether a decoded record ends a credential element without starting it.
+    static bool EndsElement(string line) {
+        Match end = XmlEndTag.Match(line);
+        if (!end.Success) return false;
+        Match start = XmlStartTag.Match(line);
+        return !start.Success || start.Index > end.Index;
     }
     // Which next records may continue the last credential value of a record.
     const int NotContinued = 0, IndentedContinues = 1, ListContinues = 2;
@@ -319,15 +344,11 @@ public static class GesherDiagnosticsFilter {
         bool closes = open.XmlClose;
         open.XmlClose = false;
         if (closes && !line.TrimStart().StartsWith("</", StringComparison.Ordinal))
-            throw new InvalidDataException("Multiline sensitive element");
-        if (open.XmlWatch && !closes) {
-            Match end = XmlEndTag.Match(line);
-            if (end.Success) {
-                Match start = XmlStartTag.Match(line);
-                if (!start.Success || start.Index > end.Index)
-                    throw new InvalidDataException("Multiline sensitive element");
-            }
-        }
+            throw Unclear(open);
+        // The records after the first such element, up to this one, were
+        // its value.
+        if (open.XmlWatch && !closes && EndsElement(line))
+            throw new UnclearValue(Math.Min(open.From, open.XmlWatchFrom));
         // When a key block stays open, the rest of this record and the next
         // records, whatever their indentation, belong to it.
         line = RedactPrivateKeys(line, open);
@@ -338,13 +359,18 @@ public static class GesherDiagnosticsFilter {
         open.Encoded = !open.PrivateKey && EndsWrappedEncoding(line);
         if (continuation) line = EncodedTail.Replace(line, "<filtered>", 1);
         if (BareScheme.IsMatch(line))
-            throw new InvalidDataException("Sensitive multiline content");
+            throw Unclear(open);
         // The value of an open credential element or entry may continue on the
         // next records, indented or not.
         if (XmlOpen.IsMatch(line))
-            throw new InvalidDataException("Multiline sensitive element");
-        if (XmlOpenRecord.IsMatch(line)) open.XmlClose = true;
-        else if (XmlOpenText.IsMatch(line)) open.XmlWatch = true;
+            throw Unclear(open);
+        if (XmlOpenRecord.IsMatch(line)) {
+            open.XmlClose = true;
+            open.XmlCloseFrom = open.Start;
+        } else if (XmlOpenText.IsMatch(line)) {
+            if (!open.XmlWatch) open.XmlWatchFrom = open.Start;
+            open.XmlWatch = true;
+        }
         // A command continued after a trailing \, ` or ^ stays a curl
         // command on the next record.
         bool curl = open.Curl || CurlCommand.IsMatch(line);
@@ -352,19 +378,19 @@ public static class GesherDiagnosticsFilter {
         Match firstField = NextField((curl ? CurlFields : Fields).Match(line), line);
         bool labeled = firstField.Success && !open.PrivateKey;
         if (labeled && escapedQuotes)
-            throw new InvalidDataException("Ambiguous escaped credential field");
+            throw Unclear(open);
         // Whether the last credential value of this record may continue on
         // the next record.
         continues = NotContinued;
         for (Match sensitive = firstField; labeled && sensitive.Success; sensitive = NextField(sensitive.NextMatch(), line)) {
             string value = line.Substring(sensitive.Index + sensitive.Length).Trim();
             // A physical continuation could otherwise be exported as a new,
-            // unlabeled line. Omit the file when the boundary is ambiguous.
+            // unlabeled line. Cut the file when the boundary is ambiguous.
             if (value.Length == 0 || value.EndsWith("\\") || (curl && (value.EndsWith("`") || value.EndsWith("^"))) ||
                 ((value[0] == '\"' || value[0] == '\'') && value.IndexOf(value[0], 1) < 0) ||
                 (value[0] == '[' && value.IndexOf(']') < 0) ||
                 (value[0] == '{' && value.IndexOf('}') < 0))
-                throw new InvalidDataException("Multiline sensitive field");
+                throw Unclear(open);
             if (value[0] == '\"' || value[0] == '\'') {
                 int closing = value.IndexOf(value[0], 1);
                 string tail = value.Substring(closing + 1).TrimStart();
@@ -376,7 +402,7 @@ public static class GesherDiagnosticsFilter {
                 if (tail.Length != 0 && tail[0] != ',' && tail[0] != '}' && tail[0] != ']' && tail[0] != '>' &&
                     !tail.StartsWith("/>", StringComparison.Ordinal) && !XmlAttribute.IsMatch(value, closing + 1) &&
                     !(argument && Char.IsWhiteSpace(value[closing + 1])))
-                    throw new InvalidDataException("Ambiguous quoted field");
+                    throw Unclear(open);
                 // A quoted value whose JSON member or XML element closes on
                 // this record cannot continue on the next one, so indented
                 // JSON and Android preferences files stay.
@@ -451,31 +477,85 @@ public static class GesherDiagnosticsFilter {
         return text.Length == 0 || Char.IsWhiteSpace(text[0]) ||
                (continues == ListContinues && text[0] == '-' && (text.Length == 1 || Char.IsWhiteSpace(text[1])));
     }
-    public static void File(string source, string destination, string[] identities) {
+    // Writes records as StreamWriter.WriteLine does, counting the bytes
+    // written, so that the file can be cut back to where a record starts.
+    sealed class Output {
+        readonly Stream stream;
+        readonly Encoding encoding = new UTF8Encoding(false);
+        public long Length;
+        public Output(Stream stream) {
+            this.stream = stream;
+        }
+        public void WriteLine(string text) {
+            byte[] bytes = encoding.GetBytes(text + Environment.NewLine);
+            stream.Write(bytes, 0, bytes.Length);
+            Length += bytes.Length;
+        }
+        public void CutAt(long position) {
+            stream.SetLength(position);
+            stream.Position = position;
+            Length = position;
+        }
+    }
+    // Filters one record. At a value whose end cannot be told, replaces the
+    // rest of the file, from the first record that may hold part of the
+    // value, with CutMarker, and returns where the cut starts; otherwise
+    // returns -1.
+    static long Record(string text, Regex[] identities, ref int sensitivePreviousLine, Continuation open, Output output) {
+        open.Start = output.Length;
+        // The previous XML record may have left open the element whose value
+        // this record holds.
+        open.From = open.XmlClose ? Math.Min(open.Start, open.XmlCloseFrom) : open.Start;
+        try {
+            if (Continues(text, sensitivePreviousLine)) throw Unclear(open);
+            output.WriteLine(RedactRecord(text, identities, out sensitivePreviousLine, open));
+            return -1;
+        } catch (UnclearValue unclear) {
+            output.CutAt(unclear.From);
+            output.WriteLine(CutMarker);
+            return unclear.From;
+        }
+    }
+    // Returns whether the file was cut. Text that cannot be read as log text
+    // (not UTF-8, a control character, a line of 64 Ki characters or more)
+    // and a rule timeout still throw, also after a cut, so that the whole
+    // file is omitted.
+    public static bool File(string source, string destination, string[] identities) {
         using (var input = new StreamReader(source, new UTF8Encoding(false, true), false))
-        using (var output = new StreamWriter(destination, false, new UTF8Encoding(false))) {
+        using (var stream = new FileStream(destination, FileMode.Create, FileAccess.Write, FileShare.None, 65536)) {
+            var output = new Output(stream);
             var line = new StringBuilder();
             Regex[] identityRules = IdentityRules(identities);
             int sensitivePreviousLine = NotContinued;
             var open = new Continuation();
+            long cut = -1, watch = -1;
             int c;
-            while ((c = input.Read()) != -1) {
-                if (c == '\n') {
+            while (true) {
+                c = input.Read();
+                if (c == '\n' || (c == -1 && line.Length != 0)) {
                     string text = line.ToString();
-                    if (Continues(text, sensitivePreviousLine))
-                        throw new InvalidDataException("Folded sensitive field");
-                    output.WriteLine(RedactRecord(text, identityRules, out sensitivePreviousLine, open));
                     line.Length = 0;
-                } else {
+                    if (cut < 0) {
+                        cut = Record(text, identityRules, ref sensitivePreviousLine, open, output);
+                        // An element left open in other text before the cut
+                        // holds the records after it as its value if the cut
+                        // record or a later one ends it, as when no cut is made.
+                        if (cut >= 0 && open.XmlWatch && open.XmlWatchFrom < cut) watch = open.XmlWatchFrom;
+                    }
+                    if (watch >= 0) {
+                        bool escapedQuotes;
+                        if (EndsElement(Normalize(text, out escapedQuotes))) {
+                            output.CutAt(watch);
+                            output.WriteLine(CutMarker);
+                            watch = -1;
+                        }
+                    }
+                } else if (c != -1) {
                     if ((c < 32 && c != '\r' && c != '\t') || c == 127 || line.Length >= 65536)
                         throw new InvalidDataException("Unsupported log text");
                     line.Append((char)c);
                 }
-            }
-            if (line.Length != 0) {
-                if (Continues(line.ToString(), sensitivePreviousLine))
-                    throw new InvalidDataException("Folded sensitive field");
-                output.WriteLine(RedactRecord(line.ToString(), identityRules, out sensitivePreviousLine, open));
+                if (c == -1) return cut >= 0;
             }
         }
     }
@@ -488,6 +568,7 @@ public static class GesherDiagnosticsFilter {
     $count = 0
     $omitted = 0
     $failed = 0
+    $cut = 0
     foreach ($file in Get-ChildItem -LiteralPath $Source -Recurse -File -Force | Sort-Object FullName) {
         # Rebuild collection reports: they can contain arbitrary filenames and
         # exception messages. Raw logcat and unknown/binary formats stay local.
@@ -496,7 +577,8 @@ public static class GesherDiagnosticsFilter {
         $count++
         # No source filename or directory becomes a ZIP entry name.
         $target = Join-Path $Destination ('log-{0:D4}.txt' -f $count)
-        try { [GesherDiagnosticsFilter]::File($file.FullName, $target, $identities) }
+        # A file cut at an unclear value keeps its lines before that value.
+        try { if ([GesherDiagnosticsFilter]::File($file.FullName, $target, $identities)) { $cut++ } }
         catch {
             if ([IO.File]::Exists($target)) { Remove-Item -LiteralPath $target -Force -ErrorAction Stop }
             $failed++
@@ -520,7 +602,8 @@ public static class GesherDiagnosticsFilter {
         $summary += "Protected report: $ProtectedReport"
     }
     $summary += @("Text files included: $($count - $failed)", "Files omitted by format/report policy: $omitted",
-        "Files omitted after filtering failure: $failed")
+        "Files omitted after filtering failure: $failed", "Files cut short at an unclear value: $cut")
     [IO.File]::WriteAllLines((Join-Path $Destination 'collection.txt'), [string[]]$summary, [Text.UTF8Encoding]::new($false))
-    return $failed -eq 0
+    # A cut file is partial too.
+    return $failed -eq 0 -and $cut -eq 0
 }
