@@ -248,7 +248,8 @@ void RecordStartup(const std::wstring& directory, const char* stage, DWORD statu
                    const StartupExits& exits = {},
                    std::string_view runtime_acl_detail = {}, const char* runtime_acl_phase = nullptr,
                    LifecycleLog log = LifecycleLog::kStartup,
-                   const char* private_directory_reason = nullptr) noexcept {
+                   const char* private_directory_reason = nullptr,
+                   const char* protected_directory = nullptr) noexcept {
   struct PreserveError {
     DWORD value = GetLastError();
     ~PreserveError() { SetLastError(value); }
@@ -290,11 +291,16 @@ void RecordStartup(const std::wstring& directory, const char* stage, DWORD statu
     const std::string exit_fields = StartupExitFields(exits);
     char record[1024]{};
     const int length = std::snprintf(record, sizeof(record),
-        "Gesher protected startup: stage=%s win32=%lu profile_cleanup_win32=%lu privilege_restore_win32=%lu portable_commit_win32=%lu launch_stage=%s%s%s%s%.*s%s%s\r\n",
+        "Gesher protected startup: stage=%s win32=%lu profile_cleanup_win32=%lu privilege_restore_win32=%lu portable_commit_win32=%lu launch_stage=%s%s%s%s%.*s%s%s%s%s\r\n",
         stage, static_cast<unsigned long>(status), static_cast<unsigned long>(cleanup.profile_error.load()),
         static_cast<unsigned long>(cleanup.privilege_restore_error), static_cast<unsigned long>(cleanup.portable_commit_error.load()), launch_stage, exit_fields.c_str(),
         runtime_acl_phase ? " runtime_acl_phase=" : "", runtime_acl_phase ? runtime_acl_phase : "",
         static_cast<int>(runtime_acl_detail.size()), runtime_acl_detail.empty() ? "" : runtime_acl_detail.data(),
+        // A fixed ProtectedDirectories token: which of the folders that
+        // PrepareData's data.protected-directories.* loop checks failed,
+        // never its path. Before the reason, which stays the last field
+        // (gesher-repair-protected-permissions.ps1 reads it there).
+        protected_directory ? " protected_directory=" : "", protected_directory ? protected_directory : "",
         // A fixed PrivateDirectoryReasonCode literal: no path, SID or name.
         private_directory_reason ? " private_directory_reason=" : "",
         private_directory_reason ? private_directory_reason : "");
@@ -639,6 +645,12 @@ class Session {
   const char* private_directory_reason() const {
     return private_directory_stage_ && private_directory_stage_ == startup_stage_ ? private_directory_reason_ : nullptr;
   }
+  // Static token naming the folder of PrepareData's data.protected-directories
+  // loop (data, stage, logs, ...; never a path), only while one of that loop's
+  // stages is still the reported stage.
+  const char* protected_directory() const {
+    return protected_directory_stage_ && protected_directory_stage_ == startup_stage_ ? protected_directory_ : nullptr;
+  }
   PortableUnlockPrompt portable_prompt() const { return portable_prompt_.load(); }
   const char* runtime_acl_phase() const { return runtime_acl_phase_; }
   void TakeRuntimeAclDetail(std::string* detail) { detail->swap(runtime_acl_detail_); }
@@ -772,6 +784,8 @@ class Session {
   const char* startup_stage_ = "runtime.begin";
   const char* private_directory_stage_ = nullptr;
   const char* private_directory_reason_ = nullptr;
+  const char* protected_directory_stage_ = nullptr;
+  const char* protected_directory_ = nullptr;
   std::string runtime_acl_detail_;
   const char* runtime_acl_phase_ = nullptr;
   const char* launch_stage_ = "none";
@@ -1129,19 +1143,27 @@ DWORD Session::PrepareData(HANDLE desktop, const std::wstring& executable) {
     if (status == ERROR_SUCCESS && !portable_) status = MigrateDesktopData(desktop);
     if (status != ERROR_SUCCESS) return status;
   }
-  for (const auto& path : {data_, stage_, root_ + L"\\logs", root_ + L"\\tmp",
-                          data_ + L"\\media", data_ + L"\\media\\0",
-                          data_ + L"\\data", data_ + L"\\user_de", data_ + L"\\user_de\\0"}) {
-    startup_stage_ = "data.protected-directories.adopt";
+  // Each folder with the fixed token its startup record names it by
+  // (protected_directory=<token>): never its path. The repair helper acts on
+  // logs alone (gesher-repair-protected-permissions.ps1, ProtectedLogs).
+  const struct { std::wstring path; const char* token; } protected_directories[] = {
+      {data_, "data"}, {stage_, "stage"}, {root_ + L"\\logs", "logs"}, {root_ + L"\\tmp", "tmp"},
+      {data_ + L"\\media", "media"}, {data_ + L"\\media\\0", "media-0"},
+      {data_ + L"\\data", "data-data"}, {data_ + L"\\user_de", "user_de"}, {data_ + L"\\user_de\\0", "user_de-0"}};
+  for (const auto& directory : protected_directories) {
+    const std::wstring& path = directory.path;
+    protected_directory_ = directory.token;
+    startup_stage_ = protected_directory_stage_ = "data.protected-directories.adopt";
     status = AdoptRuntimeDirectory(path, identity_->sid());
     if (status != ERROR_SUCCESS) return status;
-    startup_stage_ = "data.protected-directories.validate";
+    startup_stage_ = protected_directory_stage_ = "data.protected-directories.validate";
     status = ValidatePrivateDirectory(path, identity_->sid(), true, desktop_user);
     if (status != ERROR_SUCCESS) return status;
-    startup_stage_ = "data.protected-directories.grant";
+    startup_stage_ = protected_directory_stage_ = "data.protected-directories.grant";
     status = container::Grant(path, identity_->sid(), FILE_ALL_ACCESS, true);
     if (status != ERROR_SUCCESS) return status;
   }
+  protected_directory_stage_ = protected_directory_ = nullptr;
   // How the transport directory was prepared, in logs\abstract-transport.log:
   // its first refusal's stage, status and reason (or .ready), then
   // ready/recreated/unavailable and, if unavailable, the step that failed.
@@ -4221,6 +4243,7 @@ DWORD RunProtectedAndroid(const std::wstring& directory, const std::wstring& exe
   std::string runtime_acl_detail;
   const char* runtime_acl_phase = nullptr;
   const char* private_directory_reason = nullptr;
+  const char* protected_directory = nullptr;
   DWORD status = ERROR_SUCCESS;
   try {
     std::unique_ptr<HostDisk> selected;
@@ -4234,6 +4257,7 @@ DWORD RunProtectedAndroid(const std::wstring& directory, const std::wstring& exe
       session.TakeRuntimeAclDetail(&runtime_acl_detail);
       runtime_acl_phase = session.runtime_acl_phase();
       private_directory_reason = session.private_directory_reason();
+      protected_directory = session.protected_directory();
     }  // Guest teardown and profile unload finish before reporting the status.
   } catch (const std::bad_alloc&) {
     stage = "runtime.allocation-failure";
@@ -4245,7 +4269,7 @@ DWORD RunProtectedAndroid(const std::wstring& directory, const std::wstring& exe
   if (status != ERROR_SUCCESS || cleanup.profile_error.load() != ERROR_SUCCESS ||
       cleanup.privilege_restore_error != ERROR_SUCCESS) {
     RecordStartup(directory, stage, status, cleanup, launch_stage, exits, runtime_acl_detail, runtime_acl_phase,
-                  LifecycleLog::kStartup, private_directory_reason);
+                  LifecycleLog::kStartup, private_directory_reason, protected_directory);
   }
   if (status != ERROR_SUCCESS) return status;
   const DWORD profile_error = cleanup.profile_error.load();
@@ -4283,7 +4307,7 @@ class DesktopRealm final : public PrivateDesktopRealm {
         // log caller arguments, profile names, paths or private account values.
         RecordStartup(directory_, session_->startup_stage(), result, cleanup_,
             session_->launch_stage(), session_->startup_exits(), {}, nullptr, LifecycleLog::kStartup,
-            session_->private_directory_reason());
+            session_->private_directory_reason(), session_->protected_directory());
       }
       SetEvent(stop_.get());
       status_.store(result);
@@ -4327,10 +4351,11 @@ class DesktopRealm final : public PrivateDesktopRealm {
     const char* failed_launch = session_->launch_stage();
     const auto exits = session_->startup_exits();
     const char* failed_reason = session_->private_directory_reason();  // Static literal.
+    const char* failed_directory = session_->protected_directory();  // Static literal.
     session_.reset(); // Stops and joins the complete private process tree before unloading its profile.
     const DWORD status = status_.load();
     if (status != ERROR_SUCCESS) RecordStartup(directory_, failed_stage, status, cleanup_, failed_launch, exits,
-                                               {}, nullptr, LifecycleLog::kStartup, failed_reason);
+                                               {}, nullptr, LifecycleLog::kStartup, failed_reason, failed_directory);
     else if (cleanup_.profile_error.load() == ERROR_SUCCESS && cleanup_.privilege_restore_error != ERROR_SUCCESS)
       RecordStartup(directory_, "desktop.stop-privilege-restore", cleanup_.privilege_restore_error, cleanup_);
     return status != ERROR_SUCCESS ? status : cleanup_.portable_commit_error.load() != ERROR_SUCCESS ? cleanup_.portable_commit_error.load() : cleanup_.profile_error.load() != ERROR_SUCCESS ?
