@@ -54,6 +54,7 @@ def main() -> None:
             name = {'settings': 'server/SettingsStore', 'standin': 'server/StandIn',
                     'native': 'app/NativeLibs'}[component]
             source = read('app/java/com/gesher/' + name + '.java')
+            repair = False
             print(component + ' production SHA256 ' + hashlib.sha256(source.encode()).hexdigest(), flush=True)
             if component == 'settings':
                 for kind in ['Input', 'Output']:
@@ -80,8 +81,11 @@ def main() -> None:
                 main_classes = ['gesher.services.StandInDispatchTest', 'gesher.performance.StandInAllocationsHost']
             else:
                 # Preserve java.util.zip.ZipFile for types; instrument only its constructor.
+                # ABI selection and extraction open archives; the installed-library repair
+                # (sealInstalled) adds a third site. Older --source-ref sources have two.
+                repair = 'sealInstalled(' in source
                 needle = 'import java.util.zip.ZipFile;'
-                if source.count(needle) != 1 or source.count('new ZipFile(') != 2:
+                if source.count(needle) != 1 or source.count('new ZipFile(') != (3 if repair else 2):
                     raise ValueError('ZIP construction boundaries changed')
                 source = source.replace(needle, needle + '\nimport gesher.performance.CountingZipFile;')
                 source = source.replace('new ZipFile(', 'new CountingZipFile(')
@@ -96,6 +100,8 @@ def main() -> None:
                     command.append('--host')
                 if main_class == 'com.gesher.server.SettingsStoreHost' and args.settings_benchmark:
                     command.append('--benchmark-only')
+                if main_class == 'gesher.performance.NativeLibraryScanHost' and repair:
+                    command.append('--require-repair')
                 subprocess.run(command, check=True, timeout=60)
 
 

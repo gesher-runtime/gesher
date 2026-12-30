@@ -125,6 +125,10 @@ public final class MicrogAddonNativeLibsTest {
                     "Extracted libconscrypt.so must match x86_64 entry");
             check(Arrays.equals(x64Cronet, Files.readAllBytes(expectedX64Dir.resolve("libcronet.so"))),
                     "Extracted libcronet.so must match x86_64 entry");
+            // Published read-only, as the addon APK is: a DexClassLoader refuses writable code.
+            check(!expectedX64Dir.resolve("libconscrypt.so").toFile().canWrite()
+                    && !expectedX64Dir.resolve("libcronet.so").toFile().canWrite(),
+                    "Extracted libraries must be read-only");
 
             // 2. A second startup keeps identical files (a client may map them).
             FileTime old = FileTime.fromMillis(1_600_000_000_000L);
@@ -132,14 +136,24 @@ public final class MicrogAddonNativeLibsTest {
             invoke(prepareNativeLibraries, null, gmsPkg);
             check(old.equals(Files.getLastModifiedTime(expectedX64Dir.resolve("libcronet.so"))),
                     "Identical libcronet.so must not be rewritten");
+            // An identical library an earlier release left writable is made read-only in place.
+            check(expectedX64Dir.resolve("libcronet.so").toFile().setWritable(true),
+                    "Could not make libcronet.so writable");
+            invoke(prepareNativeLibraries, null, gmsPkg);
+            check(!expectedX64Dir.resolve("libcronet.so").toFile().canWrite()
+                    && old.equals(Files.getLastModifiedTime(expectedX64Dir.resolve("libcronet.so"))),
+                    "Identical writable libcronet.so must be made read-only, not rewritten");
 
             // 3. A modified library (same size) is restored from the verified APK.
             byte[] tampered = x64Conscrypt.clone();
             tampered[0] ^= 1;
+            expectedX64Dir.resolve("libconscrypt.so").toFile().setWritable(true);
             Files.write(expectedX64Dir.resolve("libconscrypt.so"), tampered);
             invoke(prepareNativeLibraries, null, gmsPkg);
             check(Arrays.equals(x64Conscrypt, Files.readAllBytes(expectedX64Dir.resolve("libconscrypt.so"))),
                     "Modified libconscrypt.so must be restored");
+            check(!expectedX64Dir.resolve("libconscrypt.so").toFile().canWrite(),
+                    "Restored libconscrypt.so must be read-only");
 
             // 4. An updated APK replaces libraries and removes ones it no longer has.
             byte[] x64CronetV2 = bytes("x64-cronet-v2");
@@ -153,6 +167,8 @@ public final class MicrogAddonNativeLibsTest {
                     "New libcronet_v2.so must be extracted");
             check(!Files.exists(expectedX64Dir.resolve("libcronet.so")),
                     "Stale libcronet.so must be removed after APK update");
+            check(!expectedX64Dir.resolve("libcronet_v2.so").toFile().canWrite(),
+                    "Libraries of an updated APK must be read-only");
 
             // 5. ARM64-only APK: lib/arm64 and primaryCpuAbi=arm64-v8a.
             Path armDir = root.resolve("priv-app/com.android.vending");

@@ -9,6 +9,7 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.file.AccessDeniedException;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
@@ -19,10 +20,13 @@ import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Enumeration;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
+import java.util.function.BiPredicate;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
@@ -32,6 +36,13 @@ import java.util.zip.ZipFile;
  * {@code ApplicationInfo.nativeLibraryDir}, the app class loader's library search path,
  * where {@code System.loadLibrary} finds them; dalvikvm loads them with Gesher's ELF
  * loader (docs/native-libs.md).
+ *
+ * <p>Extracted libraries are published read-only, as the APKs beside them are: on Android
+ * {@code /data/app/<package>-N/lib/<isa>} belongs to the system and an app cannot write it,
+ * and since Android 14 an SDK that loads one of those files through a {@code DexClassLoader}
+ * (a ZIP named {@code .so}, as AliExpress's SecurityGuard does) is refused it while it is
+ * writable. The read-only state is the host's file attribute ({@code access(W_OK)} reports
+ * it), with the guarantees and limits described in {@link ApkCode}.
  */
 public final class NativeLibs {
     /** The ABI Gesher runs natively: x86-64 Android code. */
@@ -43,6 +54,13 @@ public final class NativeLibs {
      * order of {@code Build.SUPPORTED_ABIS} / {@code ro.product.cpu.abilist}.
      */
     public static final String[] SUPPORTED = {"x86_64", "arm64-v8a"};
+
+    /**
+     * Test seam: a rename into place that this answers true for is refused, as a volume
+     * without POSIX renames (FAT, exFAT, the rooted storage's rename) refuses renaming onto
+     * a read-only file.
+     */
+    static BiPredicate<Path, Path> sTestRefuseMove;
 
     private NativeLibs() {
     }
@@ -116,8 +134,9 @@ public final class NativeLibs {
 
     /**
      * Copies the APK's native libraries for {@code abi} (the package's, {@link #abiFor}
-     * over all its APKs) into {@code dir}; returns how many. A library already on disk
-     * with identical contents is kept as it is, not rewritten.
+     * over all its APKs) into {@code dir}, read-only; returns how many. A library already
+     * on disk with identical contents is kept as it is, not rewritten, and made read-only
+     * if an earlier release left it writable.
      */
     public static int extract(String apk, String dir, String abi) throws IOException {
         return extract(apk, dir, abi, null);
@@ -223,8 +242,11 @@ public final class NativeLibs {
                     throw new IOException("Native library path escapes its directory");
                 }
                 if (names != null) names.add(out.getName().toLowerCase(Locale.ROOT));
-                // Unchanged: keep the file a running process may have mapped.
+                // Unchanged: keep the file a running process may have mapped. Its bytes are
+                // the APK's, so a writable one (an earlier release's) is made read-only; if
+                // the attribute cannot be set now, the next extraction or boot tries again.
                 if (sameContents(zip, entry, out, buffer, existing)) {
+                    if (out.canWrite()) markReadOnly(out.toPath());
                     count++;
                     continue;
                 }
@@ -243,15 +265,198 @@ public final class NativeLibs {
                             os.write(buffer, 0, n);
                         }
                     }
-                    Files.move(part.toPath(), out.toPath(), StandardCopyOption.ATOMIC_MOVE);
+                    // Published read-only, as the installer publishes APKs: the attribute
+                    // goes with the file when it is renamed into place.
+                    if (!part.setReadOnly()) {
+                        throw new IOException("Cannot make extracted native library read-only: "
+                                + part);
+                    }
+                    replace(part.toPath(), out.toPath());
                     moved = true;
                 } finally {
-                    if (!moved) part.delete();
+                    if (!moved) {
+                        // Read-only by now: Windows does not delete a read-only file.
+                        part.setWritable(true);
+                        part.delete();
+                    }
                 }
                 count++;
             }
         }
         return count;
+    }
+
+    /**
+     * Renames {@code part} over {@code out}. A volume without POSIX renames (FAT, exFAT),
+     * and the rooted storage's rename, cannot rename onto a read-only file: the library
+     * being replaced loses its attribute first, and gets it back if the rename still fails.
+     */
+    private static void replace(Path part, Path out) throws IOException {
+        try {
+            move(part, out);
+        } catch (IOException refused) {
+            File target = out.toFile();
+            if (!Files.isRegularFile(out, LinkOption.NOFOLLOW_LINKS) || target.canWrite()
+                    || !target.setWritable(true)) {
+                throw refused;
+            }
+            try {
+                move(part, out);
+            } catch (IOException again) {
+                target.setReadOnly();
+                again.addSuppressed(refused);
+                throw again;
+            }
+        }
+    }
+
+    /** A plain rename ({@code ATOMIC_MOVE}: REPLACE_EXISTING would unlink the target first). */
+    private static void move(Path part, Path out) throws IOException {
+        BiPredicate<Path, Path> refuse = sTestRefuseMove;
+        if (refuse != null && refuse.test(part, out)) {
+            throw new AccessDeniedException(part.toString(), out.toString(), "rename refused");
+        }
+        Files.move(part, out, StandardCopyOption.ATOMIC_MOVE);
+    }
+
+    /**
+     * Sets the read-only attribute of a library that was just compared with its APK entry.
+     * The attribute is set by path, which follows a link, so the file is checked again right
+     * before: a link (or junction) put in its place since, or a file another name shares (a
+     * hard link: the attribute belongs to the file, not to the name), is left as it is. Where
+     * the file system reports no link count, that check is skipped. Not a security boundary
+     * (see {@link ApkCode}): it keeps the installer from marking a file it did not write.
+     * Returns whether the file is now read-only.
+     */
+    private static boolean markReadOnly(Path library) {
+        try {
+            if (!Files.isRegularFile(library, LinkOption.NOFOLLOW_LINKS)) return false;
+            Object links;
+            try {
+                links = Files.getAttribute(library, "unix:nlink", LinkOption.NOFOLLOW_LINKS);
+            } catch (UnsupportedOperationException | IllegalArgumentException unsupported) {
+                links = null;
+            }
+            if (links instanceof Integer count && count > 1) return false;
+        } catch (IOException | SecurityException cannotCheck) {
+            return false;
+        }
+        return library.toFile().setReadOnly();
+    }
+
+    /**
+     * The installed package manager's repair of an installed package's extracted libraries
+     * ({@code <codePath>/lib/<isa>}, {@code apks} being its base and split APKs): each
+     * writable {@code .so} file there is compared with the library the APKs have under that
+     * name for the package's ABI ({@link #abiFor}; the last APK that has it, as
+     * {@link #extract} writes them in order) and made read-only only if its bytes are that
+     * library's. Nothing is read from the APKs when every library is already read-only.
+     * Returns the names of the libraries left writable: a file the APKs have no library
+     * for, one whose bytes differ, or one whose attribute could not be set; and, as
+     * {@code <isa>/<name>}, a writable library in another ABI's directory, which is not the
+     * package's library path and is never marked. A directory (or its {@code lib} parent)
+     * that is a link, a junction or not a directory is not the installer's: nothing is
+     * marked through it. Throws {@link IOException} when the APKs or the directory cannot
+     * be read now.
+     */
+    public static List<String> sealInstalled(String codePath, String... apks) throws IOException {
+        List<String> left = new ArrayList<>();
+        Path libRoot = Path.of(codePath, "lib");
+        if (!plainDirectory(libRoot)) return left;
+        Map<String, List<Path>> writable = new HashMap<>();
+        for (String abi : SUPPORTED) {
+            List<Path> found = writableLibraries(libRoot.resolve(instructionSetDir(abi)));
+            if (!found.isEmpty()) writable.put(abi, found);
+        }
+        if (writable.isEmpty()) return left;
+        String abi = abiFor(apks);
+        if (abi == null) abi = ABI;
+        // Another ABI's directory is not where the package's libraries load from: reported,
+        // so a stray file there that makes every boot read the APKs is not silent.
+        for (String other : SUPPORTED) {
+            if (other.equals(abi) || !writable.containsKey(other)) continue;
+            for (Path library : writable.get(other)) {
+                left.add(instructionSetDir(other) + "/" + library.getFileName());
+            }
+        }
+        List<Path> candidates = writable.get(abi);
+        if (candidates == null) return left;
+        // The entry each name was extracted from (Windows names are case-insensitive): the
+        // last APK that has one, as extract() overwrites in APK order.
+        String prefix = "lib/" + abi + "/";
+        Map<String, ZipFile> sourceArchive = new HashMap<>();
+        Map<String, ZipEntry> sourceEntry = new HashMap<>();
+        List<ZipFile> opened = new ArrayList<>();
+        try {
+            for (String apk : apks) {
+                ZipFile zip = new ZipFile(apk);
+                opened.add(zip);
+                for (Enumeration<? extends ZipEntry> e = zip.entries(); e.hasMoreElements(); ) {
+                    ZipEntry entry = e.nextElement();
+                    String name = entry.getName();
+                    if (entry.isDirectory() || !name.startsWith(prefix) || !name.endsWith(".so")
+                            || name.indexOf('/', prefix.length()) >= 0) {
+                        continue;
+                    }
+                    String key = name.substring(prefix.length()).toLowerCase(Locale.ROOT);
+                    sourceArchive.put(key, zip);
+                    sourceEntry.put(key, entry);
+                }
+            }
+            byte[] a = new byte[64 * 1024];
+            byte[] b = new byte[64 * 1024];
+            for (Path library : candidates) {
+                String name = library.getFileName().toString();
+                String key = name.toLowerCase(Locale.ROOT);
+                ZipEntry entry = sourceEntry.get(key);
+                boolean sealed = entry != null
+                        && sameContents(sourceArchive.get(key), entry, library.toFile(), a, b)
+                        && markReadOnly(library);
+                if (!sealed) left.add(name);
+            }
+        } finally {
+            for (ZipFile zip : opened) zip.close();
+        }
+        return left;
+    }
+
+    /** Whether {@code path} is a directory itself: not a link, a junction or absent. */
+    private static boolean plainDirectory(Path path) throws IOException {
+        BasicFileAttributes attributes;
+        try {
+            attributes = Files.readAttributes(path, BasicFileAttributes.class,
+                    LinkOption.NOFOLLOW_LINKS);
+        } catch (NoSuchFileException absent) {
+            return false;
+        }
+        // isOther: a Windows junction or other reparse point, not a plain directory.
+        return attributes.isDirectory() && !attributes.isSymbolicLink() && !attributes.isOther();
+    }
+
+    /**
+     * The writable regular {@code .so} files in {@code dir} (none if it is not a plain
+     * directory).
+     */
+    private static List<Path> writableLibraries(Path dir) throws IOException {
+        List<Path> writable = new ArrayList<>();
+        if (!plainDirectory(dir)) return writable;
+        try (DirectoryStream<Path> stream = Files.newDirectoryStream(dir, "*.so")) {
+            for (Path entry : stream) {
+                BasicFileAttributes attributes;
+                try {
+                    attributes = Files.readAttributes(entry, BasicFileAttributes.class,
+                            LinkOption.NOFOLLOW_LINKS);
+                } catch (NoSuchFileException gone) {
+                    continue;
+                }
+                // A link (or junction) is never a library the installer wrote.
+                if (attributes.isRegularFile() && !attributes.isSymbolicLink()
+                        && !attributes.isOther() && entry.toFile().canWrite()) {
+                    writable.add(entry);
+                }
+            }
+        }
+        return writable;
     }
 
     private static boolean sameContents(ZipFile zip, ZipEntry entry, File file, byte[] a,

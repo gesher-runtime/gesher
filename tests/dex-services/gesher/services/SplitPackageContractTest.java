@@ -221,7 +221,7 @@ public final class SplitPackageContractTest {
                     "base-required", "core-typed", "base-required-signed", "base-signed", "core-signed",
                     "entry-signed", "entry-revised-signed", "core-typed-signed", "core-major-signed",
                     "foreign-signed", "core-foreign-signer-signed", "core-foreign-abi-signed",
-                    "foreign-incompatible-signed"}) {
+                    "foreign-incompatible-signed", "core-native"}) {
                 try (java.io.InputStream in = zip.getInputStream(zip.getEntry(name + ".apk"))) {
                     inputs.put(name, in.readAllBytes());
                 }
@@ -340,6 +340,7 @@ public final class SplitPackageContractTest {
         codeRootBoundary(data, installerType);
         inheritedSplitSessions(data, inputs);
         standaloneRelaunch(data, inputs);
+        nativeLibraryRepair(data, inputs);
         System.out.println("SplitPackageContractTest all passed: " + checks + " checks");
     }
 
@@ -441,6 +442,91 @@ public final class SplitPackageContractTest {
     }
 
     /**
+     * The native library a split ships (core-native's lib/x86_64/libsplitnative.so) is
+     * extracted read-only into the installed code's lib/x86_64 (issue 986: a DexClassLoader
+     * refuses writable code). One that lost the attribute is made read-only again, in place
+     * and not rewritten, by the installer's repair of read-only code: at boot when the APKs
+     * are still read-only, at boot once writable APKs match their recorded digest (and not
+     * when they do not), and by an unchanged reinstall. The library comparison itself is
+     * NativeLibraryPathsTest's.
+     */
+    @SuppressWarnings("unchecked")
+    private static void nativeLibraryRepair(File parent, Map<String, byte[]> inputs) throws Exception {
+        File data = new File(parent, "native-library-device");
+        require(data.mkdirs(), "Could not create the native-library fixture");
+        android.system.Os.setenv("ANDROID_DATA", data.getPath(), true);
+        Map<String, byte[]> files = new LinkedHashMap<>();
+        files.put("base.apk", inputs.get("base"));
+        files.put("split_a_entry.apk", inputs.get("entry"));
+        files.put("split_z_core.apk", inputs.get("core-native"));
+        File archive = cluster(data, "native", files);
+        PackageManagerService pm = new PackageManagerService(Collections.emptyList());
+        field(PackageManagerService.class, "mPackageEventSender").set(pm,
+                (Consumer<android.content.Intent>) event -> {});
+        Class<?> atmType = Class.forName("com.gesher.server.ActivityTaskManagerService");
+        Object atm = construct(atmType, new Class<?>[]{PackageManagerService.class}, pm);
+        Class<?> installerType = Class.forName("com.gesher.server.Installer");
+        Object installer = construct(installerType, new Class<?>[]{PackageManagerService.class, atmType, Map.class},
+                pm, atm, new LinkedHashMap<>());
+        Method install = method(installerType, "install", String.class);
+        Method load = method(installerType, "loadInstalled");
+        String[] result = (String[]) install.invoke(installer, archive.getPath());
+        require("installed".equals(result[1]), "The cluster with a native split was not installed");
+        File code = new File(result[2]);
+        ApplicationInfo info = metadata(pm.get(PACKAGE));
+        File library = new File(code, "lib/x86_64/libsplitnative.so");
+        byte[] expected = "split native library fixture\n".getBytes(StandardCharsets.UTF_8);
+        require(library.isFile() && Arrays.equals(expected, Files.readAllBytes(library.toPath())),
+                "The split's native library was not extracted into lib/x86_64");
+        require(!library.canWrite(), "The installer published a writable native library");
+        java.nio.file.attribute.FileTime old = java.nio.file.attribute.FileTime.fromMillis(1_600_000_000_000L);
+
+        // (a) The APKs are still read-only: nothing is hashed, the library is still sealed.
+        require(library.setWritable(true) && library.canWrite(), "Could not make the library writable");
+        Files.setLastModifiedTime(library.toPath(), old);
+        require(!new File(info.sourceDir).canWrite(), "The installed base is not read-only");
+        List<ApkPackage> reloaded = (List<ApkPackage>) load.invoke(null);
+        require(reloaded.size() == 1, "The package with a native split vanished at boot");
+        require(!library.canWrite(), "A boot did not seal a writable library beside read-only APKs");
+        require(old.equals(Files.getLastModifiedTime(library.toPath()))
+                && Arrays.equals(expected, Files.readAllBytes(library.toPath())),
+                "Sealing at boot rewrote the library");
+
+        // (b) Writable APKs whose digest does not match: corrupted, and the library is left.
+        File registry = new File(data, "system/packages.list");
+        String good = Files.readString(registry.toPath());
+        String digestRow = "# code-digest\t" + PACKAGE + "\t" + code.getName() + "\t";
+        String tampered = good.replaceAll(
+                "(?m)^(" + java.util.regex.Pattern.quote(digestRow) + ")base\\.apk=[0-9a-f]{64}",
+                "$1base.apk=" + "0".repeat(64));
+        require(!tampered.equals(good), "Could not tamper with the digest");
+        Files.writeString(registry.toPath(), tampered);
+        require(library.setWritable(true), "Could not make the library writable");
+        require(new File(info.sourceDir).setWritable(true), "Could not make the base writable");
+        reloaded = (List<ApkPackage>) load.invoke(null);
+        require(reloaded.isEmpty(), "Code that differs from its digest was loaded");
+        require(library.canWrite(), "A library beside corrupted code was marked read-only");
+
+        // (b) Writable APKs that match their digest: verified, then the library is sealed.
+        Files.writeString(registry.toPath(), good);
+        reloaded = (List<ApkPackage>) load.invoke(null);
+        require(reloaded.size() == 1, "The package did not load once its digest matched");
+        requireReadOnlyCode(metadata(reloaded.get(0)));
+        require(!library.canWrite(), "A boot did not seal the library once the writable APKs were verified");
+        require(old.equals(Files.getLastModifiedTime(library.toPath())),
+                "Sealing after verification rewrote the library");
+
+        // An unchanged reinstall restores the library's attribute as it does the APKs'.
+        require(library.setWritable(true), "Could not make the library writable");
+        result = (String[]) install.invoke(installer, archive.getPath());
+        require("unchanged".equals(result[1]) && code.getPath().equals(result[2]),
+                "The same cluster did not take the unchanged path");
+        require(!library.canWrite(), "An unchanged reinstall did not seal the writable library");
+        require(old.equals(Files.getLastModifiedTime(library.toPath())),
+                "An unchanged reinstall rewrote the library");
+    }
+
+    /**
      * Installed code is repaired at every load, not once: a lost read-only attribute is
      * restored, code with no recorded digest gets a baseline, and code whose recorded
      * digest differs is reported corrupted and is neither loaded nor marked read-only.
@@ -460,6 +546,22 @@ public final class SplitPackageContractTest {
         List<ApkPackage> reloaded = (List<ApkPackage>) load.invoke(null);
         require(reloaded.size() == 1, "Package vanished while repairing read-only code");
         requireReadOnlyCode(metadata(reloaded.get(0)));
+
+        // Extracted native libraries are repaired with the APKs, each against its APK entry
+        // (NativeLibraryPathsTest covers that comparison): a writable file in the library
+        // directory that no APK has is never marked read-only, and does not stop the package.
+        File libRoot = new File(installedCode, "lib");
+        File libDir = new File(libRoot, "x86_64");
+        require(libDir.mkdirs(), "Could not create the installed library directory");
+        File stray = new File(libDir, "libstray.so");
+        Files.write(stray.toPath(), new byte[] {1, 2, 3});
+        require(new File(info.sourceDir).setWritable(true), "Could not make the base writable");
+        reloaded = (List<ApkPackage>) load.invoke(null);
+        require(reloaded.size() == 1, "A library no APK has stopped the package from loading");
+        requireReadOnlyCode(metadata(reloaded.get(0)));
+        require(stray.canWrite(), "A library no APK has was marked read-only");
+        Files.delete(stray.toPath());
+        require(libDir.delete() && libRoot.delete(), "Could not remove the installed library directory");
 
         // Trust on first use: no recorded digest, so the current bytes become the baseline.
         StringBuilder withoutDigests = new StringBuilder();

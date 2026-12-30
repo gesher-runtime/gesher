@@ -151,6 +151,23 @@ baseline. A package whose files differ from the record (including an added or re
 split) is reported as corrupted, is not loaded and is not marked read-only. A package
 whose files cannot be read at that moment is kept and checked at the next boot. An
 unchanged reinstall of the same APK restores the attribute and records a current digest.
+The native libraries the installer extracts into `lib/<isa>` beside the APKs are
+published read-only too, as Android's `/data/app/<package>-N/lib/<isa>` files belong to
+the system: an SDK may load one of them through a `DexClassLoader` (issue 986:
+AliExpress's SecurityGuard loads `lib/arm64/libsgmain.so`, a ZIP, and target 34 refused
+it as a writable dex file). The same boot and reinstall checks make a writable library
+read-only again, without a digest of their own: each is compared with its entry in the
+installed APKs, and only identical bytes are marked. The APKs themselves are checked
+against their digest first only when they were writable; read-only APKs are compared
+with as they are. A library that differs, that no APK has, or that lies in another ABI's
+directory stays writable and is logged; it does not stop the package, and neither does a
+failure to read the library directory. The microG addons' libraries
+(`system/priv-app/<package>/lib/<isa>`) and a standalone launch's (`data/data/<package>/lib`)
+are extracted read-only the same way, and an identical one left writable is marked again
+when they are next extracted; the uninstaller clears the attribute under `data/data`, as
+under `data/app`, before removing them. The `lib` directories themselves are unchanged: Windows
+has no read-only directories and `access(W_OK)` reports them writable, as for the code
+directory.
 Standalone launch uses a source that is already read-only in place, with its own path.
 A writable source is never modified: its bytes are published atomically and read-only
 as `data/standalone-code/<SHA-256>.apk`, the digest being computed while copying, and
