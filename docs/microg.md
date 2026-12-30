@@ -68,9 +68,11 @@ their application code. In standalone mode an unexpected or modified APK stops s
 package manager does for a system package, startup then keeps each addon's native
 libraries for its best ABI in `system/priv-app/<package>/lib/<isa>` (its
 `nativeLibraryDir`, with `primaryCpuAbi`), so other processes that load its code,
-such as Dynamite modules (`cronet_dynamite`), find them on disk. Libraries already
-identical to the verified APK's are not rewritten, changed ones are restored and
-any other file or link there is removed. If that directory cannot be prepared (for
+such as Dynamite modules (`cronet_dynamite`), find them on disk. They are published
+read-only, as the addon APK is (a `DexClassLoader` refuses writable code at target 34).
+Libraries already identical to the verified APK's are not rewritten (one left writable
+is made read-only), changed ones are restored and any other file or link there is
+removed. If that directory cannot be prepared (for
 example, it is a link, or a stale entry cannot be removed), startup logs it and
 does not use that directory: the addon then runs without its native libraries
 (Dynamite modules fail to load) until a later startup prepares them. `-Remove`

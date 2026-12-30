@@ -375,7 +375,8 @@ final class Installer {
         // Installed code is published read-only (Android 14's dynamic-code rule). Code an
         // older release left writable, or whose attribute was lost since (a restore, a sync
         // tool), is verified against its recorded digest and made read-only again at every
-        // boot; a package whose code cannot be checked now is kept and tried again.
+        // boot; a package whose code cannot be checked now is kept and tried again. So are
+        // its extracted native libraries, each checked against its APK's entry.
         Map<String, String[]> digests = readCodeRows();
         boolean[] digestsChanged = {false};
         List<Entry> list = new ArrayList<>(entries.values());
@@ -499,14 +500,19 @@ final class Installer {
      * that just parsed and passed admission as its baseline. Nothing is hashed when every
      * APK is already read-only. A mismatch, or an APK that was added or removed, is corrupted
      * code: {@link SecurityException}, and nothing is marked. An {@link IOException} means
-     * the files could not be read now. Returns whether a digest was recorded.
+     * the files could not be read now. Returns whether a digest was recorded. Once the APKs
+     * are verified (or were already read-only), the native libraries extracted beside them
+     * are made read-only too ({@link #repairNativeLibrariesReadOnly}).
      */
     private static boolean repairCodeReadOnly(Entry e, Map<String, String[]> digests)
             throws IOException {
         String[] apks = apksOf(e.codePath);
         boolean writable = false;
         for (String path : apks) writable |= new File(path).canWrite();
-        if (!writable) return false;
+        if (!writable) {
+            repairNativeLibrariesReadOnly(e, apks);
+            return false;
+        }
         String directory = new File(e.codePath).getName();
         String actual = codeManifest(e.codePath);
         String[] recorded = digests.get(e.packageName);
@@ -527,7 +533,35 @@ final class Installer {
                 SystemServer.log("cannot make installed APK read-only: " + file);
             }
         }
+        repairNativeLibrariesReadOnly(e, apks);
         return record;
+    }
+
+    /**
+     * Makes the native libraries extracted into {@code e}'s {@code lib/<isa>} read-only, as
+     * the installer publishes them ({@link NativeLibs#extract}): a writable one (an older
+     * release's, or one whose attribute was lost since) is compared with its entry in the
+     * installed APKs first ({@link NativeLibs#sealInstalled}); those were checked against
+     * their recorded digest only if they were writable. Not fatal, as for an APK whose
+     * attribute cannot be set: a library that differs from its APK, that the APKs do not
+     * have, or that cannot be read now stays writable (the runtime refuses to load it as
+     * code where Android would) and is checked again at the next boot. Throws no exception.
+     */
+    private static void repairNativeLibrariesReadOnly(Entry e, String[] apks) {
+        try {
+            List<String> writable = NativeLibs.sealInstalled(e.codePath, apks);
+            if (!writable.isEmpty()) {
+                SystemServer.log("installed native libraries of " + e.packageName
+                        + " left writable (not the APKs' libraries, or the attribute cannot be"
+                        + " set): " + String.join(", ", writable));
+            }
+        } catch (IOException | RuntimeException cannotCheck) {
+            // A runtime failure too (a DirectoryIteratorException from listing the directory,
+            // an invalid path): the libraries are never a reason to stop the boot or the
+            // package. The APKs' own verification (SecurityException) is not in here.
+            SystemServer.log("cannot make the installed native libraries of " + e.packageName
+                    + " read-only now: " + cannotCheck);
+        }
     }
 
     /** The installer of the system server's package manager (after loadInstalled). */
@@ -969,7 +1003,8 @@ final class Installer {
             }
             // The package's ABI over base.apk and its splits: an ABI split's libraries
             // (an .xapk's config.arm64_v8a.apk) go to lib/arm64 and the package runs as
-            // arm64-v8a, not as an x86_64 package without its libraries.
+            // arm64-v8a, not as an x86_64 package without its libraries. They are published
+            // read-only, as the APKs are: an SDK may load one through a DexClassLoader.
             String[] apks = apksOf(code.getPath());
             String abi = NativeLibs.forApk(apks);
             String libDir = new File(code, "lib/" + NativeLibs.instructionSetDir(abi)).getPath();

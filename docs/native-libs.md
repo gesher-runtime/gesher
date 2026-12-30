@@ -537,7 +537,13 @@ AInputQueue, AChoreographer). It builds in steps, each verified in CI
 - **gesher-app** copies the APK's `lib/x86_64/*.so` into
   `ApplicationInfo.nativeLibraryDir` before launching
   (`app/java/com/gesher/app/NativeLibs.java`), which the app's class loader
-  searches for `System.loadLibrary`.
+  searches for `System.loadLibrary`. The copies are read-only, as the
+  installed APKs are and as `lib/<isa>` under `/data/app` is on Android: an
+  SDK that loads one through a `DexClassLoader` (AliExpress's SecurityGuard,
+  issue #986) is refused a writable file at target 34 and later. The
+  installer checks the libraries of every installed package at boot and
+  makes a writable one read-only again when its bytes are its APK's entry
+  (tests/apps/storage-contract/README.md).
 
 - **Libraries stored in an APK** (`compat/bionic/zip_library.cc`, issue
   #695). bionic's linker opens a path with `!/` as a zip file and an entry

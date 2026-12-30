@@ -92,6 +92,12 @@ cp "$work/fixtures/core.apk" "$work/fixtures/core-foreign-abi.apk"
 (cd "$work/foreign-abi" && jar -u -M -f "$(native "$work/fixtures/core-foreign-abi.apk")" lib)
 cp "$work/fixtures/foreign.apk" "$work/fixtures/foreign-abi.apk"
 (cd "$work/foreign-abi" && jar -u -M -f "$(native "$work/fixtures/foreign-abi.apk")" lib)
+# An x86_64 library in a feature split: the installer extracts it read-only into
+# lib/x86_64 and makes it read-only again at boot when it lost the attribute (#986).
+mkdir -p "$work/native/lib/x86_64"
+printf 'split native library fixture\n' > "$work/native/lib/x86_64/libsplitnative.so"
+cp "$work/fixtures/core.apk" "$work/fixtures/core-native.apk"
+(cd "$work/native" && jar -u -M -f "$(native "$work/fixtures/core-native.apk")" lib)
 # jar -u may move a stored resources.arsc off its required four-byte boundary.
 # Keep every fixture valid for the same resource-table checks as installed APKs.
 for apk in "$work/fixtures/"*.apk; do

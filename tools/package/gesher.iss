@@ -1149,6 +1149,10 @@ begin
     ClearReadOnlyTree(ExpandConstant('{localappdata}\Gesher\system'));
     ClearReadOnlyTree(ExpandConstant('{localappdata}\Gesher\data\app'));
     ClearReadOnlyTree(ExpandConstant('{localappdata}\Gesher\data\standalone-code'));
+    // A standalone launch extracts its native libraries read-only into the data
+    // directory (data\data\<package>\lib), and apps mark their own dynamic code
+    // read-only there too.
+    ClearReadOnlyTree(ExpandConstant('{localappdata}\Gesher\data\data'));
   end;
   if CurUninstallStep = usPostUninstall then
   begin
