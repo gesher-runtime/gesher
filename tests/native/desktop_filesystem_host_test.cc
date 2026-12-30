@@ -126,6 +126,8 @@ int wmain(int argc, wchar_t **argv) {
                          const std::vector<std::wstring> &args, uint32_t flags,
                          HANDLE *file, std::vector<std::wstring> *values) {
     const auto transfer = [&](void *value, DWORD size, bool write) {
+      // A timed-out transfer sets no error; do not print a stale one.
+      SetLastError(ERROR_TIMEOUT);
       return launch::Transfer(data.get(), value, size, write,
                               GetTickCount64() + 10000);
     };
@@ -136,10 +138,17 @@ int wmain(int argc, wchar_t **argv) {
     Need(transfer(&request, sizeof(request), true), "request");
     for (const auto &arg : args) {
       uint32_t count = static_cast<uint32_t>(arg.size());
-      Need(transfer(&count, sizeof(count), true) &&
-               transfer(const_cast<wchar_t *>(arg.data()),
-                        count * sizeof(wchar_t), true),
-           "argument");
+      Need(transfer(&count, sizeof(count), true), "argument");
+      // In pieces, as the desktop filesystem client writes a long argument.
+      auto *cursor =
+          reinterpret_cast<BYTE *>(const_cast<wchar_t *>(arg.data()));
+      DWORD left = count * sizeof(wchar_t);
+      while (left) {
+        const DWORD piece = left < fs::kWritePiece ? left : fs::kWritePiece;
+        Need(transfer(cursor, piece, true), "argument");
+        cursor += piece;
+        left -= piece;
+      }
     }
     fs::Reply reply;
     Need(transfer(&reply, sizeof(reply), false) && reply.magic == fs::kMagic &&
