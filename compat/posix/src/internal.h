@@ -119,6 +119,16 @@ extern "C" uint64_t gesher_auxv_hwcap2(void);
 extern "C" const char* gesher_auxv_execfn(void);
 
 namespace procfs {
+// Whether the allocation VirtualQuery reports at `allocation_base` is memory
+// of Gesher's own that no device has (#1007): the arm64 translator's code
+// caches, dispatch tables and host stubs (gesher_arm64.dll's
+// gesher_arm64_private_allocation), or host-only stub pages hidden with
+// gesher_procfs_hide_allocation (the JNI bridge's and the ELF loader's).
+// /proc/self/maps lists the allocation as one `---p` reservation, and
+// mman.cc answers for it as for a mapping the guest may not change (#1007).
+// Cheap, any thread: gesher-base's table has no lock, the translator's query
+// takes a shared lock of its own.
+bool HiddenAllocation(const void* allocation_base);
 // S_IFREG, S_IFDIR or S_IFLNK, or 0 when there is no such name.
 unsigned Type(const std::wstring& name);
 // open(): an fd on a snapshot of the file's content; -1 with errno set.

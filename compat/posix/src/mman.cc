@@ -97,6 +97,27 @@
 
 namespace {
 
+// A run of Gesher's own memory (procfs.cc's HiddenAllocation: the arm64
+// translator's code caches, dispatch tables and stubs, the JNI bridge's and
+// the ELF loader's stubs). /proc/self/maps lists each such allocation, its
+// committed and reserved runs alike, as one anonymous `---p` reservation
+// (#1007), and these calls answer as Linux does for a PROT_NONE mapping that
+// the process may not change (a special mapping), without touching the host
+// pages: mincore succeeds and reports nothing resident, msync succeeds,
+// madvise accepts a hint (NORMAL, RANDOM, SEQUENTIAL, WILLNEED, fork and
+// huge-page preferences) and refuses DONTNEED, FREE and REMOVE (EINVAL, as
+// Linux for a VM_PFNMAP or locked range), mlock and munlock succeed and lock
+// nothing (Linux skips VM_SPECIAL mappings), and mprotect is refused (EACCES:
+// the memory cannot be given that access). It is never in this file's
+// registry, only met among native allocations, so munmap leaves it (0),
+// mremap cannot resize or move it (EFAULT, Linux's answer for a VM_DONTEXPAND
+// or VM_PFNMAP mapping) and MAP_FIXED cannot map over it (EINVAL;
+// MAP_FIXED_NOREPLACE: EEXIST), as for any host memory maps lists.
+bool HiddenFromGuest(const MEMORY_BASIC_INFORMATION& info) {
+  return info.State != MEM_FREE && info.Type == MEM_PRIVATE &&
+         gesher::procfs::HiddenAllocation(info.AllocationBase);
+}
+
 // Loader copy bookkeeping needs to distinguish a failed plain MAP_FIXED that
 // already decommitted its old pages from a failure before replacement. The
 // result is consumed immediately after mmap on the same thread.
@@ -1188,6 +1209,21 @@ bool ForEachRun(void* addr, size_t len, Fn fn) {
   return true;
 }
 
+// The runs of Gesher's own memory (HiddenFromGuest) in [begin, begin + length),
+// as [first, last) pairs in address order.
+std::vector<std::pair<uintptr_t, uintptr_t>> HiddenRuns(uintptr_t begin, size_t length) {
+  std::vector<std::pair<uintptr_t, uintptr_t>> runs;
+  ForEachRun(reinterpret_cast<void*>(begin), length,
+             [&](uint8_t* p, size_t n, const MEMORY_BASIC_INFORMATION& info) {
+               if (!HiddenFromGuest(info)) return true;
+               const auto first = reinterpret_cast<uintptr_t>(p);
+               if (!runs.empty() && runs.back().second == first) runs.back().second = first + n;
+               else runs.emplace_back(first, first + n);
+               return true;
+             });
+  return runs;
+}
+
 // Query in bounded stack batches: no per-call allocation or syscall per page.
 template <typename Fn>
 bool ForEachWorkingSetBatch(uintptr_t begin, size_t length, size_t page, Fn fn) {
@@ -1275,8 +1311,19 @@ bool PreflightAdvice(State& s, uintptr_t begin, size_t length, int advice) {
     auto found = FindRegion(s, at);
     if (found == s.regions.end()) {
       MEMORY_BASIC_INFORMATION info;
-      if (VirtualQuery(reinterpret_cast<void*>(at), &info, sizeof(info)) != sizeof(info) ||
-          info.State != MEM_COMMIT) {
+      if (VirtualQuery(reinterpret_cast<void*>(at), &info, sizeof(info)) != sizeof(info)) {
+        errno = ENOMEM;
+        return false;
+      }
+      // Gesher's own memory, a `---p` reservation the guest may not change
+      // (#1007): a hint is accepted and does nothing; discarding it is
+      // EINVAL, as Linux answers for a VM_PFNMAP or locked range.
+      if (HiddenFromGuest(info)) {
+        if (discard) { errno = EINVAL; return false; }
+        at = std::min(end, reinterpret_cast<uintptr_t>(info.BaseAddress) + info.RegionSize);
+        continue;
+      }
+      if (info.State != MEM_COMMIT) {
         errno = ENOMEM;
         return false;
       }
@@ -1349,8 +1396,10 @@ bool IsMappedRange(State& s, uintptr_t begin, size_t length) {
       at = limit;
     } else {
       MEMORY_BASIC_INFORMATION info;
+      // Gesher's own memory is mapped to the guest, committed or reserved: one
+      // `---p` line of maps (#1007).
       if (VirtualQuery(reinterpret_cast<void*>(at), &info, sizeof(info)) == 0 ||
-          info.State != MEM_COMMIT) return false;
+          (info.State != MEM_COMMIT && !HiddenFromGuest(info))) return false;
       const auto next = s.regions.upper_bound(at);
       at = std::min(end, reinterpret_cast<uintptr_t>(info.BaseAddress) + info.RegionSize);
       if (next != s.regions.end()) at = std::min(at, next->first);
@@ -1926,6 +1975,13 @@ int mprotect(void* addr, size_t length, int prot) {
   InvalidateSharedAliases(s, reinterpret_cast<uintptr_t>(addr), length);
   const DWORD protection = PageProtection(prot);
   const bool ok = ForEachRun(addr, length, [&](uint8_t* p, size_t n, const MEMORY_BASIC_INFORMATION& info) {
+    // Gesher's own memory (HiddenFromGuest), a `---p` reservation in maps,
+    // cannot be given any access the guest asks for: EACCES, Linux's answer
+    // for a mapping that may not take a protection, at the first such page
+    // (the runs before it keep their new protection, as on Linux). Its
+    // owners change its protection with VirtualProtect, never through here
+    // (#1007).
+    if (HiddenFromGuest(info)) return false;
     // Copy-on-write views stay copy-on-write when made writable. A private
     // view mapped read-only (GroupFile) has a read-only AllocationProtect:
     // the registry says it is private.
@@ -2009,8 +2065,12 @@ int madvise(void* addr, size_t length, int advice) {
   } else if (advice == MADV_WILLNEED) {
     if (!ForEachRun(addr, length, [](uint8_t* p, size_t n, const MEMORY_BASIC_INFORMATION& info) {
           // A hint must not turn an inaccessible reservation into a committed
-          // mapping. Prefetch currently accessible runs only.
-          if (info.State != MEM_COMMIT || info.Protect == PAGE_NOACCESS) return true;
+          // mapping. Prefetch currently accessible runs only, and none of
+          // Gesher's own (#1007).
+          if (info.State != MEM_COMMIT || info.Protect == PAGE_NOACCESS ||
+              HiddenFromGuest(info)) {
+            return true;
+          }
           WIN32_MEMORY_RANGE_ENTRY range = {p, n};
           if (PrefetchVirtualMemory(GetCurrentProcess(), 1, &range, 0)) return true;
           gesher::FailWithLastError();
@@ -2046,8 +2106,11 @@ int msync(void* addr, size_t length, int flags) {
   }
   for (uintptr_t at = start; at < end;) {
     MEMORY_BASIC_INFORMATION info;
+    // Gesher's own memory, committed or reserved, is a private `---p`
+    // reservation to the guest (#1007): mapped, and private (MEM_PRIVATE),
+    // so nothing is written back.
     if (VirtualQuery(reinterpret_cast<void*>(at), &info, sizeof(info)) == 0 ||
-        info.State != MEM_COMMIT) {
+        (info.State != MEM_COMMIT && !HiddenFromGuest(info))) {
       errno = ENOMEM;
       return -1;
     }
@@ -2077,13 +2140,19 @@ int mincore(void* addr, size_t length, unsigned char* vec) {
   // Commitment alone is not residency. Query without touching the pages so
   // PROT_NONE and nonresident mappings stay valid and keep their state.
   size_t written = 0;
-  return ForEachWorkingSetBatch(begin, length, s.page_size,
+  if (!ForEachWorkingSetBatch(begin, length, s.page_size,
       [&](const auto* entries, size_t count) {
         for (size_t i = 0; i < count; ++i) {
           vec[written++] = entries[i].VirtualAttributes.Valid ? 1 : 0;
         }
         return true;
-      }) ? 0 : -1;
+      })) return -1;
+  // Gesher's own memory is a `---p` reservation the guest never touched: no
+  // page of it is resident to the guest (#1007), whatever the host's are.
+  for (const auto& [first, last] : HiddenRuns(begin, length)) {
+    memset(vec + (first - begin) / s.page_size, 0, (last - first) / s.page_size);
+  }
+  return 0;
 }
 
 int mlock(const void* addr, size_t length) {
@@ -2105,11 +2174,17 @@ int mlock(const void* addr, size_t length) {
     return errno = ENOMEM, -1;
   if (!IsMappedRange(s, begin, length)) return errno = ENOMEM, -1;
 
+  // Gesher's own memory is left as it is and succeeds, as Linux's mlock
+  // skips a VM_SPECIAL mapping (#1007): no lock and no record, so nothing of
+  // it counts against RLIMIT_MEMLOCK afterwards.
+  const auto hidden = HiddenRuns(begin, length);
+  auto skip = hidden.begin();
   std::set<uintptr_t> pages;
   auto locked = first;
   for (uintptr_t at = begin; at < end; at += s.page_size) {
+    while (skip != hidden.end() && skip->second <= at) ++skip;
     if (locked != last && *locked == at) ++locked;
-    else pages.insert(at);
+    else if (skip == hidden.end() || at < skip->first) pages.insert(at);
   }
   if (!LockNewPages(s, pages)) return -1;
   InvalidateSharedAliases(s, begin, length);

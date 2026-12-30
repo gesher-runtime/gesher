@@ -91,6 +91,54 @@ extern "C" __attribute__((sysv_abi)) uint64_t host_twelve(uint64_t a, uint64_t b
          12 * l;
 }
 
+// The translator's own allocations (#1007) of exactly `size` bytes (reserved
+// and committed runs together), by allocation base, as
+// gesher_arm64_private_allocation reports them.
+using PrivateAllocationFn = int (*)(const void*);
+std::set<const void*> PrivateAllocations(PrivateAllocationFn is_private, size_t size) {
+  std::set<const void*> found;
+  SYSTEM_INFO si;
+  GetSystemInfo(&si);
+  const void* current = nullptr;
+  size_t current_size = 0;
+  auto finish = [&] {
+    if (current != nullptr && current_size == size) found.insert(current);
+    current = nullptr;
+  };
+  MEMORY_BASIC_INFORMATION info;
+  auto* at = static_cast<char*>(si.lpMinimumApplicationAddress);
+  while (at < si.lpMaximumApplicationAddress &&
+         VirtualQuery(at, &info, sizeof(info)) == sizeof(info)) {
+    at = static_cast<char*>(info.BaseAddress) + info.RegionSize;
+    if (info.State == MEM_FREE) continue;
+    if (info.AllocationBase != current) {
+      finish();
+      if (is_private(info.AllocationBase) == 0) continue;
+      current = info.AllocationBase;
+      current_size = 0;
+    }
+    current_size += info.RegionSize;
+  }
+  finish();
+  return found;
+}
+
+// A nested call (host -> guest -> host -> guest): the guest calls this host
+// function, which calls the guest again, so the thread gets a nested Jit (an
+// 8 MiB code cache and a fast dispatch table of its own). It notes the
+// translator's allocations while that Jit exists.
+const gesher_arm64_api* g_nested_api = nullptr;
+void* g_nested_inner = nullptr;
+PrivateAllocationFn g_nested_is_private = nullptr;
+std::set<const void*> g_nested_caches, g_nested_tables;
+extern "C" __attribute__((sysv_abi)) uint64_t host_nested(uint64_t a, uint64_t b) {
+  uint64_t args[2] = {a, b};
+  const uint64_t r = g_nested_api->call(g_nested_inner, args, 2);
+  g_nested_caches = PrivateAllocations(g_nested_is_private, size_t{8} * 1024 * 1024);
+  g_nested_tables = PrivateAllocations(g_nested_is_private, size_t{0x10000} * 16);
+  return r;
+}
+
 // AArch64 instruction encodings (little-endian 32-bit words).
 constexpr uint32_t kRet = 0xD65F03C0;         // ret
 uint32_t MovzX(int rd, uint16_t imm) {         // movz xRd, #imm
@@ -1268,6 +1316,142 @@ int main(int argc, char** argv) {
             plain != 0 && plain != ~uint64_t{0}, detail);
     } else {
       std::printf("  (store-buffering control skipped: one processor)\n");
+    }
+  }
+
+  // The translator's own allocations (#1007): its code caches, fast dispatch
+  // tables and host_entry stub pages are reported by allocation base, so the
+  // guest's /proc/self/maps can list each as a `---p` reservation, its code
+  // unreadable; nothing else is.
+  {
+    using PrivateFn = int (*)(const void*);
+    auto is_private = reinterpret_cast<PrivateFn>(
+        reinterpret_cast<void*>(GetProcAddress(dll, "gesher_arm64_private_allocation")));
+    Check("gesher_arm64_private_allocation found", is_private != nullptr);
+    if (is_private != nullptr) {
+      SYSTEM_INFO si;
+      GetSystemInfo(&si);
+      size_t allocations = 0, code_caches = 0, dispatch_tables = 0;
+      bool executable_cache = false;
+      const void* current = nullptr;
+      size_t current_size = 0;
+      bool current_executable = false;
+      auto finish = [&] {
+        if (current == nullptr) return;
+        ++allocations;
+        if (current_size == size_t{256} * 1024 * 1024 || current_size == size_t{8} * 1024 * 1024) {
+          ++code_caches;
+          executable_cache |= current_executable;
+        }
+        if (current_size == 0x10000 * 16) ++dispatch_tables;
+        current = nullptr;
+      };
+      MEMORY_BASIC_INFORMATION info;
+      auto* at = static_cast<char*>(si.lpMinimumApplicationAddress);
+      while (at < si.lpMaximumApplicationAddress &&
+             VirtualQuery(at, &info, sizeof(info)) == sizeof(info)) {
+        at = static_cast<char*>(info.BaseAddress) + info.RegionSize;
+        if (info.State == MEM_FREE) continue;
+        if (info.AllocationBase != current) {
+          finish();
+          if (is_private(info.AllocationBase) == 0) continue;
+          current = info.AllocationBase;
+          current_size = 0;
+          current_executable = false;
+        }
+        current_size += info.RegionSize;
+        current_executable |= info.State == MEM_COMMIT && info.Protect == PAGE_EXECUTE_READWRITE;
+      }
+      finish();
+      char detail[128];
+      std::snprintf(detail, sizeof(detail), "%zu allocation(s): %zu code cache(s), %zu dispatch table(s)",
+                    allocations, code_caches, dispatch_tables);
+      Check("code caches (committed executable) are the translator's own",
+            code_caches > 0 && executable_cache, detail);
+      Check("fast dispatch tables are the translator's own", dispatch_tables > 0, detail);
+      uint32_t code[] = {AddX(0, 0, 1), kRet};
+      void* fn = GuestPage(code, 2);
+      api->add_code(fn, sizeof(code), "private_entry");
+      void* stub = api->host_entry(fn);
+      bool stub_private = false;
+      if (stub != nullptr && VirtualQuery(stub, &info, sizeof(info)) == sizeof(info)) {
+        stub_private = is_private(info.AllocationBase) != 0;
+      }
+      Check("host_entry stub pages are the translator's own", stub_private);
+      bool guest_private = true;
+      if (VirtualQuery(fn, &info, sizeof(info)) == sizeof(info)) {
+        guest_private = is_private(info.AllocationBase) != 0;
+      }
+      void* plain = VirtualAlloc(nullptr, 0x10000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+      Check("guest memory, the DLL's image and other host memory are not",
+            !guest_private && is_private(dll) == 0 && plain != nullptr && is_private(plain) == 0 &&
+                is_private(nullptr) == 0);
+      if (plain != nullptr) VirtualFree(plain, 0, MEM_RELEASE);
+
+      // A nested Jit on a thread that exits: its Env is pooled
+      // (DropNestedJits) or freed, which frees the nested Jit's code cache and
+      // dispatch table; dynarmic reports both before it frees them, so
+      // neither base stays the translator's. Otherwise the next allocation
+      // at that base (another library's, the app's) would be hidden.
+      uint32_t inner[] = {AddX(0, 0, 1), kRet};
+      g_nested_inner = GuestPage(inner, 2);
+      api->add_code(g_nested_inner, sizeof(inner), "nested_inner");
+      // sub sp,sp,#16; str x30,[sp]; mov x16,x2; blr x16; ldr x30,[sp];
+      // add sp,sp,#16; ret
+      uint32_t outer[] = {0xD10043FFu, 0xF90003FEu, 0xAA0203F0u, kBlrX16,
+                          0xF94003FEu, 0x910043FFu, kRet};
+      static void* s_outer = GuestPage(outer, 7);
+      api->add_code(s_outer, sizeof(outer), "nested_outer");
+      static void* s_tramp = bind(reinterpret_cast<void*>(&host_nested));
+      g_nested_api = api;
+      g_nested_is_private = is_private;
+      const std::set<const void*> caches_before =
+          PrivateAllocations(is_private, size_t{8} * 1024 * 1024);
+      const std::set<const void*> tables_before = PrivateAllocations(is_private, size_t{0x10000} * 16);
+      static uint64_t s_nested_result = 0;
+      HANDLE thread = CreateThread(
+          nullptr, 0,
+          [](void*) -> DWORD {
+            uint64_t args[3] = {30, 12, reinterpret_cast<uint64_t>(s_tramp)};
+            s_nested_result = g_nested_api->call(s_outer, args, 3);
+            return 0;
+          },
+          nullptr, 0, nullptr);
+      RequireHarness(s_tramp != nullptr && thread != nullptr, "create the nested-Jit thread");
+      RequireHarness(WaitForSingleObject(thread, 60000) == WAIT_OBJECT_0,
+                     "the nested-Jit thread ended within 60 seconds");
+      CloseHandle(thread);
+      std::vector<const void*> nested_caches, nested_tables;
+      for (const void* base : g_nested_caches) {
+        if (caches_before.count(base) == 0) nested_caches.push_back(base);
+      }
+      for (const void* base : g_nested_tables) {
+        if (tables_before.count(base) == 0) nested_tables.push_back(base);
+      }
+      Check("host -> guest -> host -> guest made a nested Jit's code cache (30+12)",
+            s_nested_result == 42 && !nested_caches.empty());
+      bool caches_gone = !nested_caches.empty();
+      for (const void* base : nested_caches) caches_gone &= is_private(base) == 0;
+      Check("a freed nested code cache is no longer the translator's", caches_gone);
+      size_t tables_gone = 0;
+      for (const void* base : nested_tables) tables_gone += is_private(base) == 0;
+      Check("a freed nested dispatch table is no longer the translator's", tables_gone > 0);
+      // Another allocation at the freed cache's base (the address reused).
+      bool reused_private = false, reused = false;
+      for (const void* base : nested_caches) {
+        void* again = VirtualAlloc(const_cast<void*>(base), 0x10000, MEM_COMMIT | MEM_RESERVE,
+                                   PAGE_READWRITE);
+        if (again == nullptr) continue;
+        reused = true;
+        reused_private |= is_private(again) != 0;
+        VirtualFree(again, 0, MEM_RELEASE);
+      }
+      if (reused) {
+        Check("a new allocation at a freed code cache's base is not the translator's",
+              !reused_private);
+      } else {
+        std::printf("INFO  the freed code caches' bases were taken again before the check\n");
+      }
     }
   }
 

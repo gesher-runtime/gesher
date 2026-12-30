@@ -19,6 +19,8 @@
 #include <gesher/bionic_shim.h>
 #include <gesher/elf_loader.h>
 
+#include <windows.h>
+
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -59,6 +61,96 @@ HOST_SYSV static uint64_t HostTwo() { return 2; }
 // itself: the selftest's test_host_pointer calls it directly.
 HOST_SYSV static size_t HostStrlen(const char* s) { return std::strlen(s); }
 
+// The translator's own allocations (#1007), for the selftest's check of
+// /proc/self/maps and mincore/msync/madvise (tests/native/arm64_abi_test.c),
+// through gesher_arm64.dll's gesher_arm64_private_allocation. nullptr when no
+// translator DLL is loaded (the native arm64 bridge has none).
+using PrivateAllocationFn = int (*)(const void*);
+static PrivateAllocationFn TranslatorPrivateQuery() {
+  HMODULE dll = GetModuleHandleA("gesher_arm64.dll");
+  return dll != nullptr ? reinterpret_cast<PrivateAllocationFn>(reinterpret_cast<void*>(
+                              GetProcAddress(dll, "gesher_arm64_private_allocation")))
+                        : nullptr;
+}
+// How many of the allocations that [start, end) meets are the translator's
+// own; -1 without the query.
+HOST_SYSV static int64_t HostTranslatorPrivate(uint64_t start, uint64_t end) {
+  PrivateAllocationFn query = TranslatorPrivateQuery();
+  if (query == nullptr) return -1;
+  int64_t count = 0;
+  const void* last = nullptr;
+  MEMORY_BASIC_INFORMATION info;
+  for (uint64_t at = start; at < end;) {
+    if (VirtualQuery(reinterpret_cast<void*>(at), &info, sizeof(info)) != sizeof(info)) break;
+    if (info.State != MEM_FREE && info.AllocationBase != last) {
+      last = info.AllocationBase;
+      if (query(info.AllocationBase) != 0) ++count;
+    }
+    const uint64_t next = reinterpret_cast<uint64_t>(info.BaseAddress) + info.RegionSize;
+    if (next <= at) break;
+    at = next;
+  }
+  return count;
+}
+// A host-only page of Gesher's own (as the JNI bridge's stub pages): `op` 1
+// allocates one and hides it from the guest (returns its address), 0 shows
+// the page at `address` again, 2 frees it.
+extern "C" void gesher_procfs_hide_allocation(const void* allocation_base, int hide);
+HOST_SYSV static uint64_t HostHiddenPage(uint64_t address, int op) {
+  void* page = reinterpret_cast<void*>(address);
+  switch (op) {
+    case 1:
+      page = VirtualAlloc(nullptr, 0x10000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+      if (page != nullptr) gesher_procfs_hide_allocation(page, 1);
+      return reinterpret_cast<uint64_t>(page);
+    case 0:
+      gesher_procfs_hide_allocation(page, 0);
+      return 1;
+    default:
+      return page != nullptr && VirtualFree(page, 0, MEM_RELEASE) ? 1 : 0;
+  }
+}
+// How many of the process's allocations are the translator's own (-1 without
+// the query), with the base and the size (reserved included) of the largest.
+HOST_SYSV static int64_t HostTranslatorPrivateSample(uint64_t* base, uint64_t* size) {
+  PrivateAllocationFn query = TranslatorPrivateQuery();
+  *base = 0;
+  *size = 0;
+  if (query == nullptr) return -1;
+  SYSTEM_INFO si;
+  GetSystemInfo(&si);
+  int64_t count = 0;
+  const void* current = nullptr;
+  uint64_t current_size = 0;
+  auto finish = [&] {
+    if (current != nullptr && current_size > *size) {
+      *base = reinterpret_cast<uint64_t>(current);
+      *size = current_size;
+    }
+    current = nullptr;
+    current_size = 0;
+  };
+  MEMORY_BASIC_INFORMATION info;
+  auto* at = static_cast<char*>(si.lpMinimumApplicationAddress);
+  while (at < si.lpMaximumApplicationAddress &&
+         VirtualQuery(at, &info, sizeof(info)) == sizeof(info)) {
+    at = static_cast<char*>(info.BaseAddress) + info.RegionSize;
+    if (info.State == MEM_FREE) continue;
+    if (info.AllocationBase == current) {
+      current_size += info.RegionSize;
+      continue;
+    }
+    finish();
+    if (query(info.AllocationBase) != 0) {
+      ++count;
+      current = info.AllocationBase;
+      current_size = info.RegionSize;
+    }
+  }
+  finish();
+  return count;
+}
+
 int main(int argc, char** argv) {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   if (argc < 2) {
@@ -68,6 +160,11 @@ int main(int argc, char** argv) {
 
   gesher::bionic::InstallBionicShim();
   gesher::bionic::AddBionicSymbol("gesher_test_host_strlen", reinterpret_cast<void*>(&HostStrlen));
+  gesher::bionic::AddBionicSymbol("gesher_test_translator_private",
+                                  reinterpret_cast<void*>(&HostTranslatorPrivate));
+  gesher::bionic::AddBionicSymbol("gesher_test_translator_private_sample",
+                                  reinterpret_cast<void*>(&HostTranslatorPrivateSample));
+  gesher::bionic::AddBionicSymbol("gesher_test_hidden_page", reinterpret_cast<void*>(&HostHiddenPage));
   Check("arm64 translator available", arm64::EnsureLoaded());
 #if defined(__x86_64__)
   // Host (x86_64) code in the same process keeps the host CPU in getauxval

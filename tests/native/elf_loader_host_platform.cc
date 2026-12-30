@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <map>
+#include <set>
 #include <vector>
 
 namespace {
@@ -16,6 +17,10 @@ constexpr size_t kPage = 4096;
 size_t Rounded(size_t n) { return (n + kPage - 1) & ~(kPage - 1); }
 std::mutex platform_mutex;
 std::map<uintptr_t, size_t> reservations;
+// gesher-base's table of host-only allocations the app's maps lists as
+// `---p` reservations (procfs.cc, #1007): each is hidden once, and shown
+// again before its VirtualFree.
+std::set<const void*> hidden_allocations;
 std::array<FlsCallback, 64> fls_callbacks{};
 std::atomic<DWORD> next_thread{1}, next_tls{0}, next_fls{0};
 std::atomic<bool> fail_next_protection{false};
@@ -85,6 +90,9 @@ BOOL VirtualFree(void* address, size_t size, DWORD type) {
   auto it = reservations.find(reinterpret_cast<uintptr_t>(address));
   if (type == MEM_RELEASE) {
     if (it == reservations.end() || size != 0) return FALSE;
+    // A hidden allocation freed while still hidden would hide whatever is
+    // allocated at its base next (procfs.cc, #1007).
+    if (hidden_allocations.count(address) != 0) std::abort();
     if (munmap(address, it->second) != 0) return FALSE;
     reservations.erase(it); return TRUE;
   }
@@ -172,7 +180,20 @@ extern "C" int gesher_mmap_replaced_private_pages() { return 0; }
 // The host keeps no gesher-base mapping records, so no span is known to be
 // one of its mappings that MAP_FIXED replaces in place (mman.cc).
 extern "C" int gesher_mmap_fixed_replaces(const void*, size_t) { return 0; }
+extern "C" void gesher_procfs_hide_allocation(const void* allocation_base, int hide) {
+  std::lock_guard<std::mutex> lock(platform_mutex);
+  if (hide != 0) {
+    if (reservations.count(reinterpret_cast<uintptr_t>(allocation_base)) == 0 ||
+        !hidden_allocations.insert(allocation_base).second) std::abort();
+  } else {
+    hidden_allocations.erase(allocation_base);
+  }
+}
 namespace elf_host_platform {
+std::vector<const void*> HiddenAllocations() {
+  std::lock_guard<std::mutex> lock(platform_mutex);
+  return {hidden_allocations.begin(), hidden_allocations.end()};
+}
 void FailNextVirtualProtect() { fail_next_protection = true; }
 size_t LiveReservations() { std::lock_guard<std::mutex> lock(platform_mutex); return reservations.size(); }
 size_t ReservedBytes() {

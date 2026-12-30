@@ -22,6 +22,12 @@ static void* VirtualAlloc(void*, size_t size, DWORD, DWORD) {
   stub_pages.push_back(std::calloc(1, size));
   return stub_pages.back();
 }
+// The app's /proc/self/maps lists each stub page as a `---p` reservation
+// (procfs.cc, #1007).
+static std::vector<const void*> hidden_pages;  // under the cache's own lock
+static void gesher_procfs_hide_allocation(const void* allocation_base, int hide) {
+  if (hide != 0) hidden_pages.push_back(allocation_base);
+}
 static HANDLE GetCurrentProcess() { return nullptr; }
 static void FlushInstructionCache(HANDLE, const void*, size_t) {}
 
@@ -138,6 +144,9 @@ int main() {
   stop = true;
   for (auto& reader : readers) reader.join();
   Check("concurrent lookups always get a stub for the current entry", wrong.load() == 0);
+  Check("every stub page is hidden from the app's maps",
+        !stub_pages.empty() &&
+            std::vector<const void*>(stub_pages.begin(), stub_pages.end()) == hidden_pages);
 
   std::printf("JNI stub retirement: %d checks, %d failures\n", checks, failures);
   return failures ? 1 : 0;

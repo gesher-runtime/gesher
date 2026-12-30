@@ -174,6 +174,7 @@ SCRIPT_GROUPS = {
     'tools/test_touchpad_pinch_contracts.py': {'platform'},
     'tools/test_msync_contracts.py': {'native'},
     'tools/test_mincore_contracts.py': {'native'},
+    'tools/test_procfs_hidden_allocations.py': {'native'},
     'tools/test_native_library_paths.py': {'java'},
     'tools/test_native_metadata_hot_paths.py': {'native'},
     'tools/test_native_window_dispatch.py': {'media'},

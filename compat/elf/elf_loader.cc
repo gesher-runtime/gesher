@@ -48,6 +48,10 @@ extern "C" int gesher_mmap_placeholders(void);
 // Whether mmap(addr, length, ..., MAP_PRIVATE | MAP_FIXED, ...) replaces only
 // gesher-base's own mappings there (compat/posix/src/mman.cc).
 extern "C" int gesher_mmap_fixed_replaces(const void* addr, size_t length);
+// Host-only pages that the app's /proc/self/maps lists only as a `---p`
+// reservation it may not change (compat/posix/src/procfs.cc and mman.cc,
+// #1007): hide 1 after the allocation, 0 before it is freed.
+extern "C" void gesher_procfs_hide_allocation(const void* allocation_base, int hide);
 
 // DT_RELR's entry type; this elf.h predates it.
 using Elf64_Relr = uint64_t;
@@ -535,6 +539,11 @@ void* MakeUnresolvedStub(Library* lib, const char* name) {
     auto* page = static_cast<uint8_t*>(
         VirtualAlloc(nullptr, kStubPageSize, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
     if (page == nullptr) return nullptr;
+    // x86-64 code only Gesher runs: a device has no such anonymous rwx page,
+    // and a shield that walks those would meet it (#1007), so maps lists it
+    // as a `---p` reservation. Shown again before ReleaseUnresolvedImports
+    // frees it.
+    gesher_procfs_hide_allocation(page, 1);
     lib->unresolved_pages.push_back(page);
     lib->unresolved_page_used = 0;
   }
@@ -2145,7 +2154,10 @@ void ReleaseUnresolvedImports(Library* lib) {
   for (void* stub : lib->unresolved_functions) {
     if (lib->is_aarch64) gesher::arm64::UnbindHostFunction(stub);
   }
-  for (uint8_t* page : lib->unresolved_pages) VirtualFree(page, 0, MEM_RELEASE);
+  for (uint8_t* page : lib->unresolved_pages) {
+    gesher_procfs_hide_allocation(page, 0);
+    VirtualFree(page, 0, MEM_RELEASE);
+  }
   if (lib->unresolved_data != nullptr) {
     {
       std::lock_guard<std::mutex> lock(g_data_mutex);
