@@ -163,7 +163,7 @@ CHOICE_ROUTING = {
         r'String\[\]\s+labels\s*,\s*boolean\[\]\s+enabled\s*,\s*int\s+ownerPid\s*,\s*'
         r'BooleanSupplier\s+active\s*\)',
         'if (DesktopFiles.enabled()) return DesktopFiles.chooseOrUnavailable(requester, title, '
-        'labels, enabled, ownerPid, active);', 'nativeChoose('),
+        'labels, enabled, ownerPid, active, SystemServer::log);', 'nativeChoose('),
 }
 
 

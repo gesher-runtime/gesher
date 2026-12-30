@@ -4,6 +4,7 @@ package com.gesher.server;
 import java.io.*;
 import java.nio.file.*;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 
 /** Real desktop filesystem operations through the closed WTS-user helper. */
 public final class DesktopFiles {
@@ -119,14 +120,15 @@ public final class DesktopFiles {
     /**
      * IntentChooser.HOST's question on the installed device: {@link #choose}, with a
      * dialog the helper did not show (or a helper that cannot be reached) logged and
-     * answered as {@link #CHOICE_UNAVAILABLE}, IntentChooser's UNAVAILABLE.
+     * answered as {@link #CHOICE_UNAVAILABLE}, IntentChooser's UNAVAILABLE. The caller
+     * passes the log (SystemServer.log), so this class stays free of the system server.
      */
     static int chooseOrUnavailable(String requester, String title, String[] labels,
-            boolean[] enabled, int ownerPid, BooleanSupplier active) {
+            boolean[] enabled, int ownerPid, BooleanSupplier active, Consumer<String> log) {
         try {
             return choose(requester, title, labels, enabled, ownerPid, active);
         } catch (IOException | LinkageError unavailable) {
-            SystemServer.log("intent chooser: " + requester + ": no dialog in the desktop session: "
+            log.accept("intent chooser: " + requester + ": no dialog in the desktop session: "
                     + unavailable.getMessage());
             return CHOICE_UNAVAILABLE;
         }

@@ -385,7 +385,7 @@ public final class CameraImagePickerHost {
             DesktopFiles.chooseNative = helper(call, () -> new String[] {"1", "0"});
             SystemServer.LOG.clear();
             int row = DesktopFiles.chooseOrUnavailable("com.example.bank", "Camera or image?",
-                    labels, enabled, 4242, active);
+                    labels, enabled, 4242, active, SystemServer::log);
             check(row == 1 && "com.example.bank".equals(call.requester)
                     && "Camera or image?".equals(call.title)
                     && "117:Use the PC camera127:Choose an image from the PC".equals(call.rows)
@@ -394,12 +394,12 @@ public final class CameraImagePickerHost {
                             + call.rows + " " + call.ownerPid + " " + SystemServer.LOG);
 
             DesktopFiles.chooseNative = helper(call, () -> new String[] {"-1", "0"});
-            check(DesktopFiles.chooseOrUnavailable("com.example.bank", "t", labels, enabled, 1, active)
+            check(DesktopFiles.chooseOrUnavailable("com.example.bank", "t", labels, enabled, 1, active, SystemServer::log)
                     == IntentChooser.CANCELED && SystemServer.LOG.isEmpty(),
                     "a cancel in the desktop session is a cancel, not logged as no dialog");
 
             DesktopFiles.chooseNative = helper(call, () -> new String[] {"-3", "5"});
-            check(DesktopFiles.chooseOrUnavailable("com.example.bank", "t", labels, enabled, 1, active)
+            check(DesktopFiles.chooseOrUnavailable("com.example.bank", "t", labels, enabled, 1, active, SystemServer::log)
                     == IntentChooser.UNAVAILABLE
                     && SystemServer.LOG.equals(List.of("intent chooser: com.example.bank: no dialog in"
                             + " the desktop session: the desktop session showed no dialog (Windows error 5)")),
@@ -410,7 +410,7 @@ public final class CameraImagePickerHost {
             DesktopFiles.chooseNative = helper(call, () -> {
                 throw new IOException("The pipe has been ended");
             });
-            check(DesktopFiles.chooseOrUnavailable("com.example.bank", "t", labels, enabled, 1, active)
+            check(DesktopFiles.chooseOrUnavailable("com.example.bank", "t", labels, enabled, 1, active, SystemServer::log)
                     == IntentChooser.UNAVAILABLE
                     && SystemServer.LOG.equals(List.of("intent chooser: com.example.bank: no dialog in"
                             + " the desktop session: The pipe has been ended")),
@@ -419,7 +419,7 @@ public final class CameraImagePickerHost {
             SystemServer.LOG.clear();
             DesktopFiles.chooseNative = helper(call, () -> new String[] {"1", "0"});
             check(DesktopFiles.chooseOrUnavailable("com.example.bank", "t", labels,
-                    new boolean[] {true, false}, 1, active) == IntentChooser.UNAVAILABLE
+                    new boolean[] {true, false}, 1, active, SystemServer::log) == IntentChooser.UNAVAILABLE
                     && SystemServer.LOG.equals(List.of("intent chooser: com.example.bank: no dialog in"
                             + " the desktop session: Invalid desktop choice answer: row 1 is disabled")),
                     "a disabled row in the helper's answer is no answer, logged: " + SystemServer.LOG);
@@ -428,7 +428,7 @@ public final class CameraImagePickerHost {
             // runtime without services_natives.cc's registration, is UNAVAILABLE too.
             SystemServer.LOG.clear();
             DesktopFiles.chooseNative = real;
-            check(DesktopFiles.chooseOrUnavailable("com.example.bank", "t", labels, enabled, 1, active)
+            check(DesktopFiles.chooseOrUnavailable("com.example.bank", "t", labels, enabled, 1, active, SystemServer::log)
                     == IntentChooser.UNAVAILABLE && SystemServer.LOG.size() == 1
                     && SystemServer.LOG.get(0).startsWith(
                             "intent chooser: com.example.bank: no dialog in the desktop session: ")

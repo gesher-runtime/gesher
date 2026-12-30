@@ -56,7 +56,7 @@ final class IntentChooser {
         @Override public int choose(String requester, String title, String[] labels,
                 boolean[] enabled, int ownerPid, BooleanSupplier active) {
             // tools/test_desktop_operations.py pins both DesktopFiles.enabled() guards.
-            if (DesktopFiles.enabled()) return DesktopFiles.chooseOrUnavailable(requester, title, labels, enabled, ownerPid, active);
+            if (DesktopFiles.enabled()) return DesktopFiles.chooseOrUnavailable(requester, title, labels, enabled, ownerPid, active, SystemServer::log);
             return nativeChoose(requester, title, labels, enabled, ownerPid, active);
         }
     };
