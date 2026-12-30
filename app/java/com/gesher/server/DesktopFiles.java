@@ -42,7 +42,7 @@ public final class DesktopFiles {
         String[] choose(String requester, String title, String rows, int ownerPid,
                 BooleanSupplier active) throws IOException;
     }
-    static ChooseNative chooseNative = DesktopFiles::nativeChoose;
+    static volatile ChooseNative chooseNative = DesktopFiles::nativeChoose;
     private static boolean explicitDrive(String path) {
         return path.matches("/mnt/[A-Za-z](?:/.*)?") || path.startsWith("/mnt/unc/");
     }

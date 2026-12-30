@@ -431,7 +431,8 @@ public final class CameraImagePickerHost {
             check(DesktopFiles.chooseOrUnavailable("com.example.bank", "t", labels, enabled, 1, active)
                     == IntentChooser.UNAVAILABLE && SystemServer.LOG.size() == 1
                     && SystemServer.LOG.get(0).startsWith(
-                            "intent chooser: com.example.bank: no dialog in the desktop session: "),
+                            "intent chooser: com.example.bank: no dialog in the desktop session: ")
+                    && SystemServer.LOG.get(0).contains("com.gesher.server.DesktopFiles.nativeChoose("),
                     "a native that is not linked is UNAVAILABLE, logged: " + SystemServer.LOG);
         } finally {
             DesktopFiles.chooseNative = real;

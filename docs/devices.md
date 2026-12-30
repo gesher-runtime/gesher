@@ -582,8 +582,8 @@ photograph a document such as a cheque. The Control Center's Camera card has
   handling.
   `tests/native/desktop_filesystem_host_test.cc` runs the real helper: it refuses
   each malformed `kChoose` question before any window opens, and a well-formed
-  question whose caller ends before the dialog is a cancel with no window. The
-  Windows question and file picker on an installed device and an app's live use
+  question whose caller ends before the dialog is a cancel (the dialog checks its
+  caller before it creates a window). The Windows question and file picker on an installed device and an app's live use
   of the frames are not exercised in CI.
 - `tools/test_legacy_camera_image_picker.py` runs the complete production legacy
   camera session, preview threads and selected-image source with host adapters

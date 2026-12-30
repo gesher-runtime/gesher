@@ -83,7 +83,8 @@ the user's session, owned by the requesting app's window as the document picker 
 Every user of the dialog goes that way: `ACTION_CHOOSER`, the camera source question
 ([devices.md](devices.md)), and the Wi-Fi and USB choices. The helper checks every
 argument before any window opens and answers the row, a cancel, or that no dialog
-opened (`UNAVAILABLE`, logged with its Windows error). There the dialog counts as
+opened (`UNAVAILABLE`, logged with its Windows error); an answer naming a row the
+question disabled is treated as no dialog. There the dialog counts as
 available without a probe, so a helper that cannot show it ends an admitted chooser
 as a cancel rather than `START_INTENT_NOT_RESOLVED`. A question longer than one
 desktop request (about 32,000 UTF-16 units) is not sent and is `UNAVAILABLE` too.

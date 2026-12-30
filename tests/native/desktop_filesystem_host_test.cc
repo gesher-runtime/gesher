@@ -269,7 +269,7 @@ int wmain(int argc, wchar_t **argv) {
     // A well-formed question reaches the dialog (choice_dialog.h), which
     // checks its caller again before it creates a window: the caller alive for
     // the request (the first check), ended for the dialog (the second), is a
-    // cancel with no Windows error and no window.
+    // cancel with no Windows error (the dialog checks its caller before it creates a window).
     ended_after.store(2);
     Need(query(fs::kChoose, {L"p", L"t", ok, L"1"}, 0, nullptr, &result) == 0 &&
              result == std::vector<std::wstring>{L"-1", L"0"} &&
