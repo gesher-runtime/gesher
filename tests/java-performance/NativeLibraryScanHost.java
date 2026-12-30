@@ -46,6 +46,26 @@ public final class NativeLibraryScanHost {
             check("x86_64".equals(NativeLibs.abiFor(x64.toString(), root.resolve("missing.apk").toString())),
                     "Preferred ABI retains early return");
             check(CountingZipFile.opens == 1 && CountingZipFile.entries == 2001, "Preferred ABI never opens later missing file");
+            Path code = root.resolve("code");
+            Path libs = Files.createDirectories(code.resolve("lib").resolve("x86_64"));
+            Path sealed = Files.write(libs.resolve("libsample.so"), new byte[0]);
+            // Reflection keeps --source-ref runs against sources without the repair compiling.
+            java.lang.reflect.Method seal = null;
+            try {
+                seal = NativeLibs.class.getMethod("sealInstalled", String.class, String[].class);
+            } catch (NoSuchMethodException older) {
+                System.out.println("NativeLibs repair check skipped: no installed-library repair");
+            }
+            if (seal != null && sealed.toFile().setReadOnly() && !sealed.toFile().canWrite()) {
+                CountingZipFile.reset();
+                check(((java.util.List<?>) seal.invoke(null, code.toString(), new String[] {x64.toString()}))
+                        .isEmpty(), "Read-only libraries need no repair");
+                System.out.println("NativeLibs repair, nothing writable: opens=" + CountingZipFile.opens);
+                check(CountingZipFile.opens == 0, "Boot repair opens no archive when no library is writable");
+                sealed.toFile().setWritable(true);
+            } else if (seal != null) {
+                System.out.println("NativeLibs repair check skipped: this user can write read-only files");
+            }
             System.out.println("NativeLibraryScanHost all passed: " + checks + " checks");
         } finally {
             try (java.util.stream.Stream<Path> paths = Files.walk(root)) {

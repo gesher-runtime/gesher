@@ -80,8 +80,10 @@ def main() -> None:
                 main_classes = ['gesher.services.StandInDispatchTest', 'gesher.performance.StandInAllocationsHost']
             else:
                 # Preserve java.util.zip.ZipFile for types; instrument only its constructor.
+                # ABI selection and extraction open archives; the installed-library repair
+                # (sealInstalled) adds a third site. Older --source-ref sources have two.
                 needle = 'import java.util.zip.ZipFile;'
-                if source.count(needle) != 1 or source.count('new ZipFile(') != 2:
+                if source.count(needle) != 1 or source.count('new ZipFile(') not in (2, 3):
                     raise ValueError('ZIP construction boundaries changed')
                 source = source.replace(needle, needle + '\nimport gesher.performance.CountingZipFile;')
                 source = source.replace('new ZipFile(', 'new CountingZipFile(')
