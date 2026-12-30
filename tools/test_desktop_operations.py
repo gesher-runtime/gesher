@@ -20,6 +20,13 @@ choice dialog) and the file open have natives of their own in services_natives.c
 which pass the operation as a number: each DesktopFiles_<name> must pass the
 number of k<Name> (DesktopFiles_choose and kChoose), and a Java constant of that
 name, if any, must have it too (CHOOSE).
+
+IntentChooser.HOST's dialog goes to the desktop-user helper on the installed
+device (#987): its available() answers true and its choose(..., ownerPid, ...)
+returns DesktopFiles.chooseOrUnavailable(...) when DesktopFiles.enabled(), before
+the in-process natives, and its choose without an owner passes 0 to that one.
+HOST needs the Android framework, so these guards are checked in the source;
+tools/test_camera_image_picker.py runs chooseOrUnavailable itself.
 """
 from __future__ import annotations
 
@@ -36,6 +43,7 @@ SETTINGS_INTENTS = ROOT / 'app/java/com/gesher/server/SettingsIntents.java'
 ATM_SERVICE = ROOT / 'app/java/com/gesher/server/ActivityTaskManagerService.java'
 WINDOWS_LOCATION = ROOT / 'app/java/com/gesher/server/WindowsLocation.java'
 SERVICES_NATIVES = ROOT / 'compat/framework/services_natives.cc'
+INTENT_CHOOSER = ROOT / 'app/java/com/gesher/server/IntentChooser.java'
 # services_natives.cc's DesktopFiles natives with an operation number of their own.
 NATIVE_OPERATIONS = {'open': 'OPEN', 'pick': 'PICK', 'frame': 'FRAME', 'choose': 'CHOOSE'}
 
@@ -119,6 +127,70 @@ def check_native_operations(text: str, wire: dict[str, int], constants: dict[str
     return checked
 
 
+def braced(text: str, start: int) -> str | None:
+    """The text inside the braces that open at or after start (no braces in strings)."""
+    opening = text.find('{', start)
+    if opening < 0:
+        return None
+    depth = 0
+    for index in range(opening, len(text)):
+        if text[index] == '{':
+            depth += 1
+        elif text[index] == '}':
+            depth -= 1
+            if depth == 0:
+                return text[opening + 1:index]
+    return None
+
+
+def statements(body: str) -> str:
+    """The body without comments, its whitespace collapsed."""
+    body = re.sub(r'/\*.*?\*/', ' ', body, flags=re.S)
+    body = re.sub(r'//[^\n]*', ' ', body)
+    return ' '.join(body.split())
+
+
+# IntentChooser.HOST's methods and the statement each must begin with (#987).
+CHOICE_ROUTING = {
+    'available()': (r'public\s+boolean\s+available\s*\(\s*\)',
+                    'if (DesktopFiles.enabled()) return true;', 'nativeAvailable('),
+    'choose(..., active)': (
+        r'public\s+int\s+choose\s*\(\s*String\s+requester\s*,\s*String\s+title\s*,\s*'
+        r'String\[\]\s+labels\s*,\s*boolean\[\]\s+enabled\s*,\s*BooleanSupplier\s+active\s*\)',
+        'return choose(requester, title, labels, enabled, 0, active);', None),
+    'choose(..., ownerPid, active)': (
+        r'public\s+int\s+choose\s*\(\s*String\s+requester\s*,\s*String\s+title\s*,\s*'
+        r'String\[\]\s+labels\s*,\s*boolean\[\]\s+enabled\s*,\s*int\s+ownerPid\s*,\s*'
+        r'BooleanSupplier\s+active\s*\)',
+        'if (DesktopFiles.enabled()) return DesktopFiles.chooseOrUnavailable(requester, title, '
+        'labels, enabled, ownerPid, active);', 'nativeChoose('),
+}
+
+
+def check_choice_routing(text: str, failures: list[str]) -> int:
+    """IntentChooser.HOST asks the desktop-user helper first when DesktopFiles is enabled."""
+    host = re.search(r'static\s+final\s+Dialog\s+HOST\s*=\s*new\s+Dialog\s*\(\s*\)', text)
+    block = braced(text, host.end()) if host else None
+    if block is None:
+        failures.append('IntentChooser.java has no HOST dialog')
+        return 0
+    checked = 0
+    for name, (signature, first, native) in CHOICE_ROUTING.items():
+        methods = list(re.finditer(signature, block))
+        body = braced(block, methods[0].end()) if len(methods) == 1 else None
+        if body is None:
+            failures.append(f'IntentChooser.HOST has no single {name}')
+            continue
+        body = statements(body)
+        if not body.startswith(first):
+            failures.append(f'IntentChooser.HOST.{name} does not begin with "{first}"')
+        elif native and native not in body[len(first):]:
+            failures.append(f'IntentChooser.HOST.{name} has no {native}...) after the desktop guard')
+        else:
+            checked += 1
+    return checked
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -147,10 +219,12 @@ def main() -> int:
                                 f'share operation {wire[operation]}')
     settings_count = 0
     native_count = 0
+    routing_count = 0
     if args.java == JAVA and args.wire == WIRE:
         settings_count = check_settings_uris(failures)
         native_count = check_native_operations(SERVICES_NATIVES.read_text(encoding='utf-8'),
                                                wire, constants, failures)
+        routing_count = check_choice_routing(INTENT_CHOOSER.read_text(encoding='utf-8'), failures)
     for failure in failures:
         print(f'FAIL: {failure}', flush=True)
     if failures or not used:
@@ -158,7 +232,8 @@ def main() -> int:
         return 1
     if settings_count:
         print(f'desktop operations: {len(used)} operations and {native_count} native operation '
-              f'numbers match desktop_filesystem_wire.h; {settings_count} ms-settings URIs match',
+              f'numbers match desktop_filesystem_wire.h; {settings_count} ms-settings URIs match; '
+              f'IntentChooser.HOST routes {routing_count} methods through the desktop helper',
               flush=True)
     else:
         print(f'desktop operations: {len(used)} operations match desktop_filesystem_wire.h', flush=True)

@@ -545,12 +545,13 @@ photograph a document such as a cheque. The Control Center's Camera card has
   picker and the framing preview are shown by the desktop-user helper
   (`gesher-filesystem-host`, `compat/binder/filesystem_desktop_host.cc`) in the
   user's session, owned by the app's window: the question as `kChoose`
-  (`IntentChooser.HOST` through `DesktopFiles.choose`; its arguments are in
-  `compat/binder/desktop_choice_wire.h`), the picker as `kPick` and the preview as
-  `kFrame`. The helper checks the question before any window opens (at most 256
-  rows of at most 2048 UTF-16 units, a requester of at most 1024 and a title of at
-  most 2048, a decimal owner process id) and answers the chosen row, a cancel, or
-  that no dialog opened with its Windows error. A question longer than one desktop
+  (`IntentChooser.HOST` through `DesktopFiles.chooseOrUnavailable`; its arguments
+  are in `compat/binder/desktop_choice_wire.h`), the picker as `kPick` and the
+  preview as `kFrame`. The helper checks the question before any window opens (at
+  most 256 rows of at most 2048 UTF-16 units, a requester of at most 1024 and a
+  title of at most 2048, a decimal owner process id) and answers the chosen row, a
+  cancel, or that no dialog opened with its Windows error; `DesktopFiles` takes an
+  answer that names a row the question disabled as no dialog. A question longer than one desktop
   request (about 32,000 UTF-16 units of text) is not sent.
 - When no question can be shown, a PC camera still opens as without the setting,
   and the log says why: `camera source: <package>: no question dialog (unavailable
@@ -569,14 +570,21 @@ photograph a document such as a cheque. The Control Center's Camera card has
   (the selected-image camera is a rear camera) and whether Gesher Camera is
   installed on a PC without a camera. An app that cached the camera list keeps it.
 - Validation: `tools/test_camera_image_picker.py` runs the production classes
-  (including the Binder round trip and the descriptor) over framework shims, and
+  (including the Binder round trip and the descriptor) over framework shims; it
+  also checks the question's rows as `DesktopFiles` sends them to the desktop-user
+  helper, the answers it accepts (a disabled row is none), each fallback's log
+  line, and `DesktopFiles.chooseOrUnavailable` over a stand-in for the helper's
+  native: what reaches it, and a dialog that did not open, an unreachable helper
+  and an unlinked native each answered as no dialog with a log line.
+  `tools/test_desktop_operations.py` checks that `IntentChooser.HOST` goes to the
+  helper whenever `DesktopFiles` is enabled, and
   `tests/windows/shell/CameraImagePickerChecks.ps1` the Control Center's file
-  handling; it also checks the question's rows as `DesktopFiles` sends them to the
-  desktop-user helper, the answers it accepts, and each fallback's log line.
+  handling.
   `tests/native/desktop_filesystem_host_test.cc` runs the real helper: it refuses
-  each malformed `kChoose` question before any window opens. The Windows question
-  and file picker on an installed device and an app's live use of the frames are
-  not exercised in CI.
+  each malformed `kChoose` question before any window opens, and a well-formed
+  question whose caller ends before the dialog is a cancel with no window. The
+  Windows question and file picker on an installed device and an app's live use
+  of the frames are not exercised in CI.
 - `tools/test_legacy_camera_image_picker.py` runs the complete production legacy
   camera session, preview threads and selected-image source with host adapters
   for framework/graphics, permission checks, surface delivery and JPEG encoding.

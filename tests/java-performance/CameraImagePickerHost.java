@@ -273,9 +273,9 @@ public final class CameraImagePickerHost {
         }
     }
 
-    private static boolean refusedAnswer(String[] answer, int rows, String reason) {
+    private static boolean refusedAnswer(String[] answer, boolean[] enabled, String reason) {
         try {
-            DesktopFiles.chosen(answer, rows);
+            DesktopFiles.chosen(answer, enabled);
             return false;
         } catch (IOException expected) {
             return reason == null || expected.getMessage().contains(reason);
@@ -324,23 +324,119 @@ public final class CameraImagePickerHost {
         check(tooLong(() -> DesktopFiles.chooseRows("p", "t", long16, new boolean[16], 1)),
                 "a question longer than one desktop request is an IOException (no dialog)");
 
-        check(DesktopFiles.chosen(new String[] {"1", "0"}, 2) == 1, "the chosen row");
-        check(DesktopFiles.chosen(new String[] {"0", "0"}, 2) == 0, "the first row");
-        check(DesktopFiles.chosen(new String[] {"-1", "0"}, 2) == IntentChooser.CANCELED,
+        boolean[] both = {true, true};
+        check(DesktopFiles.chosen(new String[] {"1", "0"}, both) == 1, "the chosen row");
+        check(DesktopFiles.chosen(new String[] {"0", "0"}, both) == 0, "the first row");
+        check(DesktopFiles.chosen(new String[] {"-1", "0"}, both) == IntentChooser.CANCELED,
                 "a cancelled question");
-        check(DesktopFiles.chosen(new String[0], 2) == IntentChooser.CANCELED,
+        check(DesktopFiles.chosen(new String[0], both) == IntentChooser.CANCELED,
                 "an ended caller's question is a cancel");
-        check(refusedAnswer(new String[] {"-3", "1400"}, 2, "showed no dialog (Windows error 1400)"),
+        check(refusedAnswer(new String[] {"-3", "1400"}, both, "showed no dialog (Windows error 1400)"),
                 "no dialog in the desktop session is an IOException with the Windows error");
-        check(refusedAnswer(null, 2, null) && refusedAnswer(new String[] {"1"}, 2, null)
-                && refusedAnswer(new String[] {"2", "0"}, 2, null)
-                && refusedAnswer(new String[] {"-2", "0"}, 2, null)
-                && refusedAnswer(new String[] {"+1", "0"}, 2, null)
-                && refusedAnswer(new String[] {" 1", "0"}, 2, null)
-                && refusedAnswer(new String[] {"1", "-5"}, 2, null)
-                && refusedAnswer(new String[] {"1", "0", "0"}, 2, null)
-                && refusedAnswer(new String[] {"99999999999", "0"}, 2, null),
+        check(refusedAnswer(null, both, null) && refusedAnswer(new String[] {"1"}, both, null)
+                && refusedAnswer(new String[] {"2", "0"}, both, null)
+                && refusedAnswer(new String[] {"-2", "0"}, both, null)
+                && refusedAnswer(new String[] {"+1", "0"}, both, null)
+                && refusedAnswer(new String[] {" 1", "0"}, both, null)
+                && refusedAnswer(new String[] {"1", "-5"}, both, null)
+                && refusedAnswer(new String[] {"1", "0", "0"}, both, null)
+                && refusedAnswer(new String[] {"99999999999", "0"}, both, null),
                 "an answer that is not a row, a cancel or no dialog is refused");
+        check(refusedAnswer(new String[] {"1", "0"}, new boolean[] {true, false}, "row 1 is disabled")
+                && DesktopFiles.chosen(new String[] {"0", "0"}, new boolean[] {true, false}) == 0,
+                "an answer naming a disabled row is refused; the enabled row is accepted");
+
+        desktopChoiceRouting();
+    }
+
+    /** A recorded kChoose call: what DesktopFiles passed its native. */
+    private static final class NativeCall {
+        String requester, title, rows;
+        int ownerPid = -1;
+        BooleanSupplier active;
+    }
+
+    private interface Answer { String[] answer() throws IOException; }
+
+    private static DesktopFiles.ChooseNative helper(NativeCall call, Answer answer) {
+        return (requester, title, rows, ownerPid, active) -> {
+            call.requester = requester;
+            call.title = title;
+            call.rows = rows;
+            call.ownerPid = ownerPid;
+            call.active = active;
+            return answer.answer();
+        };
+    }
+
+    /**
+     * IntentChooser.HOST's installed-device path (#987): DesktopFiles.chooseOrUnavailable
+     * hands the question to the helper's native and answers UNAVAILABLE, with a log line,
+     * when no dialog was shown, so CameraSourceService falls back to the camera with a
+     * reason in the log.
+     */
+    private static void desktopChoiceRouting() {
+        DesktopFiles.ChooseNative real = DesktopFiles.chooseNative;
+        String[] labels = {"Use the PC camera", "Choose an image from the PC"};
+        boolean[] enabled = {true, true};
+        BooleanSupplier active = () -> true;
+        try {
+            NativeCall call = new NativeCall();
+            DesktopFiles.chooseNative = helper(call, () -> new String[] {"1", "0"});
+            SystemServer.LOG.clear();
+            int row = DesktopFiles.chooseOrUnavailable("com.example.bank", "Camera or image?",
+                    labels, enabled, 4242, active);
+            check(row == 1 && "com.example.bank".equals(call.requester)
+                    && "Camera or image?".equals(call.title)
+                    && "117:Use the PC camera127:Choose an image from the PC".equals(call.rows)
+                    && call.ownerPid == 4242 && call.active == active && SystemServer.LOG.isEmpty(),
+                    "the requester, title, rows, owner pid and lifetime reach the helper's native: "
+                            + call.rows + " " + call.ownerPid + " " + SystemServer.LOG);
+
+            DesktopFiles.chooseNative = helper(call, () -> new String[] {"-1", "0"});
+            check(DesktopFiles.chooseOrUnavailable("com.example.bank", "t", labels, enabled, 1, active)
+                    == IntentChooser.CANCELED && SystemServer.LOG.isEmpty(),
+                    "a cancel in the desktop session is a cancel, not logged as no dialog");
+
+            DesktopFiles.chooseNative = helper(call, () -> new String[] {"-3", "5"});
+            check(DesktopFiles.chooseOrUnavailable("com.example.bank", "t", labels, enabled, 1, active)
+                    == IntentChooser.UNAVAILABLE
+                    && SystemServer.LOG.equals(List.of("intent chooser: com.example.bank: no dialog in"
+                            + " the desktop session: the desktop session showed no dialog (Windows error 5)")),
+                    "no dialog in the desktop session is UNAVAILABLE with the Windows error logged: "
+                            + SystemServer.LOG);
+
+            SystemServer.LOG.clear();
+            DesktopFiles.chooseNative = helper(call, () -> {
+                throw new IOException("The pipe has been ended");
+            });
+            check(DesktopFiles.chooseOrUnavailable("com.example.bank", "t", labels, enabled, 1, active)
+                    == IntentChooser.UNAVAILABLE
+                    && SystemServer.LOG.equals(List.of("intent chooser: com.example.bank: no dialog in"
+                            + " the desktop session: The pipe has been ended")),
+                    "an unreachable helper is UNAVAILABLE, logged: " + SystemServer.LOG);
+
+            SystemServer.LOG.clear();
+            DesktopFiles.chooseNative = helper(call, () -> new String[] {"1", "0"});
+            check(DesktopFiles.chooseOrUnavailable("com.example.bank", "t", labels,
+                    new boolean[] {true, false}, 1, active) == IntentChooser.UNAVAILABLE
+                    && SystemServer.LOG.equals(List.of("intent chooser: com.example.bank: no dialog in"
+                            + " the desktop session: Invalid desktop choice answer: row 1 is disabled")),
+                    "a disabled row in the helper's answer is no answer, logged: " + SystemServer.LOG);
+
+            // The real native is not registered in this JVM: an UnsatisfiedLinkError, as on a
+            // runtime without services_natives.cc's registration, is UNAVAILABLE too.
+            SystemServer.LOG.clear();
+            DesktopFiles.chooseNative = real;
+            check(DesktopFiles.chooseOrUnavailable("com.example.bank", "t", labels, enabled, 1, active)
+                    == IntentChooser.UNAVAILABLE && SystemServer.LOG.size() == 1
+                    && SystemServer.LOG.get(0).startsWith(
+                            "intent chooser: com.example.bank: no dialog in the desktop session: "),
+                    "a native that is not linked is UNAVAILABLE, logged: " + SystemServer.LOG);
+        } finally {
+            DesktopFiles.chooseNative = real;
+            SystemServer.LOG.clear();
+        }
     }
 
     private static void rows(String requester, String title, String[] labels, boolean[] enabled,

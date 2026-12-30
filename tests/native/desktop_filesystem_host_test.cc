@@ -93,6 +93,11 @@ int wmain(int argc, wchar_t **argv) {
   data_child.reset();
   policy_child.reset();
   std::atomic<bool> complete{false};
+  // The helper asks whether its caller is still alive (media::Check::kLive)
+  // before each request and while a dialog would wait. This fixture's caller
+  // stays alive, except that with ended_after = N the Nth check from then on
+  // answers that it has ended (once).
+  std::atomic<int> ended_after{0};
   std::thread callbacks([&] {
     while (!complete.load()) {
       DWORD available = 0;
@@ -105,7 +110,11 @@ int wmain(int argc, wchar_t **argv) {
       }
       gesher::binder::desktop_media_wire::Policy check{};
       auto deadline = GetTickCount64() + 2000;
-      uint32_t live = 1;
+      int remaining = ended_after.load();
+      while (remaining > 0 &&
+             !ended_after.compare_exchange_weak(remaining, remaining - 1)) {
+      }
+      uint32_t live = remaining == 1 ? 0 : 1;
       if (!launch::Transfer(policy.get(), &check, sizeof(check), false,
                             deadline) ||
           check.check != gesher::binder::desktop_media_wire::Check::kLive ||
@@ -214,7 +223,8 @@ int wmain(int argc, wchar_t **argv) {
          "choice-rows");
     for (const wchar_t *malformed :
          {L"", L"21:a", L"10:", L"101:a", L"1:a", L"11a", L"11:", L"12:a",
-          L"1-1:a", L"1+1:a", L"1 1:a", L"12049:", L"110000:a", L"11:a1"})
+          L"1-1:a", L"1+1:a", L"1 1:a", L"12049:", L"110000:a", L"11:a1",
+          L"11;a", L"11:a11xb"})
       Need(!choice::ParseRows(malformed, &rows), "choice-malformed-rows");
     Need(!choice::ParseRows(std::wstring(L"13:a") + L'\0' + L"b", &rows),
          "choice-row-nul");
@@ -234,7 +244,7 @@ int wmain(int argc, wchar_t **argv) {
          "choice-pid");
     for (const wchar_t *malformed :
          {L"", L"01", L"-1", L"+1", L" 1", L"1 ", L"4294967296",
-          L"12345678901", L"0x10"})
+          L"12345678901", L"0x10", L"1/", L"9:"})
       Need(!choice::ParsePid(malformed, &pid), "choice-malformed-pid");
     const std::wstring ok = L"11:a";
     for (const auto &args : std::vector<std::vector<std::wstring>>{
@@ -256,6 +266,15 @@ int wmain(int argc, wchar_t **argv) {
     Need(query(fs::kChoose, {L"p", L"t", ok, L"1"}, 1, nullptr, &result) ==
              ERROR_INVALID_PARAMETER,
          "reject-choice-flags");
+    // A well-formed question reaches the dialog (choice_dialog.h), which
+    // checks its caller again before it creates a window: the caller alive for
+    // the request (the first check), ended for the dialog (the second), is a
+    // cancel with no Windows error and no window.
+    ended_after.store(2);
+    Need(query(fs::kChoose, {L"p", L"t", ok, L"1"}, 0, nullptr, &result) == 0 &&
+             result == std::vector<std::wstring>{L"-1", L"0"} &&
+             ended_after.load() == 0,
+         "choice-caller-ended-before-dialog");
   }
   const auto a = root + L"\\original.bin", b = root + L"\\renamed.bin",
              dir = root + L"\\folder";

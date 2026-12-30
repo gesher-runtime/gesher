@@ -38,9 +38,10 @@ final class IntentChooser {
     /**
      * Gesher's choice dialog. On the installed device the system server runs in an
      * AppContainer under the runtime identity and cannot show a window to the user: the
-     * desktop-user helper shows the dialog there ({@link DesktopFiles#choose}, kChoose), as
-     * it shows the document picker and the camera image framing. Every user of this dialog
-     * (ACTION_CHOOSER, the camera source question, Wi-Fi and USB choices) goes that way.
+     * desktop-user helper shows the dialog there ({@link DesktopFiles#chooseOrUnavailable},
+     * kChoose), as it shows the document picker and the camera image framing. Every user
+     * of this dialog (ACTION_CHOOSER, the camera source question, Wi-Fi and USB choices)
+     * goes that way.
      */
     static final Dialog HOST = new Dialog() {
         public boolean available() {
@@ -54,21 +55,11 @@ final class IntentChooser {
         }
         @Override public int choose(String requester, String title, String[] labels,
                 boolean[] enabled, int ownerPid, BooleanSupplier active) {
-            if (DesktopFiles.enabled()) return desktopChoose(requester, title, labels, enabled, ownerPid, active);
+            // tools/test_desktop_operations.py pins both DesktopFiles.enabled() guards.
+            if (DesktopFiles.enabled()) return DesktopFiles.chooseOrUnavailable(requester, title, labels, enabled, ownerPid, active);
             return nativeChoose(requester, title, labels, enabled, ownerPid, active);
         }
     };
-    /** {@link #HOST}'s question through the desktop-user helper: no dialog is UNAVAILABLE, logged. */
-    static int desktopChoose(String requester, String title, String[] labels, boolean[] enabled,
-            int ownerPid, BooleanSupplier active) {
-        try {
-            return DesktopFiles.choose(requester, title, labels, enabled, ownerPid, active);
-        } catch (java.io.IOException | LinkageError unavailable) {
-            SystemServer.log("intent chooser: " + requester + ": no dialog in the desktop session: "
-                    + unavailable.getMessage());
-            return UNAVAILABLE;
-        }
-    }
     private static native boolean nativeAvailable();
     private static native int nativeChoose(String requester, String title, String[] labels,
             boolean[] enabled, int ownerPid, BooleanSupplier active);

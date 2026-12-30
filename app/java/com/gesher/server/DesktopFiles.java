@@ -37,6 +37,12 @@ public final class DesktopFiles {
             int frameHeight, int ownerPid, BooleanSupplier active) throws IOException;
     private static native String[] nativeChoose(String requester, String title, String rows,
             int ownerPid, BooleanSupplier active) throws IOException;
+    /** kChoose's native (services_natives.cc); tests stand in for the helper here. */
+    interface ChooseNative {
+        String[] choose(String requester, String title, String rows, int ownerPid,
+                BooleanSupplier active) throws IOException;
+    }
+    static ChooseNative chooseNative = DesktopFiles::nativeChoose;
     private static boolean explicitDrive(String path) {
         return path.matches("/mnt/[A-Za-z](?:/.*)?") || path.startsWith("/mnt/unc/");
     }
@@ -108,7 +114,22 @@ public final class DesktopFiles {
     static int choose(String requester, String title, String[] labels, boolean[] enabled,
             int ownerPid, BooleanSupplier active) throws IOException {
         String rows = chooseRows(requester, title, labels, enabled, ownerPid);
-        return chosen(nativeChoose(requester, title, rows, ownerPid, active), labels.length);
+        return chosen(chooseNative.choose(requester, title, rows, ownerPid, active), enabled);
+    }
+    /**
+     * IntentChooser.HOST's question on the installed device: {@link #choose}, with a
+     * dialog the helper did not show (or a helper that cannot be reached) logged and
+     * answered as {@link #CHOICE_UNAVAILABLE}, IntentChooser's UNAVAILABLE.
+     */
+    static int chooseOrUnavailable(String requester, String title, String[] labels,
+            boolean[] enabled, int ownerPid, BooleanSupplier active) {
+        try {
+            return choose(requester, title, labels, enabled, ownerPid, active);
+        } catch (IOException | LinkageError unavailable) {
+            SystemServer.log("intent chooser: " + requester + ": no dialog in the desktop session: "
+                    + unavailable.getMessage());
+            return CHOICE_UNAVAILABLE;
+        }
     }
     /**
      * desktop_choice_wire.h's rows: each '1' (selectable) or '0', its length in UTF-16
@@ -140,15 +161,21 @@ public final class DesktopFiles {
     private static boolean chooseText(String text, int maximum) {
         return text != null && !text.isEmpty() && text.length() <= maximum && text.indexOf('\0') < 0;
     }
-    /** The helper's answer: a row of {@code rows}, a cancel, or no dialog (an IOException). */
-    static int chosen(String[] answer, int rows) throws IOException {
+    /**
+     * The helper's answer: a selectable row of {@code enabled}, a cancel, or no dialog (an
+     * IOException). A row the question did not offer is no answer either.
+     */
+    static int chosen(String[] answer, boolean[] enabled) throws IOException {
         if (answer == null) throw new IOException("No desktop choice answer");
         if (answer.length == 0) return CHOICE_CANCELED;  // the caller ended
         if (answer.length != 2 || !answer[0].matches("-?[0-9]{1,10}") || !answer[1].matches("[0-9]{1,10}")) {
             throw new IOException("Invalid desktop choice answer");
         }
         long row = Long.parseLong(answer[0]);
-        if (row >= 0 && row < rows) return (int) row;
+        if (row >= 0 && row < enabled.length) {
+            if (!enabled[(int) row]) throw new IOException("Invalid desktop choice answer: row " + row + " is disabled");
+            return (int) row;
+        }
         if (row == CHOICE_CANCELED) return CHOICE_CANCELED;
         if (row == CHOICE_UNAVAILABLE) {
             throw new IOException("the desktop session showed no dialog (Windows error " + answer[1] + ")");
