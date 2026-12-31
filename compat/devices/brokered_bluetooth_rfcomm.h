@@ -80,8 +80,9 @@ inline constexpr int kNotConnected = 10057;    // WSAENOTCONN
 inline void AppendFrame(std::vector<uint8_t>* out, uint32_t type, uint32_t stream,
                         const uint8_t* data = nullptr, size_t size = 0) {
   Header header{kMagic, type, static_cast<uint32_t>(4 + size)};
-  const auto* raw = reinterpret_cast<const uint8_t*>(&header);
-  out->insert(out->end(), raw, raw + sizeof(header));
+  uint8_t raw[sizeof(Header)];
+  std::memcpy(raw, &header, sizeof(raw));
+  out->insert(out->end(), std::begin(raw), std::end(raw));
   PutBig32(out, stream);
   if (size != 0) out->insert(out->end(), data, data + size);
 }
