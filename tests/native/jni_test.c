@@ -25,6 +25,7 @@
 
 #include "jni_argument_callbacks.h"
 #include "jni_getenv_checks.h"
+#include "jni_layout_checks.h"
 
 // ASharedMemory (libandroid, in an app process), as libcutils' memfd regions:
 // created sized and sealed F_SEAL_GROW | F_SEAL_SHRINK; setProt(PROT_READ) adds
@@ -235,6 +236,7 @@ JNIEXPORT jint JNICALL Java_gesher_JniTest_callbacks(JNIEnv* env, jclass cls, jo
   check("GetEnv gives this JNIEnv",
         (*vm)->GetEnv(vm, (void**)&again, JNI_VERSION_1_6) == JNI_OK && again == env);
   check("GetEnv version and interface boundary", jni_getenv_contracts(vm, env));
+  check("JNIEnvExt self_/vm_ and JavaVMExt runtime_ words", jni_device_layout(env, vm));
 
   // Local frames.
   check("PushLocalFrame", (*env)->PushLocalFrame(env, 16) == 0);

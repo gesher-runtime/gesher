@@ -147,6 +147,7 @@ SCRIPT_GROUPS = {
     'tools/test_installation_stop_failure.py': {'platform'},
     'tools/test_jni_argument_storage.py': {'media'},
     'tools/test_jni_getenv_boundary.py': {'native'},
+    'tools/test_jni_proxy_layout.py': {'native'},
     'tools/test_jni_stub_retirement.py': {'native'},
     'tools/test_launcher_log_bounds.py': {'java'},
     'tools/test_launcher_tail_io.py': {'java'},

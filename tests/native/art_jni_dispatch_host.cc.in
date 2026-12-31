@@ -31,6 +31,7 @@ struct IMAGE_NT_HEADERS64 { struct { uint64_t SizeOfImage; } OptionalHeader; };
 alignas(64) uint8_t g_image[kPage]{};
 struct JNINativeInterface { void* entries[kEnvSlots]{}; };
 struct JNIEnv { void* const* functions; };
+struct JavaVM { void* const* functions; };
 @PROXY_ENV@
 // Pinned ART16r4 JNIEnvExt derives from JNIEnv, then stores const self_ and vm_
 // pointers before locals and further runtime state. Represent that prefix with

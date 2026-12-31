@@ -140,19 +140,35 @@ void* g_vm_table[kVmSlots];
 // are called with the same JNIEnv and must still reach the real one (Opera's
 // copy sent every forwarded call back to itself until the stack overflowed).
 // `tag` is the proxy's own address mixed with a constant: a real JNIEnv (ART's
-// JNIEnvExt, larger than a ProxyEnv) holds its runtime pointers there.
+// JNIEnvExt, larger than a ProxyEnv) holds its local reference table there.
+//
+// The words after `functions` are those of ART's JNIEnvExt and JavaVMExt
+// (runtime/jni/jni_env_ext.h, java_vm_ext.h), which some libraries read
+// directly: on a device the JNIEnv an app gets holds `self_` (the Thread*) and
+// then `vm_` (the JavaVMExt*, the JavaVM GetJavaVM gives), and that JavaVM
+// holds `runtime_` (the Runtime*) after its table. AliExpress's libmain.so
+// reads the word at env+16 and then the word after that JavaVM's table
+// (#986); a proxy that kept its tag there gave it a value that is no address,
+// and the read ended the process. So a
+// proxy's `vm` is the proxy JavaVM of its side, whose `runtime` is the
+// process's Runtime, and its `self` is the real JNIEnv's thread.
 struct ProxyEnv {
   static constexpr uintptr_t kTagKey = 0x6745736865724a4eull;  // "NJreheSg"
   ProxyEnv(void* const* table, bool is_guest)
-      : functions(table), real(nullptr),
+      : functions(table), self(nullptr), vm(nullptr), real(nullptr),
         tag(reinterpret_cast<uintptr_t>(this) ^ kTagKey), guest(is_guest) {}
   ProxyEnv(const ProxyEnv&) = delete;
   ProxyEnv& operator=(const ProxyEnv&) = delete;
   void* const* functions;
+  void* self;    // JNIEnvExt::self_
+  JavaVM* vm;    // JNIEnvExt::vm_
   JNIEnv* real;
   const uintptr_t tag;
   const bool guest;
 };
+static_assert(offsetof(ProxyEnv, self) == sizeof(void*) &&
+                  offsetof(ProxyEnv, vm) == 2 * sizeof(void*),
+              "JNIEnvExt's self_ and vm_ follow its table");
 
 // Whether `env` is one of this layer's proxies (of any thread), whatever table
 // it holds now.
@@ -162,9 +178,11 @@ bool IsProxy(JNIEnv* env) {
 }
 struct ProxyVm {
   void* const* functions;
+  void* runtime;  // JavaVMExt::runtime_, set by MirrorRuntime
 };
+static_assert(offsetof(ProxyVm, runtime) == sizeof(void*), "JavaVMExt's runtime_ follows its table");
 
-ProxyVm g_vm{g_vm_table};
+ProxyVm g_vm{g_vm_table, nullptr};
 std::atomic<JavaVM*> g_real_vm{nullptr};
 thread_local ProxyEnv t_env{g_env_table, false};
 
@@ -179,7 +197,7 @@ thread_local ProxyEnv t_env{g_env_table, false};
 // they get (IsGuestEnv / IsGuestVm). x86-64 libraries' path is unchanged.
 void* g_env_table_guest[kEnvSlots];
 void* g_vm_table_guest[kVmSlots];
-ProxyVm g_vm_guest{g_vm_table_guest};
+ProxyVm g_vm_guest{g_vm_table_guest, nullptr};
 thread_local ProxyEnv t_env_guest{g_env_table_guest, true};
 // Whether this thread last entered a guest (only for JNI_GetCreatedJavaVMs,
 // which has no proxy argument to tell by).
@@ -211,10 +229,29 @@ void BuildGuestTables() {
   });
 }
 
-JavaVM* ProxyVmPtr() { return reinterpret_cast<JavaVM*>(&g_vm); }
+// The proxy JavaVMs' `runtime`, once the Runtime exists (before any JNIEnv
+// or JavaVM is handed out; retried while it does not).
+std::atomic<bool> g_runtime_mirrored{false};
+std::mutex g_runtime_mutex;
+void MirrorRuntime() {
+  if (g_runtime_mirrored.load(std::memory_order_acquire)) return;
+  std::lock_guard<std::mutex> lock(g_runtime_mutex);
+  if (g_runtime_mirrored.load(std::memory_order_relaxed)) return;
+  void* runtime = gesher_art_runtime_current();
+  if (runtime == nullptr) return;
+  g_vm.runtime = runtime;
+  g_vm_guest.runtime = runtime;
+  g_runtime_mirrored.store(true, std::memory_order_release);
+}
+
+JavaVM* ProxyVmPtr() {
+  MirrorRuntime();
+  return reinterpret_cast<JavaVM*>(&g_vm);
+}
 
 JavaVM* GuestVmPtr() {
   BuildGuestTables();
+  MirrorRuntime();
   return g_guest_tables_ok ? reinterpret_cast<JavaVM*>(&g_vm_guest) : ProxyVmPtr();
 }
 
@@ -237,11 +274,25 @@ void EnsureThread() {
   gesher::bionic::EnterLoadedCode();
 }
 
+// `proxy` stands for `real` (ART's JNIEnvExt): its JNIEnvExt words as a
+// device's JNIEnv has them, the thread's and the JavaVM of the proxy's side.
+// ART's JNIEnvExt: `self_` is the word right after JNIEnv::functions.
+constexpr std::size_t kJniEnvExtSelfOffset = 8;
+static_assert(sizeof(void*) == kJniEnvExtSelfOffset, "JNIEnvExt layout assumes 64-bit pointers");
+
+void Mirror(ProxyEnv* proxy, JNIEnv* real, JavaVM* vm) {
+  proxy->real = real;
+  void* self = nullptr;
+  if (real != nullptr) std::memcpy(&self, reinterpret_cast<const char*>(real) + kJniEnvExtSelfOffset, sizeof(self));
+  proxy->self = self;
+  proxy->vm = real != nullptr ? vm : nullptr;
+}
+
 JNIEnv* Wrap(JNIEnv* real) {
   if (real == nullptr) return nullptr;
   // A proxy never wraps a proxy (its own forwarding would reach itself).
   if (IsProxy(real)) real = reinterpret_cast<ProxyEnv*>(real)->real;
-  t_env.real = real;
+  Mirror(&t_env, real, ProxyVmPtr());
   return reinterpret_cast<JNIEnv*>(&t_env);
 }
 
@@ -251,8 +302,8 @@ JNIEnv* WrapGuest(JNIEnv* real) {
   BuildGuestTables();
   if (!g_guest_tables_ok) return Wrap(real);
   if (IsProxy(real)) real = reinterpret_cast<ProxyEnv*>(real)->real;
-  t_env.real = real;
-  t_env_guest.real = real;
+  Mirror(&t_env, real, ProxyVmPtr());
+  Mirror(&t_env_guest, real, reinterpret_cast<JavaVM*>(&g_vm_guest));
   return reinterpret_cast<JNIEnv*>(&t_env_guest);
 }
 
@@ -573,8 +624,8 @@ jint SYSV DetachCurrentThreadSysv(JavaVM*) {
   JavaVM* vm = RealVm();
   jint rc = vm->functions->DetachCurrentThread(vm);
   if (rc == JNI_OK) {
-    t_env.real = nullptr;
-    t_env_guest.real = nullptr;
+    Mirror(&t_env, nullptr, nullptr);
+    Mirror(&t_env_guest, nullptr, nullptr);
   }
   return rc;
 }
@@ -678,7 +729,12 @@ JNIEnv* gesher_jni_enter(JNIEnv* env) {
   EnsureThread();
   t_guest_mode = false;
   if (env == nullptr) return env;
-  if (t_env.real == env) return reinterpret_cast<JNIEnv*>(&t_env);
+  if (t_env.real == env) {
+    // The same address may be a new JNIEnvExt (detached and attached again
+    // outside this layer): its thread is read again, never kept.
+    Mirror(&t_env, env, ProxyVmPtr());
+    return reinterpret_cast<JNIEnv*>(&t_env);
+  }
   // Is it this thread's JNIEnv? A @CriticalNative method's first argument is not.
   JavaVM* vm = RealVm();
   void* current = nullptr;
@@ -1301,5 +1357,6 @@ JavaVM* gesher::bionic::ProxyJavaVm(JNIEnv* real) {
 #ifdef GESHER_FORK_LOCK
 // fork (gesher/fork.h).
 GESHER_FORK_LOCK(gesher::kForkOrderSubsystem, std::mutex, g_stub_mutex);
+GESHER_FORK_LOCK(gesher::kForkOrderSubsystem, std::mutex, g_runtime_mutex);
 GESHER_FORK_LOCK(gesher::kForkOrderSubsystem, std::shared_mutex, g_kinds_mutex);
 #endif
