@@ -16,11 +16,16 @@ pre-unlock state, or a new Windows process sandbox.
 
 When a protected app cannot open a parent for attributes, `stat`, `lstat`
 and `access(F_OK)` can query directory metadata through the launch broker.
-This lets database libraries check each component of an absolute path.
-The broker accepts only exact non-drive prefixes through the CE and DE
-parents above, starting from its own installed data location. It opens real
-directories without following reparse points. It returns no handle, listing
-or package metadata. Read, write and execute checks retain their usual rules.
+This lets database libraries check each component of an absolute path, and
+lets Chromium's `base::CreateDirectory` (AliExpress's UC web core, issue #986)
+create a directory: it stats every component from `/` down before each
+`mkdir`, so a `/` that `stat` refused failed every directory it created.
+The broker accepts only exact prefixes through the CE and DE parents above,
+starting from its own installed data location, and the root (`X:\`) of the
+drive that holds that location, which is the app's `/` when its data is on
+the drive Gesher runs from. It opens real directories without following
+reparse points. It returns no handle, listing or package metadata. Read,
+write and execute checks retain their usual rules.
 
 `StatFs("/data")` (SQLite's default page size, among others) reports the volume
 holding the profile's Android data directory. A protected app asks the device's

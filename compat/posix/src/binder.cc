@@ -1430,7 +1430,7 @@ bool binder_endpoint::LoopbackUsesNativeNamespace() {
 }
 
 int binder_endpoint::QueryDataAncestor(const std::wstring& path, rooted_storage_wire::DataAncestor* result) {
-  if (!result || path.size() <= 3 || path.size() > 4096) return EINVAL;
+  if (!result || path.size() < 3 || path.size() > 4096) return EINVAL;
   if (!IsInstalledApplication()) return EACCES;
   const std::wstring name = RecordPipeName();
   if (name.empty()) return EACCES;

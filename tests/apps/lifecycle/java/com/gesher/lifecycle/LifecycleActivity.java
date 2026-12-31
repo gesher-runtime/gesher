@@ -129,23 +129,71 @@ public class LifecycleActivity extends Activity {
 
     /**
      * Walks every parent of an absolute private database path, as a Unix SQLite
-     * VFS does before it opens the file: lstat, stat and access(F_OK) on each
-     * component from the first one below "/" through the app's own databases
-     * directory. The calls are android.system.Os, i.e. Gesher's production
-     * POSIX layer in this installed app's AppContainer. The report lists the
-     * identity every call returned so the host can compare it with NTFS.
+     * VFS does before it opens the file and as Chromium's base::CreateDirectory
+     * does before it creates one (#986): lstat, stat and access(F_OK) on each
+     * component from "/" through the app's own databases directory. "/" is the
+     * root of the drive Gesher runs from; it is walked when the data is on that
+     * drive (a path without /mnt/<drive>). The calls are android.system.Os,
+     * i.e. Gesher's production POSIX layer in this installed app's
+     * AppContainer. The report lists the identity every call returned so the
+     * host can compare it with NTFS. A nested cache directory with spaces in
+     * its names is then created as base::CreateDirectory creates one.
      *
      * The SQLite smoke at the end uses Android's ordinary SQLiteDatabase,
      * which in Gesher is SQLite's Win32 VFS. It checks that a private database
      * can be created, committed and read back; it does not run SQLCipher or a
      * Unix-VFS parent walk, and is not evidence for either.
      */
+    /**
+     * Chromium's POSIX base::CreateDirectoryAndGetError: every component of the
+     * path from "/" is stat'ed; a missing one is made with mkdir(0700), and a
+     * failed mkdir still counts when stat then finds a directory. AliExpress's
+     * UC web core creates its "Code Cache/js" and "Shared Dictionary/cache"
+     * this way (#986); before "/" answered stat it could create none.
+     */
+    private void createDirectoryWalkingFromRoot() {
+        File top = new File(getCacheDir(), "gesher ancestor walk");
+        File target = new File(top, "HTTP Cache/Code Cache/js");
+        ArrayList<File> components = new ArrayList<>();
+        for (File path = target; path != null; path = path.getParentFile()) components.add(0, path);
+        if (!components.get(0).getPath().equals("/")) {
+            throw new AssertionError("The walk does not start at /: " + components);
+        }
+        try {
+            for (File component : components) {
+                if (isDirectory(component)) continue;
+                try {
+                    Os.mkdir(component.getPath(), 0700);
+                } catch (ErrnoException failed) {
+                    if (!isDirectory(component)) {
+                        throw new AssertionError("CreateDirectory walk failed at " + component, failed);
+                    }
+                }
+            }
+            if (!isDirectory(target)) throw new AssertionError("The walk did not create " + target);
+        } finally {
+            for (File path = target; path != null && !path.equals(top.getParentFile()); path = path.getParentFile()) {
+                path.delete();
+            }
+        }
+        report("LifecycleActivity CreateDirectory walk from / verified: " + components.size() + " components");
+    }
+
+    private static boolean isDirectory(File path) {
+        try {
+            return OsConstants.S_ISDIR(Os.stat(path.getPath()).st_mode);
+        } catch (ErrnoException missing) {
+            return false;
+        }
+    }
+
     private void checkDataAncestors() {
         File database = getDatabasePath("ancestor-fixture.db");
         if (!database.isAbsolute()) throw new AssertionError("Database path is not absolute: " + database);
         ArrayList<String> ancestors = new ArrayList<>();
-        for (File parent = database.getParentFile(); parent != null && parent.getParent() != null;
-                parent = parent.getParentFile()) {
+        boolean onRuntimeDrive = !database.getPath().startsWith("/mnt/");
+        for (File parent = database.getParentFile(); parent != null
+                && (onRuntimeDrive || parent.getParent() != null); parent = parent.getParentFile()) {
             ancestors.add(0, parent.getPath());
         }
         for (String path : ancestors) {
@@ -192,6 +240,7 @@ public class LifecycleActivity extends Activity {
         if (!failures.isEmpty()) {
             throw new AssertionError("Data ancestor metadata failed: " + failures);
         }
+        if (onRuntimeDrive) createDirectoryWalkingFromRoot();
         // The metadata query is not a grant: the CE parent holding every
         // package's directory stays unlistable and unreadable.
         String credentialParent = new File(getDataDir().getPath()).getParent();

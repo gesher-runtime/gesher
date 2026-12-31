@@ -189,13 +189,21 @@ if ($ancestorOutput -match 'Data ancestor metadata failed|Ancestor metadata expo
 }
 $reported = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
 foreach ($line in $ancestorOutput -split "`r?`n") {
-    $row = [regex]::Match($line, 'LifecycleActivity ancestor path=(/.+?) dev=(\d+) ino=(\d+) nlink=\d+')
+    $row = [regex]::Match($line, 'LifecycleActivity ancestor path=(/.*?) dev=(\d+) ino=(\d+) nlink=\d+')
     if ($row.Success) { $reported[$row.Groups[1].Value] = "$($row.Groups[2].Value):$($row.Groups[3].Value)" }
 }
-# The walk must cover the real private location, case exactly, from /ProgramData
-# down through the application's own database directory.
-$expectedChain = @(ConvertTo-GuestPath $env:ProgramData; ConvertTo-GuestPath $privateData;
+# The walk must cover the real private location, case exactly, from / (when the
+# data is on the runtime's drive) down through the application's own database
+# directory. "/" is answered by the broker too: Chromium's base::CreateDirectory
+# stats it before any directory it creates (#986).
+$programDataGuest = ConvertTo-GuestPath $env:ProgramData
+$expectedChain = @(if (-not $programDataGuest.StartsWith('/mnt/')) { '/' }; $programDataGuest;
+    ConvertTo-GuestPath $privateData;
     (ConvertTo-GuestPath $privateData) + "/data/$package"; (ConvertTo-GuestPath $privateData) + "/data/$package/databases")
+if (-not $programDataGuest.StartsWith('/mnt/') -and
+        $ancestorOutput -notmatch 'LifecycleActivity CreateDirectory walk from / verified: \d+ components') {
+    throw 'The installed app did not create a cache directory by walking every component from /'
+}
 foreach ($required in $expectedChain) {
     if (-not $reported.ContainsKey($required)) { throw "The app did not report ancestor $required exactly" }
 }
@@ -210,7 +218,7 @@ foreach ($guestPath in $reported.Keys) {
     ++$compared
 }
 if ($compared -lt $expectedChain.Count) { throw 'Too few ancestors were compared with NTFS' }
-"PASS  installed protected data ancestors: $compared real directories from /ProgramData through the app databases directory match NTFS through the production POSIX path"
+"PASS  installed protected data ancestors: $compared real directories from $($expectedChain[0]) through the app databases directory match NTFS through the production POSIX path"
 $marker = 'Gesher installed private-data fixture ' + [guid]::NewGuid()
 $file = Join-Path $privateData "data/$package/files/gesher-ci-private.txt"
 $null = New-Item -ItemType Directory -Force (Split-Path $file)

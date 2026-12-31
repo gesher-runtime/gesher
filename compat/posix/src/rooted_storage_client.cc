@@ -175,7 +175,9 @@ bool StatDataAncestor(const std::wstring& mapped, wire::DataAncestor* result) {
     rest.remove_prefix(end + 1);
   }
   const auto path = AbsoluteDosPath(mapped);
-  if (path.size() <= 3) return false;
+  // "X:\" is the drive root (Linux's "/"), which the broker answers only for
+  // the drive that holds its data location; "X:" alone is not a directory.
+  if (path.size() < 3) return false;
   // Only a prefilter to avoid sending unrelated failures. The broker
   // independently authorizes the exact name against its own launch root.
   const auto root = ExternalStorageDataRoot();
