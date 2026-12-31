@@ -16,14 +16,22 @@
 
 // The JNI types the proxies use, as jni.h declares them.
 struct JNINativeInterface { void* slots[229]; };
-struct JNIInvokeInterface { void* slots[8]; };
 struct _JNIEnv { const JNINativeInterface* functions; };
-struct _JavaVM { const JNIInvokeInterface* functions; };
+struct _JavaVM;
 using JNIEnv = _JNIEnv;
 using JavaVM = _JavaVM;
 using jint = int32_t;
 using jsize = int32_t;
-constexpr jint JNI_OK = 0;
+struct JNIInvokeInterface {
+  void* reserved[3];
+  jint (*DestroyJavaVM)(JavaVM*);
+  jint (*AttachCurrentThread)(JavaVM*, JNIEnv**, void*);
+  jint (*DetachCurrentThread)(JavaVM*);
+  jint (*GetEnv)(JavaVM*, void**, jint);
+  jint (*AttachCurrentThreadAsDaemon)(JavaVM*, JNIEnv**, void*);
+};
+struct _JavaVM { const JNIInvokeInterface* functions; };
+constexpr jint JNI_OK = 0, JNI_EDETACHED = -2, JNI_VERSION_1_6 = 0x00010006;
 
 // ART's JNIEnvExt and JavaVMExt as far as a device's app can read them.
 struct FakeThread { int id; };
@@ -37,7 +45,13 @@ struct FakeEnvExt : _JNIEnv {
 };
 
 static JNINativeInterface real_env_table;
-static JNIInvokeInterface real_vm_table;
+// No thread is attached as far as the real JavaVM tells: a native's JNIEnv
+// is the proxy's only when it is the one the proxy already stands for.
+static jint RealGetEnv(JavaVM*, void** env, jint) {
+  *env = nullptr;
+  return JNI_EDETACHED;
+}
+static JNIInvokeInterface real_vm_table{{}, nullptr, nullptr, nullptr, RealGetEnv, nullptr};
 static FakeRuntime runtime_object{7};
 static std::atomic<void*> current_runtime{nullptr};
 static FakeVmExt real_vm{{&real_vm_table}, &runtime_object};
@@ -118,6 +132,22 @@ int main() {
   Check("arm64 proxy is the guest's", IsGuestEnv(guest) && !IsGuestEnv(host));
   Check("the guest JavaVM is its own", IsGuestVm(GuestVmPtr()) && GuestVmPtr() != ProxyVmPtr());
   Check("the x86-64 proxy still mirrors the thread", Word(host, 1) == &main_thread);
+
+  // A native entered with the thread's JNIEnv gets the proxy. When the same
+  // JNIEnvExt address comes back for a new attachment, the proxy's thread is
+  // the new one, on the fast path too.
+  Check("a native gets the x86-64 proxy", gesher_jni_enter(&real) == host);
+  Check("a native gets the arm64 proxy", gesher_jni_enter_guest(&real) == guest);
+  FakeThread reattached{3};
+  real.self_ = &reattached;
+  Check("re-attached: a native still gets the x86-64 proxy", gesher_jni_enter(&real) == host);
+  Check("re-attached: env+8 is the new thread", Word(host, 1) == &reattached);
+  Check("re-attached: env+16 is still the proxy JavaVM", Word(host, 2) == ProxyVmPtr());
+  Check("re-attached: a native still gets the arm64 proxy", gesher_jni_enter_guest(&real) == guest);
+  Check("re-attached: arm64 env+8 is the new thread", Word(guest, 1) == &reattached);
+  real.self_ = &main_thread;
+  gesher_jni_enter(&real);
+  gesher_jni_enter_guest(&real);
 
   // Another thread: its own proxies, its own thread, the same JavaVMs.
   FakeThread other_thread{2};

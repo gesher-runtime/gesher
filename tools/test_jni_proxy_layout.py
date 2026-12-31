@@ -38,6 +38,16 @@ def main() -> int:
     detach = 'Mirror(&t_env, nullptr, nullptr);\n    Mirror(&t_env_guest, nullptr, nullptr);'
     if source.count(detach) != 1:
         raise ValueError('DetachCurrentThread no longer clears both proxies')
+    # The native entries map ART's JNIEnv to the proxy on every call; their
+    # fast path (the thread's own JNIEnv again) must still read its thread.
+    entries = []
+    for signature in ('JNIEnv* gesher_jni_enter(JNIEnv* env) {',
+                      'JNIEnv* gesher_jni_enter_guest(JNIEnv* env) {'):
+        if source.count('\n' + signature) != 1:
+            raise ValueError('native entry boundary changed: ' + signature)
+        begin = source.index('\n' + signature) + 1
+        entries.append(source[begin:source.index('\n}\n', begin) + 3])
+    implementation += '\n'.join(entries)
     fixture = (ROOT / 'tests/native/jni_proxy_layout_host.cc.in').read_text(encoding='utf-8')
     if fixture.count('@PROXIES@') != 1:
         raise ValueError('proxy fixture marker changed')

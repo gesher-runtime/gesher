@@ -725,7 +725,12 @@ JNIEnv* gesher_jni_enter(JNIEnv* env) {
   EnsureThread();
   t_guest_mode = false;
   if (env == nullptr) return env;
-  if (t_env.real == env) return reinterpret_cast<JNIEnv*>(&t_env);
+  if (t_env.real == env) {
+    // The same address may be a new JNIEnvExt (detached and attached again
+    // outside this layer): its thread is read again, never kept.
+    Mirror(&t_env, env, ProxyVmPtr());
+    return reinterpret_cast<JNIEnv*>(&t_env);
+  }
   // Is it this thread's JNIEnv? A @CriticalNative method's first argument is not.
   JavaVM* vm = RealVm();
   void* current = nullptr;
