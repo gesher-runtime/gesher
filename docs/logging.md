@@ -155,6 +155,24 @@ reparse points and hard-linked source logs, and does not change source data.
 The unelevated helper adds the desktop profile's logs. Live files are copied to
 their initial length; subsequent appends belong to a later collection.
 
+While the export runs, from the file choice to its end, a window in the
+Control Center's language says that diagnostics are being collected, that
+Windows may ask for administrator approval, and that if no approval window
+appears the shield flashing in the taskbar opens it (Windows can start the
+prompt minimized, since the request comes from a background process). The
+window is in the taskbar, is not kept on top of other windows, and cannot be
+closed before the export ends. Collection starts once the window is shown,
+and the window does not take the focus back from an approval prompt;
+collection runs on a background thread, so it keeps responding. If the
+window cannot be shown, the reason is written to the Control Center log and
+the export runs without it. When the export ends it closes, after any
+message (one that cannot come up over the window is shown once it has
+closed): a partial archive keeps its warning, a failure its error, and a
+declined or cancelled approval (`ERROR_CANCELLED`, 1223, from the elevation
+request) says that the approval was cancelled and no file was created. A
+complete export shows no message; Explorer selects the ZIP. The window
+changes neither what is collected nor where it is written.
+
 ### Startup drive diagnostics
 
 A failure at `data.documents-drive.original-drive-required` with `win32=15`

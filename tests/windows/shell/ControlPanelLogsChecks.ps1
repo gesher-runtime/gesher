@@ -735,7 +735,159 @@ LSID=g.SAFE_MARKER
         $cancelled = $false
         try { Export-PanelDiagnostics $runtime $profile $cancelledZip } catch [OperationCanceledException] { $cancelled = $true }
         if (-not $cancelled -or [IO.File]::ReadAllText($cancelledZip) -cne 'unchanged') { throw 'UAC cancellation replaced destination' }
+        # Every ending reaches the waiting window as one result (issue #951):
+        # a declined approval (1223 from runas) is Cancelled and writes
+        # nothing, never an error and never a silent exit.
+        $outcome = Invoke-PanelDiagnosticsExport $runtime $profile $cancelledZip
+        if ($outcome.Outcome -cne 'Cancelled' -or [IO.File]::ReadAllText($cancelledZip) -cne 'unchanged') {
+            throw 'A declined administrator approval must end as Cancelled without writing'
+        }
+        $script:NativeExportExit = 5
+        $outcomeZip = Join-Path $scratch 'outcome-partial.zip'
+        $outcome = Invoke-PanelDiagnosticsExport $runtime $profile $outcomeZip
+        if ($outcome.Outcome -cne 'Partial' -or -not [IO.File]::Exists($outcomeZip)) { throw 'A partial collection must end as Partial with its archive' }
+        $script:NativeExportExit = 0
+        $outcomeZip = Join-Path $scratch 'outcome-complete.zip'
+        $outcome = Invoke-PanelDiagnosticsExport $runtime $profile $outcomeZip 'Full'
+        if ($outcome.Outcome -cne 'Complete' -or -not [IO.File]::Exists($outcomeZip)) { throw 'A complete collection must end as Complete with its archive' }
+        $outcome = Invoke-PanelDiagnosticsExport $runtime $profile (Join-Path $scratch 'no such folder/failed.zip')
+        if ($outcome.Outcome -cne 'Failed' -or -not $outcome.Message) { throw 'A failed export must end as Failed with its reason' }
         Remove-Item -LiteralPath $native
+        # The background worker the waiting window polls loads the same file
+        # and collects the same archive as a direct call.
+        $packagedHelper = Join-Path $package 'gesher-diagnostics.ps1'
+        $directZip = Join-Path $scratch 'direct.zip'
+        $direct = Invoke-PanelDiagnosticsExport $runtime $profile $directZip
+        $workerZip = Join-Path $scratch 'worker.zip'
+        $worker = Start-PanelDiagnosticsExport $runtime $profile $workerZip 'Filtered' $packagedHelper
+        if (-not $worker.Handle.AsyncWaitHandle.WaitOne(120000)) { throw 'The export worker did not finish' }
+        $background = Receive-PanelDiagnosticsExport $worker
+        if ($background.Outcome -cne $direct.Outcome -or -not [IO.File]::Exists($workerZip)) {
+            throw "The export worker ended differently from a direct export: $($background.Outcome) $($background.Message)"
+        }
+        $names = foreach ($path in @($directZip, $workerZip)) {
+            $archive = [IO.Compression.ZipFile]::OpenRead($path)
+            try { (@($archive.Entries | ForEach-Object { $_.FullName }) | Sort-Object) -join '|' } finally { $archive.Dispose() }
+        }
+        if ($names[0] -cne $names[1]) { throw 'The export worker collected different files from a direct export' }
+        $worker = Start-PanelDiagnosticsExport $runtime $profile (Join-Path $scratch 'unloadable.zip') 'Filtered' (Join-Path $scratch 'missing helper.ps1')
+        [void]$worker.Handle.AsyncWaitHandle.WaitOne(120000)
+        $background = Receive-PanelDiagnosticsExport $worker
+        if ($background.Outcome -cne 'Failed' -or -not $background.Message) { throw 'A worker that cannot load must end as Failed' }
+        # The message for each ending. Only the new cancelled message follows
+        # the display language's reading order; the existing ones keep theirs.
+        $script:Shown = [Collections.Generic.List[object]]::new()
+        function Show-PanelDiagnosticsMessage([string] $Text, [string] $Buttons = 'OK', [string] $Icon = 'Information',
+            [string] $Default = 'None', $Owner = $null, [bool] $InLanguageOrder = $false) {
+            $script:Shown.Add([pscustomobject]@{ Text = $Text; Icon = $Icon; Owner = $Owner; InLanguageOrder = $InLanguageOrder })
+        }
+        $owner = [pscustomobject]@{ Name = 'wait window' }
+        Show-PanelDiagnosticsOutcome ([pscustomobject]@{ Outcome = 'Complete'; Message = '' }) $owner
+        if ($script:Shown.Count) { throw 'A complete export must show no message (Explorer selects the file)' }
+        $expected = @(
+            @('Partial', '', 'cp_logs_partial|', 'Warning', $false),
+            @('Cancelled', '', 'cp_logs_cancelled|', 'Information', $true),
+            @('Failed', 'disk full', 'cp_open_logs_failed|disk full', 'Error', $false))
+        foreach ($case in $expected) {
+            $script:Shown.Clear()
+            Show-PanelDiagnosticsOutcome ([pscustomobject]@{ Outcome = $case[0]; Message = $case[1] }) $owner
+            if ($script:Shown.Count -ne 1 -or $script:Shown[0].Text -cne $case[2] -or $script:Shown[0].Icon -cne $case[3] -or
+                $script:Shown[0].InLanguageOrder -ne $case[4] -or
+                -not [object]::ReferenceEquals($script:Shown[0].Owner, $owner)) {
+                throw "The $($case[0]) export message changed"
+            }
+        }
+        $script:GesherUiCatalog = Get-Content -LiteralPath (Join-Path $package 'ui-messages.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+        foreach ($key in @('cp_logs_export_wait_title', 'cp_logs_export_wait', 'cp_logs_cancelled')) {
+            $texts = $script:GesherUiCatalog.messages.PSObject.Properties[$key].Value
+            if (-not $texts -or -not $texts.en -or -not $texts.he -or $texts.he -notmatch '[\u0590-\u05FF]') { throw "Missing export text: $key" }
+        }
+        if ($script:GesherUiCatalog.messages.cp_logs_export_wait.en -notmatch 'shield' -or
+            -not $script:GesherUiCatalog.messages.cp_logs_export_wait.he.Contains([string]::new([char[]]@(0x05D4, 0x05DE, 0x05D2, 0x05DF)))) {
+            throw 'The waiting text must point to the flashing UAC shield'
+        }
+        # The path in the failure message stays one isolated run in either
+        # reading order (cp_open_logs_failed wraps it in U+2068/U+2069).
+        $failedText = $script:GesherUiCatalog.messages.cp_open_logs_failed
+        foreach ($text in @($failedText.en, $failedText.he)) {
+            if (-not $text.Contains([string][char]0x2068 + '{0}' + [char]0x2069)) { throw 'The export failure must isolate its path' }
+        }
+        # A window that cannot be built is logged in the Control Center log;
+        # the export still starts, is awaited and its message shown (no owner).
+        $realWaitWindow = ${function:New-PanelDiagnosticsWaitWindow}
+        ${function:New-PanelDiagnosticsWaitWindow} = { throw 'fixture: no display' }
+        $script:PanelDiagnosticsLogFile = Join-Path $scratch 'panel log/control-panel.log'
+        try {
+            $finished = @{ Calls = 0; Owner = 'unset'; Result = $null }
+            $result = Wait-PanelDiagnosticsExport {
+                $fake = [PowerShell]::Create()
+                $null = $fake.AddScript("[pscustomobject]@{ Outcome = 'Partial'; Message = '' }")
+                [pscustomobject]@{ PowerShell = $fake; Handle = $fake.BeginInvoke() }
+            } { param($result, $owner) $finished.Calls++; $finished.Owner = $owner; $finished.Result = $result } 50
+            if ($result.Outcome -cne 'Partial' -or $finished.Calls -ne 1 -or $null -ne $finished.Owner -or
+                $finished.Result.Outcome -cne 'Partial') {
+                throw 'Without the waiting window the export must still finish with its message'
+            }
+            $log = [IO.File]::ReadAllText($script:PanelDiagnosticsLogFile)
+            if ($log -notmatch '(?m)^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d diagnostics waiting window: fixture: no display\r$') {
+                throw "A waiting window that cannot be built must be logged: $log"
+            }
+            # A worker that cannot start ends as Failed, with its message.
+            $finished = @{ Calls = 0; Owner = 'unset'; Result = $null }
+            $result = Wait-PanelDiagnosticsExport { throw 'fixture: no runspace' } {
+                param($result, $owner) $finished.Calls++; $finished.Result = $result
+            } 50
+            if ($result.Outcome -cne 'Failed' -or $result.Message -cne 'fixture: no runspace' -or $finished.Calls -ne 1) {
+                throw 'A worker that cannot start must end as Failed with its message'
+            }
+        } finally {
+            ${function:New-PanelDiagnosticsWaitWindow} = $realWaitWindow
+            $script:PanelDiagnosticsLogFile = $null
+        }
+        $script:GesherUiLanguage = 'he'
+        if ((Get-PanelDiagnosticsFlowDirection) -cne 'RightToLeft') { throw 'Hebrew export windows must read right to left' }
+        $script:GesherUiLanguage = 'en'
+        if ((Get-PanelDiagnosticsFlowDirection) -cne 'LeftToRight') { throw 'English export windows must read left to right' }
+        if ($env:OS -eq 'Windows_NT') {
+            Add-Type -AssemblyName PresentationFramework
+            $script:GesherUiLanguage = 'he'
+            $wait = New-PanelDiagnosticsWaitWindow
+            if ($wait.FlowDirection -ne 'RightToLeft' -or $wait.Topmost -or -not $wait.ShowInTaskbar -or
+                $wait.FindName('WaitText').Text -cne 'cp_logs_export_wait|' -or $wait.Title -cne 'cp_logs_export_wait_title|') {
+                throw 'The waiting window must inform in the display language without covering a UAC prompt'
+            }
+            $wait.Close()
+            $script:GesherUiLanguage = 'en'
+            # The worker starts once, after the window rendered (so the window
+            # never takes the focus from a UAC prompt that follows); the window
+            # closes on every ending, after its message, and its result is the
+            # worker's.
+            foreach ($ending in @('Complete', 'Partial', 'Cancelled', 'Failed')) {
+                $finished = @{ Result = $null; Owner = $null; Visible = $false; Starts = 0; Rendered = $false }
+                $result = Wait-PanelDiagnosticsExport {
+                    $finished.Starts++
+                    # $wait is the waiting function's window (dynamic scope).
+                    $finished.Rendered = ($wait -is [System.Windows.Window]) -and $wait.IsVisible
+                    $fake = [PowerShell]::Create()
+                    $null = $fake.AddScript("Start-Sleep -Milliseconds 600; [pscustomobject]@{ Outcome = '$ending'; Message = 'fixture' }")
+                    [pscustomobject]@{ PowerShell = $fake; Handle = $fake.BeginInvoke() }
+                } {
+                    param($result, $owner)
+                    $finished.Result = $result
+                    $finished.Owner = $owner
+                    if ($owner) { $finished.Visible = $owner.IsVisible }
+                } 50
+                if ($result.Outcome -cne $ending -or $finished.Result.Outcome -cne $ending) { throw "The waiting window lost the $ending result" }
+                if ($finished.Starts -ne 1) { throw "The $ending export must start exactly once" }
+                if ([Environment]::UserInteractive -and -not $finished.Rendered) {
+                    throw "The $ending export must start only once the waiting window is shown"
+                }
+                if ([Environment]::UserInteractive -and (-not ($finished.Owner -is [System.Windows.Window]) -or -not $finished.Visible)) {
+                    throw "The $ending message must come up over the visible waiting window"
+                }
+                if ($finished.Owner -and $finished.Owner.IsVisible) { throw "The waiting window stayed open after $ending" }
+            }
+        }
         # A filter initialization/execution failure cannot silently export raw.
         $missingHelper = Join-Path $scratch 'missing-filter'
         [void][IO.Directory]::CreateDirectory($missingHelper)
