@@ -14,6 +14,9 @@
 // directory fd serves getdents64 and the *at calls.
 //
 //   /proc/self/{auxv,cmdline,comm,environ,status,stat,statm,maps,mounts}
+//   /proc/<tid>/...              any live thread of this process: the same
+//                                directory, with that thread's comm, stat and
+//                                status (/proc lists only the process's pid)
 //   /proc/self/fd/<n>            links to the file open as fd n
 //   /proc/self/map_files/<start>-<end>  links to the file mapped there, one
 //                                per file-backed line of maps, each looked up
@@ -118,8 +121,11 @@ std::vector<std::string> Split(const std::wstring& name) {
   return parts;
 }
 
+// A decimal number as Linux's name_to_int takes it: digits only, and no
+// leading zero but "0" itself, so /proc/0<pid> names nothing.
 bool ParseNumber(const std::string& s, unsigned long* value) {
-  if (s.empty() || s.size() > 10 || s.find_first_not_of("0123456789") != std::string::npos) {
+  if (s.empty() || s.size() > 10 || s.find_first_not_of("0123456789") != std::string::npos ||
+      (s.size() > 1 && s[0] == '0')) {
     return false;
   }
   *value = strtoul(s.c_str(), nullptr, 10);
@@ -436,8 +442,11 @@ std::string Status(DWORD tid) {
   return s;
 }
 
-// /proc/<pid>/stat and /proc/<pid>/task/<tid>/stat (proc(5)'s 52 fields).
-std::string Stat(DWORD tid) {
+// /proc/<pid>/stat, /proc/<tid>/stat and /proc/<pid>/task/<tid>/stat
+// (proc(5)'s 52 fields). `group`: /proc/<tid>/stat, which Linux's
+// do_task_stat fills with whole=1: the thread's pid, comm, state and start
+// time, but the whole group's CPU time, as /proc/<pid>/stat.
+std::string Stat(DWORD tid, bool group) {
   bool process = tid == 0;
   DWORD pid = GetCurrentProcessId();
   FILETIME created = {}, exited, kernel = {}, user = {};
@@ -449,6 +458,10 @@ std::string Stat(DWORD tid) {
     if (h != nullptr) {
       GetThreadTimes(h, &created, &exited, &kernel, &user);
       CloseHandle(h);
+    }
+    if (group) {
+      FILETIME process_created, process_exited;
+      GetProcessTimes(GetCurrentProcess(), &process_created, &process_exited, &kernel, &user);
     }
   }
   Memory m = ProcessMemory();
@@ -1295,13 +1308,15 @@ std::string BootId() {
 }
 
 // What a name is. `file` names a generated file's content, `tid` a task
-// directory's thread, `fd` a /proc/self/fd link's fd.
+// directory's thread (`group`: reached as /proc/<tid>, not under task/), `fd`
+// a /proc/self/fd link's fd.
 struct Node {
   unsigned type = kNone;
   std::string file;  // "cmdline", "status", ... ; "timezone"
   std::string usb_content;
   bool usb_namespace = false;  // Lookup admitted this name through the live USB session.
   DWORD tid = 0;
+  bool group = false;
   int fd = -1;
   std::string link;  // "exe", "cwd", "fd", "map_files"
   std::string target;  // map_files: the mapped file
@@ -1492,7 +1507,13 @@ Node Lookup(const std::wstring& name, bool list) {
     // A link to /proc/<pid>, which is a directory to everyone that follows it.
     n.type = kDir;
   } else if (!IsSelf(p[1])) {
-    return n;
+    // Linux resolves /proc/<tid> for any thread of the group, though it lists
+    // only the group leader: the same directory, with that thread's comm,
+    // stat and status. A thread of another process stays ENOENT.
+    unsigned long tid;
+    if (!ParseNumber(p[1], &tid) || !IsOwnThread(tid)) return n;
+    n.tid = static_cast<DWORD>(tid);
+    n.group = true;
   }
   static const char* const kProcessFiles[] = {"auxv", "cmdline", "comm",  "environ", "maps",
                                               "mounts", "stat",   "statm", "status"};
@@ -1574,6 +1595,7 @@ Node Lookup(const std::wstring& name, bool list) {
   }
   if (p[2] == "task" && ParseNumber(p[3], &number) && IsOwnThread(number)) {
     n.tid = static_cast<DWORD>(number);
+    n.group = false;
     if (p.size() == 4) {
       n.type = kDir;
       if (list) {
@@ -1598,7 +1620,7 @@ std::string Content(const Node& n) {
   if (f == "environ") return Environ();
   if (f == "comm") return (n.tid != 0 ? ThreadComm(n.tid) : ProcessComm()) + "\n";
   if (f == "status") return Status(n.tid);
-  if (f == "stat") return Stat(n.tid);
+  if (f == "stat") return Stat(n.tid, n.group);
   if (f == "statm") return Statm();
   if (f == "auxv") return Auxv();
   if (f == "maps") return Maps();
@@ -1790,17 +1812,26 @@ long long Time(const std::string& linux_path) {
         linux_path.substr(6, end == std::string::npos ? std::string::npos : end - 6);
     unsigned long pid;
     FILETIME created, exited, kernel, user;
-    if (part == "self" || (ParseNumber(part, &pid) && pid == GetCurrentProcessId())) {
-      if (GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user)) {
-        return FiletimeValue(created);
-      }
+    long long own = 0;
+    if (GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user)) {
+      own = FiletimeValue(created);
+    }
+    // /proc/<tid> of a thread here is this process's directory too, with
+    // its times (OpenProcess below would find no process by a thread's ID).
+    if (part == "self" ||
+        (ParseNumber(part, &pid) && (pid == GetCurrentProcessId() || IsOwnThread(pid)))) {
+      if (own != 0) return own;
     } else if (ParseNumber(part, &pid)) {
-      // An fd another process opened on its /proc/<pid> (a forked child's).
+      // An fd another process opened on its /proc/<pid> (a forked child's):
+      // that process started before this one. Any other number is a thread
+      // of this process that has exited, whose fd keeps the times it had; a
+      // process that now holds its ID started after this one.
       if (HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) {
         const bool ok = GetProcessTimes(process, &created, &exited, &kernel, &user) != 0;
         CloseHandle(process);
-        if (ok) return FiletimeValue(created);
+        if (ok && FiletimeValue(created) <= own) return FiletimeValue(created);
       }
+      if (own != 0) return own;
     }
   }
   // Boot: now less the uptime, to the second, worked out once per process.
