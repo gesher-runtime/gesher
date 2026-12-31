@@ -1345,11 +1345,6 @@ int64_t GESHER_SYSV MissingArm64DnsBridge(int64_t, int64_t, int64_t,
 
 }  // namespace
 
-void* GuestSymbol(const char* name) {
-  auto it = g_overrides.find(name);
-  return it == g_overrides.end() ? nullptr : it->second;
-}
-
 const char* HostFunctionName(const void* fn) {
   static const char* const kNames[] = {
       "pthread_cond_wait", "pthread_cond_timedwait", "pthread_cond_timedwait_monotonic_np",
@@ -1379,6 +1374,11 @@ const char* HostFunctionName(const void* fn) {
     if (resolved[i] == fn) return kNames[i];
   }
   return nullptr;
+}
+
+void* GuestSymbol(const char* name) {
+  auto it = g_overrides.find(name);
+  return it == g_overrides.end() ? nullptr : it->second;
 }
 
 int64_t GuestRawSyscall(uint64_t nr, const uint64_t args[6]) {
