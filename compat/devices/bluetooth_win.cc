@@ -10,11 +10,13 @@
 // - RFCOMM: Winsock's AF_BTH sockets (SDP lookup by service class UUID, SDP
 //   registration of listeners with WSASetService).
 // - The installed device's system server (an AppContainer without radio
-//   control, where BluetoothApis lists no radio) reads and switches the radio
-//   and runs classic inquiries through the desktop-user media host
+//   control, where BluetoothApis lists no radio and Winsock refuses AF_BTH
+//   sockets) reads and switches the radio, runs classic inquiries and makes
+//   RFCOMM sockets through the desktop-user media host
 //   (brokered_bluetooth_radio.h) when built with
 //   GESHER_BLUETOOTH_RADIO_BROKER_CLIENT; the host makes the same calls,
-//   ReadLocalRadio, SwitchLocalRadio and InquireLocal below.
+//   ReadLocalRadio, SwitchLocalRadio, InquireLocal, ConnectLocalRfcomm and
+//   ListenLocalRfcomm below.
 
 #include <winsock2.h>
 #include <ws2bth.h>
@@ -2019,6 +2021,15 @@ bool StartWinsock() {
   return ok;
 }
 
+// This thread's last RFCOMM failure (bluetooth.h's LastRfcommFailure).
+thread_local RfcommFailure t_rfcomm_failure;
+
+// Records a failed Winsock step and answers its HRESULT.
+HRESULT RfcommFailed(radio_broker::RfcommStep step, int error) {
+  t_rfcomm_failure = RfcommFailure{step, error, false};
+  return HRESULT_FROM_WIN32(error);
+}
+
 HRESULT SetRfcommSecurity(SOCKET socket, bool secure) {
   if (!secure) return S_OK;
   // Both client sockets and listeners must require authentication AND
@@ -2062,6 +2073,69 @@ int WaitReady(SOCKET s, bool write, const std::atomic<bool>& closed, int timeout
   return 0;
 }
 
+// Registers (or removes) the SDP record of an RFCOMM service of `uuid` on
+// `local`'s channel.
+bool SetRfcommService(const std::wstring& name, GUID* uuid, SOCKADDR_BTH* local, bool add) {
+  CSADDR_INFO address = {};
+  address.LocalAddr.lpSockaddr = reinterpret_cast<SOCKADDR*>(local);
+  address.LocalAddr.iSockaddrLength = sizeof(*local);
+  address.iSocketType = SOCK_STREAM;
+  address.iProtocol = BTHPROTO_RFCOMM;
+  WSAQUERYSETW set = {};
+  set.dwSize = sizeof(set);
+  set.lpszServiceInstanceName = const_cast<wchar_t*>(name.c_str());
+  set.lpServiceClassId = uuid;
+  set.dwNameSpace = NS_BTH;
+  set.dwNumberOfCsAddrs = 1;
+  set.lpcsaBuffer = &address;
+  return WSASetServiceW(&set, add ? RNRSERVICE_REGISTER : RNRSERVICE_DELETE, 0) == 0;
+}
+
+// A client socket (socket and its security), not connected yet.
+HRESULT OpenRfcommSocket(bool secure, SOCKET* out) {
+  *out = INVALID_SOCKET;
+  if (!StartWinsock()) {
+    t_rfcomm_failure = RfcommFailure{radio_broker::kStepStartup, 0, false};
+    return E_NOTIMPL;
+  }
+  SOCKET s = Ws().socket(AF_BTH, SOCK_STREAM, BTHPROTO_RFCOMM);
+  if (s == INVALID_SOCKET) return RfcommFailed(radio_broker::kStepSocket, WSAGetLastError());
+  HRESULT hr = SetRfcommSecurity(s, secure);
+  if (FAILED(hr)) {
+    t_rfcomm_failure = RfcommFailure{radio_broker::kStepSecurity, HRESULT_CODE(hr), false};
+    closesocket(s);
+    return hr;
+  }
+  *out = s;
+  return S_OK;
+}
+
+// A listening socket on a free channel (*local), not registered in SDP yet.
+HRESULT OpenRfcommListener(bool secure, SOCKET* out, SOCKADDR_BTH* local) {
+  SOCKET s = INVALID_SOCKET;
+  HRESULT hr = OpenRfcommSocket(secure, &s);
+  if (FAILED(hr)) return hr;
+  *local = {};
+  local->addressFamily = AF_BTH;
+  local->port = BT_PORT_ANY;
+  int size = sizeof(*local);
+  radio_broker::RfcommStep step = radio_broker::kStepNone;
+  if (Ws().bind(s, reinterpret_cast<SOCKADDR*>(local), sizeof(*local)) == SOCKET_ERROR) {
+    step = radio_broker::kStepBind;
+  } else if (Ws().listen(s, 4) == SOCKET_ERROR) {
+    step = radio_broker::kStepListen;
+  } else if (Ws().getsockname(s, reinterpret_cast<SOCKADDR*>(local), &size) == SOCKET_ERROR) {
+    step = radio_broker::kStepName;
+  }
+  if (step != radio_broker::kStepNone) {
+    hr = RfcommFailed(step, WSAGetLastError());
+    closesocket(s);
+    return hr;
+  }
+  *out = s;
+  return S_OK;
+}
+
 class WinSocket final : public Socket {
  public:
   // A connected socket (accepted), or, with a remote address, one Connect() connects.
@@ -2077,6 +2151,7 @@ class WinSocket final : public Socket {
   // A non-blocking connect and a wait that Close() ends (WaitReady), so that a blocked
   // BluetoothSocket.connect() can be cancelled as on Android.
   HRESULT Connect() override {
+    t_rfcomm_failure = RfcommFailure{};
     if (!pending_) return S_OK;
     if (closed_.load()) return E_ABORT;
     u_long nonBlocking = 1;
@@ -2085,15 +2160,15 @@ class WinSocket final : public Socket {
     if (result == SOCKET_ERROR) {
       int error = WSAGetLastError();
       if (!waitable || (error != WSAEWOULDBLOCK && error != WSAEINPROGRESS)) {
-        return closed_.load() ? E_ABORT : HRESULT_FROM_WIN32(error);
+        return closed_.load() ? E_ABORT : RfcommFailed(radio_broker::kStepConnect, error);
       }
       int ready = WaitReady(s_, true, closed_);
       if (ready == 0) return E_ABORT;
-      if (ready < 0) return HRESULT_FROM_WIN32(-ready);
+      if (ready < 0) return RfcommFailed(radio_broker::kStepConnect, -ready);
       int soError = 0;
       int size = sizeof(soError);
       Ws().getsockopt(s_, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&soError), &size);
-      if (soError != 0) return HRESULT_FROM_WIN32(soError);
+      if (soError != 0) return RfcommFailed(radio_broker::kStepConnect, soError);
     }
     if (waitable) {
       u_long blocking = 0;
@@ -2163,21 +2238,7 @@ class WinServer final : public Server {
   }
 
   // Registers the SDP record (an RFCOMM service of `uuid` on our channel).
-  bool Register(bool add) {
-    CSADDR_INFO address = {};
-    address.LocalAddr.lpSockaddr = reinterpret_cast<SOCKADDR*>(&local_);
-    address.LocalAddr.iSockaddrLength = sizeof(local_);
-    address.iSocketType = SOCK_STREAM;
-    address.iProtocol = BTHPROTO_RFCOMM;
-    WSAQUERYSETW set = {};
-    set.dwSize = sizeof(set);
-    set.lpszServiceInstanceName = const_cast<wchar_t*>(name_.c_str());
-    set.lpServiceClassId = &uuid_;
-    set.dwNameSpace = NS_BTH;
-    set.dwNumberOfCsAddrs = 1;
-    set.lpcsaBuffer = &address;
-    return WSASetServiceW(&set, add ? RNRSERVICE_REGISTER : RNRSERVICE_DELETE, 0) == 0;
-  }
+  bool Register(bool add) { return SetRfcommService(name_, &uuid_, &local_, add); }
 
   std::shared_ptr<Socket> Accept(int timeoutMs, HRESULT* hr) override {
     int ready = WaitReady(s_, false, closed_, timeoutMs);
@@ -2213,6 +2274,125 @@ class WinServer final : public Server {
   GUID uuid_;
   SOCKADDR_BTH local_;
   std::atomic<bool> closed_{false};
+};
+
+// The desktop-user media host's sockets of one relay (#966,
+// brokered_bluetooth_rfcomm.h): a connected client socket as stream 1, or a
+// listener and the connections it accepted. All non-blocking.
+class RelaySockets final : public radio_broker::rfcomm::HostSockets {
+ public:
+  // A connected socket as stream 1.
+  explicit RelaySockets(SOCKET connected) { streams_[1] = connected; }
+  // A listener registered in SDP as `name` with `uuid` on `local`'s channel.
+  RelaySockets(SOCKET listener, std::wstring name, GUID uuid, SOCKADDR_BTH local)
+      : listener_(listener), name_(std::move(name)), uuid_(uuid), local_(local) {}
+  ~RelaySockets() override {
+    StopListening();
+    for (auto& [id, s] : streams_) closesocket(s);
+  }
+
+  // Registers the listener's SDP record: false with WSAGetLastError() set.
+  bool Register() {
+    registered_ = SetRfcommService(name_, &uuid_, &local_, true);
+    return registered_;
+  }
+
+  int Accept(uint32_t stream, uint64_t* remote, int* error) override {
+    if (listener_ == INVALID_SOCKET) {
+      *error = WSAENOTSOCK;
+      return -1;
+    }
+    SOCKADDR_BTH peer = {};
+    int size = sizeof(peer);
+    SOCKET c = Ws().accept(listener_, reinterpret_cast<SOCKADDR*>(&peer), &size);
+    if (c == INVALID_SOCKET) {
+      const int e = WSAGetLastError();
+      // A connection the remote reset before it was accepted is no failure of the listener.
+      if (e == WSAEWOULDBLOCK || e == WSAECONNRESET) return 0;
+      *error = e;
+      return -1;
+    }
+    u_long nonBlocking = 1;
+    if (ioctlsocket(c, FIONBIO, &nonBlocking) != 0) {
+      closesocket(c);
+      return 0;
+    }
+    streams_[stream] = c;
+    *remote = peer.btAddr;
+    return 1;
+  }
+
+  int Recv(uint32_t stream, uint8_t* buffer, int length) override {
+    auto it = streams_.find(stream);
+    if (it == streams_.end()) return -WSAENOTSOCK;
+    const int n = Ws().recv(it->second, reinterpret_cast<char*>(buffer), length, 0);
+    return n == SOCKET_ERROR ? -WSAGetLastError() : n;
+  }
+
+  int Send(uint32_t stream, const uint8_t* buffer, int length) override {
+    auto it = streams_.find(stream);
+    if (it == streams_.end()) return -WSAENOTSOCK;
+    const int n = Ws().send(it->second, reinterpret_cast<const char*>(buffer), length, 0);
+    return n == SOCKET_ERROR ? -WSAGetLastError() : n;
+  }
+
+  void Close(uint32_t stream) override {
+    auto it = streams_.find(stream);
+    if (it == streams_.end()) return;
+    closesocket(it->second);
+    streams_.erase(it);
+  }
+
+  void StopListening() override {
+    if (listener_ == INVALID_SOCKET) return;
+    if (registered_) SetRfcommService(name_, &uuid_, &local_, false);
+    registered_ = false;
+    closesocket(listener_);
+    listener_ = INVALID_SOCKET;
+  }
+
+  void Wait(bool accept, const std::vector<uint32_t>& read, const std::vector<uint32_t>& write,
+            int timeout_ms) override {
+    fd_set readable, writable, failed;
+    FD_ZERO(&readable);
+    FD_ZERO(&writable);
+    FD_ZERO(&failed);
+    int count = 0;
+    // At most a listener and kMaxStreams streams in each set (FD_SETSIZE is 64).
+    if (accept && listener_ != INVALID_SOCKET) {
+      FD_SET(listener_, &readable);
+      ++count;
+    }
+    for (uint32_t id : read) {
+      auto it = streams_.find(id);
+      if (it == streams_.end()) continue;
+      FD_SET(it->second, &readable);
+      FD_SET(it->second, &failed);
+      ++count;
+    }
+    for (uint32_t id : write) {
+      auto it = streams_.find(id);
+      if (it == streams_.end()) continue;
+      FD_SET(it->second, &writable);
+      ++count;
+    }
+    if (count == 0) {
+      Sleep(static_cast<DWORD>(timeout_ms));
+      return;
+    }
+    timeval step = {0, static_cast<long>(timeout_ms) * 1000};
+    if (Ws().select(0, &readable, &writable, &failed, &step) == SOCKET_ERROR) {
+      Sleep(static_cast<DWORD>(timeout_ms));
+    }
+  }
+
+ private:
+  SOCKET listener_ = INVALID_SOCKET;
+  std::wstring name_;
+  GUID uuid_{};
+  SOCKADDR_BTH local_ = {};
+  bool registered_ = false;
+  std::map<uint32_t, SOCKET> streams_;
 };
 
 // --- the backend ---------------------------------------------------------------------------
@@ -2591,20 +2771,17 @@ class Windows final : public Backend {
 
   std::shared_ptr<Socket> OpenRfcomm(uint64_t address, const GUID& uuid, int channel,
                                      bool secure, HRESULT* hr) override {
-    if (!StartWinsock()) {
-      *hr = E_NOTIMPL;
-      return nullptr;
+    t_rfcomm_failure = RfcommFailure{};
+#ifdef GESHER_BLUETOOTH_RADIO_BROKER_CLIENT
+    // The installed device's system server: Winsock refuses AF_BTH sockets in
+    // its AppContainer (WSAEACCES, #966); the desktop-user media host makes them.
+    if (radio_broker::Brokered()) {
+      return radio_broker::OpenRfcomm(address, uuid, channel, secure, hr);
     }
-    SOCKET s = Ws().socket(AF_BTH, SOCK_STREAM, BTHPROTO_RFCOMM);
-    if (s == INVALID_SOCKET) {
-      *hr = HRESULT_FROM_WIN32(WSAGetLastError());
-      return nullptr;
-    }
-    *hr = SetRfcommSecurity(s, secure);
-    if (FAILED(*hr)) {
-      closesocket(s);
-      return nullptr;
-    }
+#endif
+    SOCKET s = INVALID_SOCKET;
+    *hr = OpenRfcommSocket(secure, &s);
+    if (FAILED(*hr)) return nullptr;
     SOCKADDR_BTH remote = {};
     remote.addressFamily = AF_BTH;
     remote.btAddr = address;
@@ -2619,35 +2796,18 @@ class Windows final : public Backend {
 
   std::shared_ptr<Server> ListenRfcomm(const std::wstring& name, const GUID& uuid, bool secure,
                                        HRESULT* hr) override {
-    if (!StartWinsock()) {
-      *hr = E_NOTIMPL;
-      return nullptr;
-    }
-    SOCKET s = Ws().socket(AF_BTH, SOCK_STREAM, BTHPROTO_RFCOMM);
-    if (s == INVALID_SOCKET) {
-      *hr = HRESULT_FROM_WIN32(WSAGetLastError());
-      return nullptr;
-    }
-    *hr = SetRfcommSecurity(s, secure);
-    if (FAILED(*hr)) {
-      closesocket(s);
-      return nullptr;
-    }
+    t_rfcomm_failure = RfcommFailure{};
+#ifdef GESHER_BLUETOOTH_RADIO_BROKER_CLIENT
+    if (radio_broker::Brokered()) return radio_broker::ListenRfcomm(name, uuid, secure, hr);
+#endif
+    SOCKET s = INVALID_SOCKET;
     SOCKADDR_BTH local = {};
-    local.addressFamily = AF_BTH;
-    local.port = BT_PORT_ANY;
-    int size = sizeof(local);
-    if (Ws().bind(s, reinterpret_cast<SOCKADDR*>(&local), sizeof(local)) == SOCKET_ERROR ||
-        Ws().listen(s, 4) == SOCKET_ERROR ||
-        Ws().getsockname(s, reinterpret_cast<SOCKADDR*>(&local), &size) == SOCKET_ERROR) {
-      *hr = HRESULT_FROM_WIN32(WSAGetLastError());
-      closesocket(s);
-      return nullptr;
-    }
+    *hr = OpenRfcommListener(secure, &s, &local);
+    if (FAILED(*hr)) return nullptr;
     auto server = std::make_shared<WinServer>(s, static_cast<int>(local.port), name, uuid, local);
     server->registered_ = server->Register(true);
     if (!server->registered_) {
-      *hr = HRESULT_FROM_WIN32(WSAGetLastError());
+      *hr = RfcommFailed(radio_broker::kStepRegister, WSAGetLastError());
       return nullptr;
     }
     *hr = S_OK;
@@ -2872,6 +3032,138 @@ radio_broker::Inquiry InquireLocal(int seconds) {
   if (FAILED(hr)) inquiry.devices.clear();
   return inquiry;
 }
+
+std::unique_ptr<radio_broker::rfcomm::HostSockets> ConnectLocalRfcomm(
+    const radio_broker::RfcommConnect& request, const std::function<bool()>& keep_going,
+    radio_broker::RfcommAnswer* answer) {
+  *answer = radio_broker::RfcommAnswer{};
+  t_rfcomm_failure = RfcommFailure{};
+  const auto failed = [answer](HRESULT hr) {
+    answer->hr = static_cast<int32_t>(FAILED(hr) ? hr : E_FAIL);
+    answer->step = static_cast<uint8_t>(t_rfcomm_failure.step != 0 ? t_rfcomm_failure.step
+                                                                   : radio_broker::kStepConnect);
+    answer->channel = 0;
+    return nullptr;
+  };
+  SOCKET s = INVALID_SOCKET;
+  HRESULT hr = OpenRfcommSocket(request.secure, &s);
+  if (FAILED(hr)) return failed(hr);
+  SOCKADDR_BTH remote = {};
+  remote.addressFamily = AF_BTH;
+  remote.btAddr = request.address;
+  if (request.channel > 0) {
+    remote.port = request.channel;
+  } else {
+    remote.serviceClassId = radio_broker::GuidOf(request.uuid);
+  }
+  // Non-blocking, so that the system server's close (its end of the
+  // connection) or its death ends the wait.
+  u_long nonBlocking = 1;
+  if (ioctlsocket(s, FIONBIO, &nonBlocking) != 0) {
+    hr = RfcommFailed(radio_broker::kStepConnect, WSAGetLastError());
+    closesocket(s);
+    return failed(hr);
+  }
+  if (Ws().connect(s, reinterpret_cast<const SOCKADDR*>(&remote), sizeof(remote)) == SOCKET_ERROR) {
+    const int error = WSAGetLastError();
+    if (error != WSAEWOULDBLOCK && error != WSAEINPROGRESS) {
+      hr = RfcommFailed(radio_broker::kStepConnect, error);
+      closesocket(s);
+      return failed(hr);
+    }
+    const ULONGLONG deadline = GetTickCount64() + 60000;
+    for (;;) {
+      if (!keep_going()) {
+        closesocket(s);
+        t_rfcomm_failure = RfcommFailure{radio_broker::kStepConnect, 0, false};
+        return failed(E_ABORT);
+      }
+      fd_set writable, errors;
+      FD_ZERO(&writable);
+      FD_ZERO(&errors);
+      FD_SET(s, &writable);
+      FD_SET(s, &errors);
+      timeval step = {0, 200 * 1000};
+      const int n = Ws().select(0, nullptr, &writable, &errors, &step);
+      if (n == SOCKET_ERROR) {
+        hr = RfcommFailed(radio_broker::kStepConnect, WSAGetLastError());
+        closesocket(s);
+        return failed(hr);
+      }
+      if (n > 0) break;
+      if (GetTickCount64() >= deadline) {
+        hr = RfcommFailed(radio_broker::kStepConnect, WSAETIMEDOUT);
+        closesocket(s);
+        return failed(hr);
+      }
+    }
+    int soError = 0;
+    int size = sizeof(soError);
+    Ws().getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&soError), &size);
+    if (soError != 0) {
+      hr = RfcommFailed(radio_broker::kStepConnect, soError);
+      closesocket(s);
+      return failed(hr);
+    }
+  }
+  SOCKADDR_BTH peer = {};
+  int size = sizeof(peer);
+  int channel = request.channel;
+  if (Ws().getpeername(s, reinterpret_cast<SOCKADDR*>(&peer), &size) == 0) {
+    channel = static_cast<int>(peer.port);
+  }
+  if (channel < 1 || channel > static_cast<int>(radio_broker::kMaxRfcommChannel)) {
+    hr = RfcommFailed(radio_broker::kStepConnect, WSAEINVAL);
+    closesocket(s);
+    return failed(hr);
+  }
+  answer->hr = 0;
+  answer->step = radio_broker::kStepNone;
+  answer->channel = static_cast<uint8_t>(channel);
+  return std::make_unique<RelaySockets>(s);
+}
+
+std::unique_ptr<radio_broker::rfcomm::HostSockets> ListenLocalRfcomm(
+    const radio_broker::RfcommListen& request, radio_broker::RfcommAnswer* answer) {
+  *answer = radio_broker::RfcommAnswer{};
+  t_rfcomm_failure = RfcommFailure{};
+  const auto failed = [answer](HRESULT hr) {
+    answer->hr = static_cast<int32_t>(FAILED(hr) ? hr : E_FAIL);
+    answer->step = static_cast<uint8_t>(t_rfcomm_failure.step != 0 ? t_rfcomm_failure.step
+                                                                   : radio_broker::kStepListen);
+    answer->channel = 0;
+    return nullptr;
+  };
+  SOCKET s = INVALID_SOCKET;
+  SOCKADDR_BTH local = {};
+  HRESULT hr = OpenRfcommListener(request.secure, &s, &local);
+  if (FAILED(hr)) return failed(hr);
+  u_long nonBlocking = 1;
+  if (local.port < 1 || local.port > radio_broker::kMaxRfcommChannel) {
+    hr = RfcommFailed(radio_broker::kStepName, WSAEINVAL);
+    closesocket(s);
+    return failed(hr);
+  }
+  if (ioctlsocket(s, FIONBIO, &nonBlocking) != 0) {
+    hr = RfcommFailed(radio_broker::kStepListen, WSAGetLastError());
+    closesocket(s);
+    return failed(hr);
+  }
+  const int channel = static_cast<int>(local.port);
+  auto sockets = std::make_unique<RelaySockets>(s, Wide(request.name),
+                                                radio_broker::GuidOf(request.uuid), local);
+  if (!sockets->Register()) {
+    return failed(RfcommFailed(radio_broker::kStepRegister, WSAGetLastError()));
+  }
+  answer->hr = 0;
+  answer->step = radio_broker::kStepNone;
+  answer->channel = static_cast<uint8_t>(channel);
+  return sockets;
+}
+
+RfcommFailure LastRfcommFailure() { return t_rfcomm_failure; }
+
+void SetRfcommFailure(const RfcommFailure& failure) { t_rfcomm_failure = failure; }
 
 RadioSwitchReport LastRadioSwitch() {
   std::lock_guard<std::mutex> lock(g_switch_lock);

@@ -236,6 +236,19 @@ struct RadioSwitchReport {
 };
 RadioSwitchReport LastRadioSwitch();  // bluetooth_win.cc
 
+// Where the Windows backend's last RFCOMM open, connect or listen on this thread
+// failed, for the log (#966): the step (brokered_bluetooth_radio_wire.h's
+// RfcommStep: the Winsock call, or the media host that could not be asked) and
+// its error (Winsock's, or for the media host its HRESULT), and whether the
+// installed device's desktop-user media host made the call. Step 0: no failure.
+struct RfcommFailure {
+  int step = 0;
+  long error = 0;
+  bool host = false;
+};
+RfcommFailure LastRfcommFailure();                    // bluetooth_win.cc
+void SetRfcommFailure(const RfcommFailure& failure);  // bluetooth_win.cc
+
 // Whether this process takes the radio's presence and state, its paired devices
 // and its switch from the system server (gesher.bluetooth) instead of asking
 // Windows itself: the installed device's app processes. An isolated app's

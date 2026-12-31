@@ -13,6 +13,7 @@
 #include <nativehelper/scoped_utf_chars.h>
 
 #include <atomic>
+#include <cstdio>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -20,6 +21,7 @@
 #include <vector>
 
 #include "bluetooth.h"
+#include "brokered_bluetooth_radio_wire.h"
 #include "core_jni_helpers.h"
 #include "gesher_jni.h"
 
@@ -392,6 +394,24 @@ void WindowsBluetooth_gattClose(JNIEnv*, jclass, jlong handle) {
 
 // --- RFCOMM -------------------------------------------------------------------------------
 
+// After a failed RFCOMM open, connect or listen: the step that failed, for the
+// log (#966), e.g. "; bind failed: 10013 (in the media host)".
+std::string RfcommFailureText(HRESULT hr) {
+  const bt::RfcommFailure failure = bt::LastRfcommFailure();
+  if (SUCCEEDED(hr) || failure.step == 0) return std::string();
+  namespace rb = bt::radio_broker;
+  char text[160];
+  if (failure.step == rb::kStepHost) {
+    snprintf(text, sizeof(text), "; media host not reached: HRESULT 0x%08lX",
+             static_cast<unsigned long>(failure.error));
+  } else {
+    snprintf(text, sizeof(text), "; %s failed: %ld%s",
+             rb::RfcommStepName(static_cast<uint8_t>(failure.step)), failure.error,
+             failure.host ? " (in the media host)" : "");
+  }
+  return text;
+}
+
 // An RFCOMM socket, not connected yet (rawRfcommConnect connects it); out: HRESULT.
 jlong WindowsBluetooth_rfcommOpen(JNIEnv* env, jclass, jlong address, jstring uuid, jint channel,
                                   jboolean secure, jintArray out) {
@@ -410,10 +430,11 @@ jlong WindowsBluetooth_rfcommOpen(JNIEnv* env, jclass, jlong address, jstring uu
       static_cast<uint64_t>(address), g, channel, secure == JNI_TRUE, &hr);
   SetIntElement(env, out, 0, static_cast<jint>(hr));
   jlong handle = socket ? Sockets().Add(std::make_shared<SocketHandle>(std::move(socket))) : 0;
-  ALOGI("bluetooth: RFCOMM open #%lld to %012llX (uuid %s, ch %d, %s): HRESULT 0x%08lX",
+  ALOGI("bluetooth: RFCOMM open #%lld to %012llX (uuid %s, ch %d, %s): HRESULT 0x%08lX%s",
         static_cast<long long>(handle), static_cast<unsigned long long>(address),
         uuidText.c_str(), static_cast<int>(channel),
-        secure == JNI_TRUE ? "secure" : "insecure", static_cast<unsigned long>(hr));
+        secure == JNI_TRUE ? "secure" : "insecure", static_cast<unsigned long>(hr),
+        RfcommFailureText(hr).c_str());
   return handle;
 }
 
@@ -422,10 +443,10 @@ jint WindowsBluetooth_rfcommConnect(JNIEnv* env, jclass, jlong handle, jintArray
   std::shared_ptr<SocketHandle> entry = Sockets().Get(handle);
   if (!entry) return E_ABORT;
   HRESULT hr = entry->socket->Connect();
-  ALOGI("bluetooth: RFCOMM connect #%lld to %012llX (ch %d): HRESULT 0x%08lX",
+  ALOGI("bluetooth: RFCOMM connect #%lld to %012llX (ch %d): HRESULT 0x%08lX%s",
         static_cast<long long>(handle),
         static_cast<unsigned long long>(entry->socket->Remote()),
-        entry->socket->Channel(), static_cast<unsigned long>(hr));
+        entry->socket->Channel(), static_cast<unsigned long>(hr), RfcommFailureText(hr).c_str());
   if (SUCCEEDED(hr)) SetIntElement(env, out, 0, entry->socket->Channel());
   return static_cast<jint>(hr);
 }
@@ -510,6 +531,10 @@ jlong WindowsBluetooth_rfcommListen(JNIEnv* env, jclass, jstring name, jstring u
   std::shared_ptr<bt::Server> server =
       bt::Get().ListenRfcomm(serviceName, g, secure == JNI_TRUE, &hr);
   SetIntElement(env, out, 0, static_cast<jint>(hr));
+  ALOGI("bluetooth: RFCOMM listen (uuid %s, %s): HRESULT 0x%08lX, ch %d%s",
+        bt::GuidText(g).c_str(), secure == JNI_TRUE ? "secure" : "insecure",
+        static_cast<unsigned long>(hr), server ? server->Channel() : 0,
+        RfcommFailureText(hr).c_str());
   if (!server) return 0;
   SetIntElement(env, out, 1, server->Channel());
   return Servers().Add(std::move(server));

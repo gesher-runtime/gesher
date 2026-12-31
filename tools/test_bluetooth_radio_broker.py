@@ -3,11 +3,14 @@
 
 Compiles compat/devices/brokered_bluetooth_radio_wire.h (no Windows dependency)
 with tests/bluetooth/radio_broker_wire_test.cc and runs its dispatch, request,
-reply, reader-bound and outcome checks, and the classic inquiry's bounds; --sanitize builds them with
-AddressSanitizer and UndefinedBehaviorSanitizer. The desktop-user host's
-Windows.Devices.Radios calls, binderd's relay, and the AppContainer system
-server run only on Windows (tests/bluetooth/radio_broker_windows_test.cc, a
-manual target, runs the host there).
+reply, reader-bound and outcome checks, the classic inquiry's bounds and the
+RFCOMM requests' (#966); then compat/devices/brokered_bluetooth_rfcomm.h with
+tests/bluetooth/rfcomm_relay_test.cc, the RFCOMM relay's two halves joined in
+memory over fake sockets. --sanitize builds them with AddressSanitizer and
+UndefinedBehaviorSanitizer. The desktop-user host's Windows calls, binderd's
+relay, and the AppContainer system server run only on Windows
+(tests/bluetooth/radio_broker_windows_test.cc and
+rfcomm_relay_windows_test.cc, manual targets, run the host there).
 """
 import argparse
 import os
@@ -28,9 +31,10 @@ if compiler is None:
 sanitize = (["-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
              "-fno-omit-frame-pointer"] if args.sanitize else [])
 with tempfile.TemporaryDirectory(prefix="gesher-bluetooth-radio-broker-") as temporary:
-    output = Path(temporary) / ("radio-broker-wire.exe" if os.name == "nt" else "radio-broker-wire")
-    subprocess.run([compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-pedantic", *sanitize,
-                    *shlex.split(os.environ.get("CXXFLAGS", "")),
-                    "-I" + str(ROOT / "compat/devices"),
-                    str(ROOT / "tests/bluetooth/radio_broker_wire_test.cc"), "-o", str(output)], check=True)
-    subprocess.run([str(output)], check=True, timeout=30)
+    for name in ("radio_broker_wire_test", "rfcomm_relay_test"):
+        output = Path(temporary) / (name + (".exe" if os.name == "nt" else ""))
+        subprocess.run([compiler, "-std=c++17", "-pthread", "-Wall", "-Wextra", "-Werror", "-pedantic",
+                        *sanitize, *shlex.split(os.environ.get("CXXFLAGS", "")),
+                        "-I" + str(ROOT / "compat/devices"),
+                        str(ROOT / "tests/bluetooth" / (name + ".cc")), "-o", str(output)], check=True)
+        subprocess.run([str(output)], check=True, timeout=60)

@@ -11,7 +11,7 @@ Design: [0085](decisions/0085-bluetooth-host-radio.md). Tests:
 |---|---|
 | Backend interface | `compat/devices/bluetooth.h` (adapter, paired devices, inquiry, SDP service classes, LE scan, GATT client, RFCOMM client and listener) |
 | Windows backend | `compat/devices/bluetooth_win.cc`: Windows.Devices.Bluetooth, .Advertisement, .GenericAttributeProfile, Windows.Devices.Radios and Windows.Devices.Enumeration through their ABI (winrt.h); BluetoothApis.dll (inquiry, loaded at run time); Winsock AF_BTH (RFCOMM, WSASetService) |
-| Radio broker (installed device) | `compat/devices/brokered_bluetooth_radio.{h,cc}` and `brokered_bluetooth_radio_wire.h`: the private system server's radio state and switch, and its classic inquiries, through `binderd` and the desktop-user media host (`gesher-media-host.exe`, Kind `kBluetoothRadio`) |
+| Radio broker (installed device) | `compat/devices/brokered_bluetooth_radio.{h,cc}`, `brokered_bluetooth_radio_wire.h` and `brokered_bluetooth_rfcomm.h`: the private system server's radio state and switch, its classic inquiries and its RFCOMM sockets, through `binderd` and the desktop-user media host (`gesher-media-host.exe`, Kind `kBluetoothRadio`) |
 | Apps' operations broker (installed device) | `app/java/com/gesher/server/BluetoothBroker.java` (`gesher.bluetooth.broker`, in `Services.create`): the adapter's name and LE features, LE scans, GATT and RFCOMM of the apps, run in the system server; `WindowsBluetooth`'s `native*` methods dispatch to it, its natives are `raw*` |
 | Test radio | `compat/devices/bluetooth_test.cc`, chosen by `GESHER_BLUETOOTH_TEST=1` |
 | JNI | `compat/devices/bluetooth_jni.cc` (`com.gesher.server.WindowsBluetooth`, registered by `register_gesher_devices`) |
@@ -92,6 +92,47 @@ Design: [0085](decisions/0085-bluetooth-host-radio.md). Tests:
   `BluetoothManagerService`. The host learns no more than the inquiry's length, and gives
   the system server the devices around the PC that answer an inquiry and those Windows
   lists as paired, connected or remembered, as Windows gives them to any desktop program.
+- **RFCOMM on the installed device** (#966): Winsock refuses AF_BTH sockets in the
+  system server's AppContainer, even with the `bluetooth` capability: every
+  `listenUsingRfcommWithServiceRecord` failed with HRESULT 0x8007271D (WSAEACCES), and a
+  connect would have too. As for discovery, the system goes through the media host and
+  apps get no Windows Bluetooth permission of their own. Each client socket, and each
+  listener with the connections it accepts, has a `kBluetoothRadio` connection, and so a
+  host process, of its own: its first request, `kRfcommConnect` (`{address, UUID,
+  channel (0: by UUID), secure}`) or `kRfcommListen` (`{secure, UUID, UTF-8 name of at
+  most 768 bytes}`), makes the socket as the desktop user with the backend's own calls
+  (`ConnectLocalRfcomm`, `ListenLocalRfcomm`: the same socket, security options, bind,
+  listen and `WSASetService` as elsewhere), and the answer is `{HRESULT, step, channel}`.
+  After S_OK the connection carries that socket's bytes in the frames of
+  `brokered_bluetooth_rfcomm.h` until the system server closes it: data of at most 16 KiB
+  a frame, credits, the host's end of a stream (0 at the remote's end, else Winsock's
+  error), its accepted connections (`{stream, remote address}`), and the system server's
+  close of a stream or of the listener. Each direction of each stream has a 64 KiB
+  window: neither side sends a stream's bytes past what the other has credited back, so
+  neither holds more than 64 KiB of it, a slow remote blocks the app's write as a full
+  socket would, and a stream the app does not read stops only its own socket's reads. A
+  listener's connection relays at most 32 open streams (the broker's per-process socket
+  limit); past it the host leaves the next connections in Windows' backlog until one
+  ends. The host reads the system server's frames even while its own wait for room, so
+  neither side's writes can wait on the other's. Both ends check every frame (types,
+  sizes, streams announced in order, windows, nothing after a stream's end) and end the
+  connection on any break; frames for a stream already finished on the receiving side
+  are dropped. Reads, writes, `Available`, accepts and their time-outs, and closes behave
+  as the Winsock backend's: a read gives what arrived, then 0 at the end of the stream or
+  Winsock's error (WSAECONNABORTED once the connection itself broke); a write after the
+  remote's end fails (WSAECONNRESET); `Close()` ends a blocked read (0), write
+  (WSAENOTCONN), accept or connect (E_ABORT), and closing a listener closes the
+  connections it accepted that the app did not take, while those it took go on. The host
+  ends when the system server closes the connection or dies, or when the system server
+  takes nothing for 10 s; a connect gives up after 60 s. The system server holds at most
+  32 such connections at once (then `HRESULT_FROM_WIN32(ERROR_TOO_MANY_OPEN_FILES)`).
+  `BluetoothBroker` keeps every Android check (BLUETOOTH_CONNECT, its handle limits) and
+  the app-facing API is unchanged; portable runs, the developer device and the test
+  radio keep their own Winsock sockets. The log names the step that failed:
+  `bluetooth: RFCOMM listen (uuid ..., secure): HRESULT 0x8007271D, ch 0; bind failed:
+  10013` (with ` (in the media host)` when the host made the call, or `media host not
+  reached: HRESULT ...` when it could not be asked), and the same tail after an open's or
+  a connect's line.
 - **Apps on the installed device**: an isolated app's AppContainer has no `bluetooth`
   capability at all, so apps do not ask Windows for the radio either. An app run
   unisolated (`GESHER_ISOLATION_APPROVED`) runs as the desktop user without an
@@ -212,11 +253,10 @@ Design: [0085](decisions/0085-bluetooth-host-radio.md). Tests:
     length and terminator; about 700 attributes of the usual 45-character lines; the
     attributes past either bound are cut), advertisements 1650 bytes, one transaction's
     bytes 64 KiB, a PULL's reports 64 KiB.
-  - Whether the system server's AppContainer is enough for Winsock AF_BTH RFCOMM is not
-    verified (BluetoothApis' inquiry was not, #951, and now runs in the media host):
-    Microsoft documents the `bluetooth` capability for WinRT's GATT, advertisement and
-    RFCOMM (StreamSocket) APIs, not for Winsock's AF_BTH. If Windows refuses it there, RFCOMM
-    needs the media host or WinRT's RFCOMM API.
+  - The system server's AppContainer is not enough for Winsock AF_BTH RFCOMM (#966:
+    WSAEACCES; Microsoft documents the `bluetooth` capability for WinRT's GATT,
+    advertisement and RFCOMM (StreamSocket) APIs, not for Winsock's AF_BTH), so the
+    broker's RFCOMM sockets are made in the media host (above).
 - **Permissions**: BLUETOOTH_CONNECT / BLUETOOTH_SCAN for apps targeting API 31+,
   BLUETOOTH / BLUETOOTH_ADMIN below, else SecurityException. Scan results need
   ACCESS_FINE_LOCATION (API 29+, either location permission below) unless BLUETOOTH_SCAN
@@ -410,7 +450,22 @@ application class.
   `bluetooth_radio_broker_windows_test` is EXCLUDE_FROM_ALL, and CI neither builds nor
   runs it;
   `tests/native/desktop_media_host_test.cc` checks that the host does nothing before
-  binderd's live answer. `tools/test_bluetooth_adapter_contracts.py` (ci.yml,
+  binderd's live answer. RFCOMM (#966): the same tool checks the connect, listen and
+  answer encodings and their refusals, and `tests/bluetooth/rfcomm_relay_test.cc` joins
+  the relay's two halves (the host's over fake sockets, the system server's with its
+  blocking calls) in memory: 1 MiB each way, each direction's window, the end of a stream
+  and its errors, Close and StopListening ending blocked calls, a listener's accepts,
+  limit and failure, a broken connection, and each side's refusal of frames that break
+  the protocol (also under ThreadSanitizer by hand).
+  `tests/bluetooth/rfcomm_relay_windows_test.cc` runs the system server's client code
+  (its sockets, listener and reader threads) against the production host loop over
+  scripted sockets (`rfcomm_relay_windows_host.cc`), a host process per connection over
+  real Windows pipes, without a radio; `radio_broker_windows_test.cc` also makes a real
+  listener in the production host, closes it and listens again on its UUID, and checks
+  that an invalid connect is refused. Both targets are EXCLUDE_FROM_ALL and run by hand
+  (they ran under Wine, where Winsock has no AF_BTH: the listen answers its `socket`
+  step's failure). A real RFCOMM connection through the installed device (binderd, the
+  AppContainer system server and a radio) is not verified. `tools/test_bluetooth_adapter_contracts.py` (ci.yml,
   `--sanitize`) runs the backend's production adapter reading (`RefreshAdapterLocked`,
   `GetAdapter` with the broker's client, `ReadLocalRadio`) over COM stand-ins: the
   system server never asks Windows.Devices.Radios for the radio, with the host or

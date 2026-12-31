@@ -73,9 +73,9 @@ target_compile_options(gesher_wifi_broker PRIVATE -Wall -Wextra -Werror -fexcept
 target_link_libraries(gesher_wifi_broker PUBLIC iphlpapi mincore)
 
 # Desktop-user Bluetooth radio host for the private system server (Kind
-# kBluetoothRadio): the radio's state and switch, and classic inquiries, with the
-# Windows backend's own calls (bluetooth_win.cc's ReadLocalRadio, SwitchLocalRadio
-# and InquireLocal). The backend's
+# kBluetoothRadio): the radio's state and switch, classic inquiries and RFCOMM
+# sockets, with the Windows backend's own calls (bluetooth_win.cc's ReadLocalRadio,
+# SwitchLocalRadio, InquireLocal, ConnectLocalRfcomm and ListenLocalRfcomm). The backend's
 # other files come along for its helpers; Windows' Bluetooth DLLs and combase
 # are still found at run time, never imported. The flags are the bluetooth
 # track's (framework_runtime's warning set).
@@ -144,6 +144,27 @@ target_compile_options(bluetooth_radio_broker_windows_test PRIVATE -Wall -Wextra
 target_link_options(bluetooth_radio_broker_windows_test PRIVATE -municode)
 target_link_libraries(bluetooth_radio_broker_windows_test PRIVATE bcrypt advapi32)
 add_dependencies(bluetooth_radio_broker_windows_test gesher-media-host)
+
+# The RFCOMM relay (#966) over real Windows pipes, without a radio: the system
+# server's client against the production host loop over scripted sockets.
+add_executable(bluetooth_rfcomm_relay_windows_host EXCLUDE_FROM_ALL
+  ${CMAKE_SOURCE_DIR}/compat/devices/brokered_bluetooth_radio.cc
+  ${CMAKE_SOURCE_DIR}/tests/bluetooth/rfcomm_relay_windows_host.cc)
+target_include_directories(bluetooth_rfcomm_relay_windows_host PRIVATE
+  ${CMAKE_SOURCE_DIR}/compat/devices ${CMAKE_SOURCE_DIR}/compat/posix/include)
+target_compile_definitions(bluetooth_rfcomm_relay_windows_host PRIVATE
+  GESHER_BLUETOOTH_RADIO_BROKER_HOST=1)
+target_compile_options(bluetooth_rfcomm_relay_windows_host PRIVATE -Wall -Wextra -Werror)
+target_link_options(bluetooth_rfcomm_relay_windows_host PRIVATE -municode)
+add_executable(bluetooth_rfcomm_relay_windows_test EXCLUDE_FROM_ALL
+  ${CMAKE_SOURCE_DIR}/compat/devices/brokered_bluetooth_radio.cc
+  ${CMAKE_SOURCE_DIR}/tests/bluetooth/rfcomm_relay_windows_test.cc)
+target_include_directories(bluetooth_rfcomm_relay_windows_test PRIVATE
+  ${CMAKE_SOURCE_DIR}/compat/devices ${CMAKE_SOURCE_DIR}/compat/posix/include)
+target_compile_options(bluetooth_rfcomm_relay_windows_test PRIVATE -Wall -Wextra -Werror)
+target_link_options(bluetooth_rfcomm_relay_windows_test PRIVATE -municode)
+target_link_libraries(bluetooth_rfcomm_relay_windows_test PRIVATE bcrypt advapi32)
+add_dependencies(bluetooth_rfcomm_relay_windows_test bluetooth_rfcomm_relay_windows_host)
 
 # Manual only. Running this probe explicitly requests live camera capture.
 add_executable(physical_camera_probe EXCLUDE_FROM_ALL
