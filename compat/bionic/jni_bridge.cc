@@ -276,10 +276,14 @@ void EnsureThread() {
 
 // `proxy` stands for `real` (ART's JNIEnvExt): its JNIEnvExt words as a
 // device's JNIEnv has them, the thread's and the JavaVM of the proxy's side.
+// ART's JNIEnvExt: `self_` is the word right after JNIEnv::functions.
+constexpr std::size_t kJniEnvExtSelfOffset = 8;
+static_assert(sizeof(void*) == kJniEnvExtSelfOffset, "JNIEnvExt layout assumes 64-bit pointers");
+
 void Mirror(ProxyEnv* proxy, JNIEnv* real, JavaVM* vm) {
   proxy->real = real;
   void* self = nullptr;
-  if (real != nullptr) std::memcpy(&self, reinterpret_cast<const char*>(real) + sizeof(void*), sizeof(self));
+  if (real != nullptr) std::memcpy(&self, reinterpret_cast<const char*>(real) + kJniEnvExtSelfOffset, sizeof(self));
   proxy->self = self;
   proxy->vm = real != nullptr ? vm : nullptr;
 }
