@@ -202,7 +202,9 @@ gesher-base's signal mailbox (`compat/bionic/process_bionic.cc`):
   exact process to end on its own, so its parent reads the program's own exit
   status (`which su` with no match is 1, `getprop` is 0) rather than 109, the
   broken-connection status it was terminated with before (issue #1011). A
-  process still alive after the wait is terminated with 109 as before; a
+  process still alive after the wait (for example one that dropped its
+  connection after a client-side failure but kept running) is terminated with
+  109 as before, up to 5 seconds later than it used to be; a
   device stop ends the wait at once, and any other connection failure and the
   system server are terminated at once (`tools/test_protected_peer_exit_code.py`).
 - Static executables (`ET_EXEC`, no `PT_INTERP`) and non-NDK runtimes (Go)
