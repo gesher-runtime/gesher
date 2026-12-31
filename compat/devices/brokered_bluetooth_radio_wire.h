@@ -412,7 +412,8 @@ inline const char* RfcommStepName(uint8_t step) {
   }
 }
 
-// S_OK with the socket's channel, or a failure, the step that failed and no channel.
+// S_OK with the socket's channel (a listener's 1..30; a connection's, or 0 when
+// Windows did not tell it), or a failure, the step that failed and no channel.
 struct RfcommAnswer {
   int32_t hr = 0;
   uint8_t step = kStepNone;
@@ -420,7 +421,8 @@ struct RfcommAnswer {
 };
 
 inline bool ValidRfcommAnswer(const RfcommAnswer& a) {
-  if (a.hr == 0) return a.step == kStepNone && a.channel >= 1 && a.channel <= kMaxRfcommChannel;
+  // A connection's channel is 0 when Windows did not tell it (one made by UUID).
+  if (a.hr == 0) return a.step == kStepNone && a.channel <= kMaxRfcommChannel;
   return a.hr < 0 && a.step >= kStepStartup && a.step <= kStepMaxWire && a.channel == 0;
 }
 

@@ -9,7 +9,10 @@
 // (an echo that takes its bytes slowly), a download to its end, a refused
 // connect and its step, a connect that Close() ends, a listener's accepts,
 // time-out and close, its connections outliving it, the limit of 32
-// connections, and that every host ends once its connection is closed.
+// connections, that the bytes an app writes just before it closes reach the
+// remote (a 200 KiB job, and 100 bytes whose data and close come in one read)
+// before the host closes the socket, and that every host ends once its
+// connection is closed.
 //   rfcomm_relay_windows_test.exe <path to rfcomm_relay_windows_host.exe>
 #include "../../compat/binder/launch_channel.h"
 #include "../../compat/devices/brokered_bluetooth_radio.h"
@@ -51,6 +54,14 @@ bool LastHostEnded(DWORD ms) {
 size_t Hosts() {
   std::lock_guard lock(g_hosts_lock);
   return g_hosts.size();
+}
+// The last host's exit code once it ended within `ms`, else STILL_ACTIVE.
+DWORD LastHostExit(DWORD ms) {
+  if (!LastHostEnded(ms)) return STILL_ACTIVE;
+  std::lock_guard lock(g_hosts_lock);
+  DWORD code = STILL_ACTIVE;
+  GetExitCodeProcess(g_hosts.back(), &code);
+  return code;
 }
 
 uint8_t PatternByte(size_t i) { return static_cast<uint8_t>((i * 7 + i / 251) & 0xFF); }
@@ -193,6 +204,23 @@ int wmain(int argc, wchar_t** argv) {
     Check(s->Write(buffer.data(), 1) == -rf::kConnReset, "a write after the remote's end");
     s->Close();
     Check(LastHostEnded(5000), "its host ends");
+  }
+  // A printer's job: written, then closed at once. The host writes what it still
+  // holds (up to a window, through a slow socket) before it shuts the socket down
+  // and closes it, though the system server closed the connection right away.
+  for (const uint64_t printer : {0xD0ull, 0xD1ull}) {
+    auto s = rb::OpenRfcomm(printer, spp, 0, true, &hr);
+    Check(s && s->Connect() == S_OK, "connected to the printer");
+    std::vector<uint8_t> job(printer == 0xD0 ? 200 * 1024 : 100);
+    for (size_t i = 0; i < job.size(); ++i) job[i] = PatternByte(i);
+    Check(s->Write(job.data(), static_cast<int>(job.size())) == static_cast<int>(job.size()),
+          "the job is written");
+    if (printer == 0xD0) {
+      s->Close();
+    } else {
+      s.reset();  // released without a close: the data and the close in one go
+    }
+    Check(LastHostExit(15000) == 0x5A, "every byte reached the printer before its socket closed");
   }
   // Refused in the host: its HRESULT and step.
   {

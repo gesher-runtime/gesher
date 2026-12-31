@@ -61,11 +61,32 @@ bool WriteSome(HANDLE pipe, const std::vector<uint8_t>& out, size_t* sent) {
 // until the system server closes the connection or dies, breaks a rule, or
 // takes nothing for 10 s. The system server's frames are read even while the
 // host's own wait for room, so neither side's writes can wait on the other's.
+// Then every stream drains (HostRelay::Detach): the app's bytes the host still
+// holds are written, within kDrainMs, before its sockets close.
 void RelayRfcomm(HANDLE pipe, rfcomm::HostSockets& sockets, bool listener,
                  const std::function<bool()>& live) {
-  rfcomm::HostRelay relay(sockets, listener);
+  rfcomm::HostRelay relay(sockets, listener, [] { return static_cast<uint64_t>(GetTickCount64()); });
   rfcomm::FrameParser parser;
   std::vector<uint8_t> in(64 * 1024), out;
+  // Reads up to `want` bytes of frames: 1 when some came, 0 none, -1 when the
+  // read failed or a frame broke a rule.
+  const auto take = [&](DWORD want) {
+    DWORD got = 0;
+    if (want > in.size()) want = static_cast<DWORD>(in.size());
+    if (!ReadFile(pipe, in.data(), want, &got, nullptr)) return -1;
+    if (got == 0) return 0;
+    return parser.Feed(in.data(), got, [&relay](uint32_t type, const uint8_t* p, size_t n) {
+             return relay.OnFrame(type, p, n);
+           })
+               ? 1
+               : -1;
+  };
+  // Once the system server closed its end: what it wrote before (its last
+  // data and closes) is still taken.
+  const auto take_rest = [&] {
+    while (take(static_cast<DWORD>(in.size())) > 0) {
+    }
+  };
   size_t sent = 0;
   ULONGLONG stalled_since = 0;  // when out last stopped moving (0: it moves)
   std::vector<uint32_t> read, write;
@@ -76,18 +97,14 @@ void RelayRfcomm(HANDLE pipe, rfcomm::HostSockets& sockets, bool listener,
   for (;;) {
     bool moved = false;
     DWORD available = 0;
-    if (!PeekNamedPipe(pipe, nullptr, 0, nullptr, &available, nullptr)) break;
+    if (!PeekNamedPipe(pipe, nullptr, 0, nullptr, &available, nullptr)) {
+      take_rest();
+      break;
+    }
     if (available != 0) {
-      DWORD got = 0;
-      const DWORD want = available < in.size() ? available : static_cast<DWORD>(in.size());
-      if (!ReadFile(pipe, in.data(), want, &got, nullptr)) break;
-      if (got != 0) {
-        moved = true;
-        if (!parser.Feed(in.data(), got, [&relay](uint32_t type, const uint8_t* p, size_t n) {
-              return relay.OnFrame(type, p, n);
-            }))
-          break;
-      }
+      const int took = take(available);
+      if (took < 0) break;
+      moved = took > 0;
     }
     // New frames only once the last ones are out.
     if (sent == out.size()) {
@@ -96,7 +113,10 @@ void RelayRfcomm(HANDLE pipe, rfcomm::HostSockets& sockets, bool listener,
       moved = relay.Pump(&out) || moved;
     }
     const size_t before = sent;
-    if (!WriteSome(pipe, out, &sent)) break;
+    if (!WriteSome(pipe, out, &sent)) {
+      take_rest();
+      break;
+    }
     const ULONGLONG now = GetTickCount64();
     if (sent != before || sent == out.size()) {
       stalled_since = 0;
@@ -116,6 +136,20 @@ void RelayRfcomm(HANDLE pipe, rfcomm::HostSockets& sockets, bool listener,
     }
     if (sent != out.size()) {
       Sleep(1);  // waiting for room in the pipe
+      continue;
+    }
+    relay.Interest(&accept, &read, &write);
+    sockets.Wait(accept, read, write, static_cast<int>(pause));
+    pause = (std::min)(pause * 2, kIdlePauseMs);
+  }
+  // Nothing more goes to the system server; each stream writes what it holds,
+  // and HostRelay closes it at the latest kDrainMs on.
+  relay.Detach();
+  pause = 1;
+  while (relay.streams() != 0) {
+    out.clear();
+    if (relay.Pump(&out)) {
+      pause = 1;
       continue;
     }
     relay.Interest(&accept, &read, &write);
@@ -554,8 +588,8 @@ class RfcommConnection : public std::enable_shared_from_this<RfcommConnection> {
 };
 
 // Records a failure for the log (bluetooth.h's LastRfcommFailure) and answers it.
-HRESULT RecordFailure(HRESULT hr, int step, long error, bool host) {
-  SetRfcommFailure(gesher::devices::bluetooth::RfcommFailure{step, error, host});
+HRESULT RecordFailure(HRESULT hr, int step, long error, bool host, bool hresult = false) {
+  SetRfcommFailure(gesher::devices::bluetooth::RfcommFailure{step, error, host, hresult});
   return hr;
 }
 
@@ -585,13 +619,18 @@ std::shared_ptr<RfcommConnection> OpenRfcommConnection(uint32_t op,
   int32_t status = kFailed;
   std::vector<uint8_t> reply;
   const Exchange exchange = SendAndReceive(pipe, op, request, &status, &reply, timeout_ms, cancel);
-  const bool valid =
-      exchange == Exchange::kAnswered && status == kOk && DecodeRfcommAnswer(reply, answer);
+  // A listener always has its channel.
+  const bool valid = exchange == Exchange::kAnswered && status == kOk &&
+                     DecodeRfcommAnswer(reply, answer) &&
+                     (op != kRfcommListen || answer->hr != 0 || answer->channel != 0);
   if (!valid || answer->hr != 0) {
     CloseHandle(pipe);
     g_rfcomm_connections.fetch_sub(1);
     if (valid) {
-      *failure = RecordFailure(answer->hr, answer->step, HRESULT_CODE(answer->hr), true);
+      // Winsock's error for a Winsock call's failure, else (E_ABORT, E_NOTIMPL...) the HRESULT.
+      const bool winsock = HRESULT_FACILITY(answer->hr) == FACILITY_WIN32;
+      *failure = RecordFailure(answer->hr, answer->step,
+                               winsock ? HRESULT_CODE(answer->hr) : answer->hr, true, !winsock);
       return nullptr;
     }
     switch (exchange) {

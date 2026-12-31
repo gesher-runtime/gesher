@@ -24,7 +24,8 @@
 //                        the listener failed (error > 0) and accepts no more
 //   kAccepted host       {stream:u32, remote:u64}: the listener accepted a connection
 //   kClose    server     {stream:u32}: the app closed the stream (0: the listener); the host
-//                        closes its socket and sends nothing more of it
+//                        sends nothing more of it, writes what it still holds of the app's
+//                        bytes (at most kDrainMs), then shuts down and closes its socket
 // Either side ends the connection on any frame that breaks a rule here; frames
 // that arrive for a stream the receiver has already finished are dropped.
 //
@@ -39,8 +40,10 @@
 #include <cstring>
 #include <deque>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <mutex>
+#include <utility>
 #include <vector>
 
 #include "brokered_bluetooth_radio_wire.h"
@@ -58,8 +61,14 @@ enum FrameType : uint32_t {
 inline constexpr uint32_t kMaxFrameData = 16 * 1024;
 inline constexpr uint32_t kWindow = 64 * 1024;
 // A listener's streams open at once (BluetoothBroker's MAX_SOCKETS_PER_APP):
-// past it the host accepts no more until one ends.
+// past it the host accepts no more until one ends or, closed, is flushed. The
+// system server also holds at most this many accepted streams the app has not
+// taken (ended ones too), and closes any one more at once.
 inline constexpr uint32_t kMaxStreams = 32;
+// How long the host goes on writing a closed stream's last bytes (the app's
+// write then close, as an SPP printer's job) before it closes the socket anyway;
+// the same bound holds for every stream once the connection itself ends.
+inline constexpr uint64_t kDrainMs = 10000;
 inline constexpr uint32_t kMaxFramePayload = 4 + kMaxFrameData;
 
 // Winsock's errors used here (winerror.h's values, so that this header needs no Windows).
@@ -137,6 +146,8 @@ struct HostSockets {
   virtual int Recv(uint32_t stream, uint8_t* buffer, int length) = 0;
   // Bytes written (> 0), or a negative Winsock error (-kWouldBlock: no room yet).
   virtual int Send(uint32_t stream, const uint8_t* buffer, int length) = 0;
+  // Ends the stream's sending side once what was written is sent (shutdown(SD_SEND)).
+  virtual void Shutdown(uint32_t stream) = 0;
   virtual void Close(uint32_t stream) = 0;
   // Closes the listener (and removes its SDP record); its accepted streams stay.
   virtual void StopListening() = 0;
@@ -145,13 +156,26 @@ struct HostSockets {
                     const std::vector<uint32_t>& write, int timeout_ms) = 0;
 };
 
+inline uint64_t SteadyMs() {
+  return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   std::chrono::steady_clock::now().time_since_epoch())
+                                   .count());
+}
+
 // The host's half of one connection's relay: the system server's frames in
 // (OnFrame), the sockets' bytes and the host's frames out (Pump). One thread.
+//
+// A stream the system server closed, and every stream once the connection
+// ended (Detach), drains: the host sends no more frames of it and discards what
+// its socket reads, but goes on writing the app's bytes it still holds, then
+// shuts the socket down and closes it; one that has not drained within kDrainMs
+// is closed as it is.
 class HostRelay {
  public:
-  // A client's connection starts with its connected socket as stream 1.
-  HostRelay(HostSockets& sockets, bool listener)
-      : sockets_(sockets), listener_(listener), listening_(listener) {
+  // A client's connection starts with its connected socket as stream 1. `now`
+  // gives milliseconds (a test's clock, or the steady clock).
+  HostRelay(HostSockets& sockets, bool listener, std::function<uint64_t()> now = SteadyMs)
+      : sockets_(sockets), listener_(listener), listening_(listener), now_(std::move(now)) {
     if (!listener) {
       streams_[1] = Stream{};
       last_ = 1;
@@ -172,18 +196,17 @@ class HostRelay {
       }
       if (id > last_) return false;
       auto it = streams_.find(id);
-      if (it != streams_.end()) {
-        sockets_.Close(id);
-        streams_.erase(it);
-      }
+      if (it != streams_.end() && !it->second.draining) Drain(it);
       return true;
     }
     if (id == 0 || id > last_) return false;
     auto it = streams_.find(id);
+    // Ended or closed here already: dropped.
+    if (it != streams_.end() && it->second.draining) it = streams_.end();
     if (type == kData) {
       const size_t bytes = size - 4;
       if (bytes == 0 || bytes > kMaxFrameData) return false;
-      if (it == streams_.end()) return true;  // ended here already: dropped
+      if (it == streams_.end()) return true;
       Stream& s = it->second;
       if (s.in_outstanding + bytes > kWindow) return false;
       s.in_outstanding += static_cast<uint32_t>(bytes);
@@ -202,6 +225,18 @@ class HostRelay {
     return false;
   }
 
+  // The connection ended (the system server closed it or died, or it broke the
+  // protocol): the listener stops, and every stream drains. Pump then sends
+  // nothing more; the caller pumps until streams() is 0.
+  void Detach() {
+    StopListening();
+    for (auto it = streams_.begin(); it != streams_.end();) {
+      auto next = std::next(it);
+      if (!it->second.draining) Drain(it);
+      it = next;
+    }
+  }
+
   // Accepts, reads and writes what the sockets allow and the windows permit,
   // appending the frames for the system server to *out. True when anything moved.
   bool Pump(std::vector<uint8_t>* out) {
@@ -210,6 +245,12 @@ class HostRelay {
     for (auto it = streams_.begin(); it != streams_.end();) {
       const uint32_t id = it->first;
       Stream& s = it->second;
+      if (s.draining) {
+        bool done = false;
+        moved = PumpDraining(id, s, buffer, &done) || moved;
+        it = done ? streams_.erase(it) : std::next(it);
+        continue;
+      }
       int ended = -1;  // -1: the stream goes on; else kEnd's error
       // The app's bytes to the socket; each one taken is credited back.
       size_t taken = 0;
@@ -261,26 +302,88 @@ class HostRelay {
   }
 
   // What Wait should watch: the listener while it may accept, the streams with
-  // room in their window, and those with bytes to write.
+  // room in their window (a draining one's until its remote ends), and those
+  // with bytes to write.
   void Interest(bool* accept, std::vector<uint32_t>* read, std::vector<uint32_t>* write) const {
     *accept = listening_ && streams_.size() < kMaxStreams;
     read->clear();
     write->clear();
     for (const auto& [id, s] : streams_) {
-      if (s.sent_outstanding < kWindow) read->push_back(id);
+      if (s.draining ? !s.remote_done : s.sent_outstanding < kWindow) read->push_back(id);
       if (!s.out.empty()) write->push_back(id);
     }
   }
 
   bool listening() const { return listening_; }
+  // The streams whose sockets are open, draining ones included.
   size_t streams() const { return streams_.size(); }
+  size_t draining() const {
+    size_t n = 0;
+    for (const auto& entry : streams_) n += entry.second.draining ? 1 : 0;
+    return n;
+  }
 
  private:
   struct Stream {
     std::vector<uint8_t> out;       // the app's bytes not yet written to the socket
     uint32_t in_outstanding = 0;    // received from the system server, not yet credited
     uint32_t sent_outstanding = 0;  // sent to the system server, not yet credited
+    bool draining = false;          // closed by the system server, or the connection ended
+    bool remote_done = false;       // draining: its socket read the end or an error
+    uint64_t deadline = 0;          // draining: closed as it is from then on
   };
+
+  // The stream drains: at once shut down and closed when nothing is left to write.
+  void Drain(std::map<uint32_t, Stream>::iterator it) {
+    Stream& s = it->second;
+    s.draining = true;
+    s.deadline = now_() + kDrainMs;
+    if (s.out.empty()) {
+      sockets_.Shutdown(it->first);
+      sockets_.Close(it->first);
+      streams_.erase(it);
+    }
+  }
+
+  // A draining stream's step: what its socket takes of the app's bytes, its
+  // reads discarded (a socket closed with unread bytes may be reset, losing
+  // those not sent yet). *done once it is closed. True when anything moved.
+  bool PumpDraining(uint32_t id, Stream& s, uint8_t* buffer, bool* done) {
+    bool moved = false;
+    size_t taken = 0;
+    bool failed = false;
+    while (taken < s.out.size()) {
+      const size_t left = s.out.size() - taken;
+      const int length = static_cast<int>((std::min)(left, size_t{kMaxFrameData}));
+      const int n = sockets_.Send(id, s.out.data() + taken, length);
+      if (n == -kWouldBlock) break;
+      if (n <= 0 || n > length) {
+        failed = true;
+        break;
+      }
+      taken += static_cast<size_t>(n);
+    }
+    if (taken != 0) {
+      s.out.erase(s.out.begin(), s.out.begin() + static_cast<std::ptrdiff_t>(taken));
+      moved = true;
+    }
+    // A bounded read each step, so that a remote that keeps sending cannot hold the loop.
+    for (int i = 0; !failed && !s.remote_done && i < 4; ++i) {
+      const int n = sockets_.Recv(id, buffer, static_cast<int>(kMaxFrameData));
+      if (n == -kWouldBlock) break;
+      if (n <= 0 || n > static_cast<int>(kMaxFrameData)) {
+        s.remote_done = true;
+      }
+      moved = true;
+    }
+    if (failed || s.out.empty() || now_() >= s.deadline) {
+      if (!failed && s.out.empty()) sockets_.Shutdown(id);
+      sockets_.Close(id);
+      *done = true;
+      moved = true;
+    }
+    return moved;
+  }
 
   bool AcceptAll(std::vector<uint8_t>* out) {
     bool moved = false;
@@ -321,6 +424,7 @@ class HostRelay {
   HostSockets& sockets_;
   const bool listener_;
   bool listening_;
+  const std::function<uint64_t()> now_;
   uint32_t last_ = 0;  // the last stream announced (a client's: 1)
   std::map<uint32_t, Stream> streams_;
 };
@@ -364,7 +468,10 @@ class ClientRelay {
           const uint64_t remote = (uint64_t{Big32At(p + 4)} << 32) | Big32At(p + 8);
           if (remote == 0 || remote > kMaxAddress) return false;
           last_ = id;
-          if (stopped_ || broken_) {
+          // The app has closed the listener, or has not taken kMaxStreams it
+          // accepted (ended ones too, each holding up to a window): refused, and
+          // the host closes it; its frames already on their way are dropped.
+          if (stopped_ || broken_ || queue_.size() >= kMaxStreams) {
             refuse = broken_ ? 0 : id;
             break;
           }

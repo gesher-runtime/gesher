@@ -5,9 +5,11 @@
 // loop and the system server's reader thread join them on Windows. Checks the
 // bytes both ways, each direction's window (a stream the app does not read, a
 // remote that does not take its bytes), the end of a stream and its errors,
-// Close and StopListening ending blocked calls, a listener's accepts, its
-// limit, its failure, a broken connection, and each side's refusal of frames
-// that break the protocol. Run by tools/test_bluetooth_radio_broker.py.
+// Close and StopListening ending blocked calls, the app's last bytes written
+// before a close or a broken connection closes the socket (within kDrainMs), a
+// listener's accepts, its limits, its failure, a broken connection, and each
+// side's refusal of frames that break the protocol. Run by
+// tools/test_bluetooth_radio_broker.py.
 #include "brokered_bluetooth_rfcomm.h"
 
 #include <atomic>
@@ -56,6 +58,9 @@ struct Remote {
   bool eof = false;                  // the remote ended its stream
   int error = 0;                     // the socket failed
   bool closed = false;               // the host closed it
+  bool shut = false;                 // the host shut its sending side down
+  bool shut_before_close = false;
+  size_t written_at_close = 0;       // all the host had written when it closed it
   size_t recv_calls = 0;
 };
 
@@ -106,9 +111,17 @@ class FakeSockets final : public rf::HostSockets {
     r.to_remote.insert(r.to_remote.end(), buffer, buffer + n);
     return static_cast<int>(n);
   }
+  void Shutdown(uint32_t stream) override {
+    std::lock_guard lock(mu);
+    Remote& r = remotes.at(stream);
+    if (!r.closed) r.shut = true;
+  }
   void Close(uint32_t stream) override {
     std::lock_guard lock(mu);
-    remotes.at(stream).closed = true;
+    Remote& r = remotes.at(stream);
+    r.shut_before_close = r.shut;
+    r.written_at_close = r.received.size() + r.to_remote.size();
+    r.closed = true;
   }
   void StopListening() override {
     std::lock_guard lock(mu);
@@ -140,7 +153,7 @@ class Harness {
  public:
   explicit Harness(bool listener, FakeSockets& sockets)
       : sockets_(sockets),
-        host_(sockets, listener),
+        host_(sockets, listener, [this] { return rf::SteadyMs() + skew_.load(); }),
         client_(listener, [this](const std::vector<uint8_t>& frame) {
           std::lock_guard lock(mu_);
           if (cut_) return false;
@@ -158,11 +171,15 @@ class Harness {
     if (host_thread_.joinable()) host_thread_.join();
     if (reader_thread_.joinable()) reader_thread_.join();
   }
-  // The connection breaks (the host process ended).
+  // The connection breaks (the host process ended, or the system server's):
+  // what was sent before is still delivered, then nothing more.
   void Cut() {
     std::lock_guard lock(mu_);
     cut_ = true;
   }
+  // The host's clock moves on.
+  void Advance(uint64_t ms) { skew_.fetch_add(ms); }
+  bool host_done() const { return host_done_.load(); }
 
   rf::ClientRelay& client() { return client_; }
   bool host_failed() const { return host_failed_.load(); }
@@ -189,10 +206,11 @@ class Harness {
     rf::FrameParser parser;
     while (!stop_.load()) {
       std::vector<uint8_t> in, out;
+      bool cut;
       {
         std::lock_guard lock(mu_);
-        if (cut_) break;
         in.swap(to_host_);
+        cut = cut_;
       }
       std::lock_guard host_lock(host_mu_);
       if (!in.empty() &&
@@ -204,6 +222,7 @@ class Harness {
         cut_ = true;
         break;
       }
+      if (cut) break;
       host_.Pump(&out);
       if (!out.empty()) {
         std::lock_guard lock(mu_);
@@ -216,6 +235,27 @@ class Harness {
         sockets_.Wait(accept, r, w, 1);
       }
     }
+    // As RelayRfcomm: the connection ended, and every stream drains.
+    {
+      std::lock_guard host_lock(host_mu_);
+      host_.Detach();
+    }
+    for (;;) {
+      std::lock_guard host_lock(host_mu_);
+      if (host_.streams() == 0 || stop_.load()) break;
+      std::vector<uint8_t> out;
+      const bool moved = host_.Pump(&out);
+      if (!out.empty()) {
+        std::fprintf(stderr, "FAIL: a frame after the connection ended\n");
+        std::exit(1);
+      }
+      if (moved) continue;
+      bool accept;
+      std::vector<uint32_t> r, w;
+      host_.Interest(&accept, &r, &w);
+      sockets_.Wait(accept, r, w, 1);
+    }
+    host_done_.store(true);
   }
 
   void ReaderLoop() {
@@ -257,6 +297,8 @@ class Harness {
   std::atomic<bool> stop_{false};
   std::atomic<bool> host_failed_{false};
   std::atomic<size_t> max_buffered_{0};
+  std::atomic<uint64_t> skew_{0};
+  std::atomic<bool> host_done_{false};
   std::thread host_thread_, reader_thread_;
 };
 
@@ -393,6 +435,56 @@ void ClientRefusals() {
   many.push_back(Frame(rf::kEnd, 3, U32(0)));
   many.push_back(Frame(rf::kAccepted, rf::kMaxStreams + 1, U64(99)));
   Check(listener(many), "listener: one more once one ended");
+}
+
+// Accepted connections the app does not take, ended ones too, are held up to
+// kMaxStreams; the system server closes any more at once.
+void ClientUntakenLimit() {
+  std::vector<uint32_t> closed;
+  rf::ClientRelay relay(true, [&](const std::vector<uint8_t>& frame) {
+    rb::Header h;
+    std::memcpy(&h, frame.data(), sizeof(h));
+    if (h.op_or_status == rf::kClose) closed.push_back(rf::Big32At(frame.data() + rb::kHeaderBytes));
+    return true;
+  });
+  const std::vector<uint8_t> chunk(rf::kMaxFrameData, 7);
+  // As QA's repro: each accepted, sent a window, and ended, never taken.
+  uint32_t id = 1;
+  for (; id <= 2000; ++id) {
+    std::vector<std::vector<uint8_t>> frames = {Frame(rf::kAccepted, id, U64(id))};
+    for (uint32_t sent = 0; sent < rf::kWindow; sent += rf::kMaxFrameData)
+      frames.push_back(Frame(rf::kData, id, chunk));
+    frames.push_back(Frame(rf::kEnd, id, U32(0)));
+    if (!Feed(relay, frames)) break;
+  }
+  Check(id == 2001, "every frame is taken");
+  Check(closed.size() == 2000 - rf::kMaxStreams && closed.front() == rf::kMaxStreams + 1 &&
+            closed.back() == 2000,
+        "each one past kMaxStreams not taken is closed");
+  uint64_t remote = 0;
+  int error = 0;
+  int64_t got = 0;
+  size_t held = 0;
+  while ((got = relay.Accept(0, &remote, &error)) > 0) {
+    ++held;
+    Check(relay.Available(static_cast<uint32_t>(got)) == static_cast<int>(rf::kWindow) &&
+              remote == static_cast<uint64_t>(got),
+          "each held one keeps its bytes");
+    relay.Close(static_cast<uint32_t>(got));
+  }
+  Check(held == rf::kMaxStreams && got == 0, "kMaxStreams were held");
+  // Taken, they make room again; open ones not taken count too.
+  Check(Feed(relay, {Frame(rf::kAccepted, 2001, U64(1)), Frame(rf::kData, 2001, {1})}), "one more");
+  Check(relay.Accept(0, &remote, &error) == 2001 && relay.Available(2001) == 1, "is held");
+  relay.Close(2001);
+  const size_t before = closed.size();
+  for (uint32_t i = 2002; i < 2002 + rf::kMaxStreams; ++i)
+    Check(Feed(relay, {Frame(rf::kAccepted, i, U64(1))}), "open ones");
+  Check(closed.size() == before && closed.back() == 2001, "kMaxStreams open ones are held");
+  Check(Feed(relay, {Frame(rf::kEnd, 2002, U32(0)), Frame(rf::kAccepted, 2034, U64(1)),
+                     Frame(rf::kData, 2034, {1}), Frame(rf::kEnd, 2034, U32(0))}),
+        "one more once one ended (as the host may send)");
+  Check(closed.back() == 2034, "is closed: the app has not taken kMaxStreams");
 }
 
 void HostRefusals() {
@@ -553,8 +645,18 @@ void ClientClose() {
   writer.join();
   Check(read.load() == 0, "close ends the blocked read with the end of the stream");
   Check(wrote.load() == -rf::kNotConnected, "and the blocked write with WSAENOTCONN");
+  // The host still holds the window the app wrote, which the remote does not take.
+  Check(Eventually([&] { return h.OnHost([](rf::HostRelay& r) { return r.draining(); }) == 1; }),
+        "the closed stream drains");
+  Pause(100);
+  Check(!sockets.With([](FakeSockets& s) { return s.remotes[1].closed; }),
+        "its socket stays open while it holds bytes");
+  h.Advance(rf::kDrainMs);
   Check(Eventually([&] { return sockets.With([](FakeSockets& s) { return s.remotes[1].closed; }); }),
-        "the host closed its socket");
+        "the host closed its socket after kDrainMs");
+  Check(!sockets.With([](FakeSockets& s) { return s.remotes[1].shut; }),
+        "as it was, not shut down: its last bytes were never sent");
+  Check(h.OnHost([](rf::HostRelay& r) { return r.streams(); }) == 0, "nothing left on the host");
   Check(h.FramesToHost(rf::kClose) == 1, "one kClose");
   c.Close(1);
   Check(h.FramesToHost(rf::kClose) == 1, "closing twice sends nothing more");
@@ -573,6 +675,168 @@ void ClientBroken() {
   Check(c.Read(1, buffer, sizeof(buffer)) == 3, "what came is still read");
   Check(c.Read(1, buffer, sizeof(buffer)) == -rf::kConnAborted, "then WSAECONNABORTED");
   Check(c.Write(1, buffer, 1) == -rf::kConnAborted, "a write too");
+}
+
+// The app's last bytes and its close in one read of the host's: every byte
+// reaches the remote before the socket is shut down and closed, and the host
+// sends nothing more of the stream.
+void HostWriteThenClose() {
+  FakeSockets sockets;
+  sockets.remotes[1].capacity = 30;
+  uint64_t now = 1000;
+  rf::HostRelay relay(sockets, false, [&now] { return now; });
+  const auto data = Pattern(100, 9);
+  std::vector<uint8_t> both = Frame(rf::kData, 1, data);
+  const auto close = Frame(rf::kClose, 1);
+  both.insert(both.end(), close.begin(), close.end());
+  rf::FrameParser parser;
+  Check(parser.Feed(both.data(), both.size(),
+                    [&](uint32_t t, const uint8_t* p, size_t n) { return relay.OnFrame(t, p, n); }),
+        "data and its close in one read");
+  Check(relay.draining() == 1 && !sockets.remotes[1].closed, "the stream drains");
+  std::vector<uint8_t> out;
+  for (int i = 0; i < 10 && relay.streams() != 0; ++i) {
+    relay.Pump(&out);
+    sockets.Drain(1);
+  }
+  Check(out.empty(), "no credit, data or end of a closed stream");
+  Check(relay.streams() == 0, "then nothing left");
+  const Remote& r = sockets.remotes[1];
+  Check(r.received == data, "every byte reached the remote, through a small socket buffer");
+  Check(r.closed && r.shut_before_close && r.written_at_close == data.size(),
+        "written, then shut down, then closed");
+  Check(Feed(relay, {Frame(rf::kData, 1, {1}), Frame(rf::kCredit, 1, U32(1)), Frame(rf::kClose, 1)}),
+        "frames already on their way after the close are dropped");
+  // A remote that takes nothing: closed as it is once kDrainMs passed, and its
+  // reads are discarded meanwhile.
+  FakeSockets stuck;
+  stuck.remotes[1].capacity = 0;
+  stuck.remotes[1].from_remote = Pattern(50000, 10);
+  rf::HostRelay held(stuck, false, [&now] { return now; });
+  Check(Feed(held, {Frame(rf::kData, 1, data), Frame(rf::kClose, 1)}), "a close with bytes held");
+  out.clear();
+  held.Pump(&out);
+  bool accept = true;
+  std::vector<uint32_t> read, write;
+  held.Interest(&accept, &read, &write);
+  Check(out.empty() && held.streams() == 1 && !accept && write == std::vector<uint32_t>{1},
+        "it waits to write");
+  now += rf::kDrainMs - 1;
+  held.Pump(&out);
+  Check(held.streams() == 1 && stuck.remotes[1].from_remote.empty() && out.empty(),
+        "what the remote sends is read and dropped");
+  now += 1;
+  held.Pump(&out);
+  Check(held.streams() == 0 && stuck.remotes[1].closed && !stuck.remotes[1].shut && out.empty(),
+        "closed at kDrainMs");
+  // The connection ends (Detach): a stream not closed writes what it holds too,
+  // one that holds nothing closes at once, and a listener stops.
+  FakeSockets two;
+  two.listening = true;
+  two.pending = {{0xC1, Remote{}}, {0xC2, Remote{}}};
+  two.pending[0].second.capacity = 10;
+  rf::HostRelay listener(two, true, [&now] { return now; });
+  out.clear();
+  listener.Pump(&out);
+  Check(listener.streams() == 2, "two accepted");
+  Check(Feed(listener, {Frame(rf::kData, 1, data)}), "bytes for the first");
+  listener.Detach();
+  Check(!listener.listening() && two.stopped, "the listener stopped");
+  Check(two.remotes[2].closed && two.remotes[2].shut_before_close, "the idle one closed at once");
+  out.clear();
+  for (int i = 0; i < 20 && listener.streams() != 0; ++i) {
+    listener.Pump(&out);
+    two.Drain(1);
+  }
+  Check(out.empty() && two.remotes[1].received == data && two.remotes[1].shut_before_close,
+        "the first wrote everything, then closed");
+  // A send error ends a draining stream at once.
+  FakeSockets failing;
+  failing.remotes[1].capacity = 0;
+  rf::HostRelay broken(failing, false, [&now] { return now; });
+  Check(Feed(broken, {Frame(rf::kData, 1, data), Frame(rf::kClose, 1)}), "held bytes");
+  failing.remotes[1].error = rf::kConnReset;
+  out.clear();
+  broken.Pump(&out);
+  Check(broken.streams() == 0 && failing.remotes[1].closed && out.empty(), "a failed socket closes");
+}
+
+// Through the whole relay: the app writes and closes at once (an SPP printer's
+// job), or the connection breaks while the host still holds its bytes.
+void ClientWriteThenClose() {
+  {
+    FakeSockets sockets;
+    sockets.remotes[1].capacity = 1000;
+    Harness h(false, sockets);
+    auto& c = h.client();
+    std::atomic<bool> done{false};
+    std::thread remote([&] {
+      while (!done.load()) {
+        sockets.Drain(1);
+        Pause(1);
+      }
+    });
+    const auto job = Pattern(200 * 1024, 11);
+    Check(c.Write(1, job.data(), static_cast<int>(job.size())) == static_cast<int>(job.size()),
+          "the job is written");
+    c.Close(1);
+    Check(c.Idle(), "the app holds nothing");
+    Check(Eventually([&] { return sockets.With([](FakeSockets& s) { return s.remotes[1].closed; }); }),
+          "the host closed its socket");
+    done.store(true);
+    remote.join();
+    sockets.Drain(1);
+    Check(sockets.With([&](FakeSockets& s) {
+            const Remote& r = s.remotes[1];
+            return r.received == job && r.shut_before_close && r.written_at_close == job.size();
+          }),
+          "the whole job reached the remote before the socket closed");
+    Check(!h.host_failed(), "the host took every frame");
+  }
+  {
+    FakeSockets sockets;
+    sockets.remotes[1].capacity = 0;
+    Harness h(false, sockets);
+    auto& c = h.client();
+    const auto job = Pattern(rf::kWindow - 100, 12);
+    Check(c.Write(1, job.data(), static_cast<int>(job.size())) == static_cast<int>(job.size()),
+          "bytes within the window are written at once");
+    c.Close(1);
+    h.Cut();  // as RfcommConnection closes its pipe right after the last close
+    Check(Eventually([&] { return h.OnHost([](rf::HostRelay& r) { return r.draining(); }) == 1; }),
+          "the closed stream drains after the connection ended");
+    sockets.With([](FakeSockets& s) {
+      s.remotes[1].capacity = 1 << 20;
+      return 0;
+    });
+    Check(Eventually([&] { return h.host_done(); }), "the host ends once it is written");
+    sockets.Drain(1);
+    Check(sockets.With([&](FakeSockets& s) {
+            const Remote& r = s.remotes[1];
+            return r.received == job && r.closed && r.shut_before_close;
+          }),
+          "every byte reached the remote");
+  }
+  {
+    // The system server dies with bytes on their way and the stream open.
+    FakeSockets sockets;
+    sockets.remotes[1].capacity = 0;
+    Harness h(false, sockets);
+    auto& c = h.client();
+    const auto job = Pattern(5000, 13);
+    Check(c.Write(1, job.data(), static_cast<int>(job.size())) == 5000, "written");
+    h.Cut();
+    Check(Eventually([&] { return h.OnHost([](rf::HostRelay& r) { return r.draining(); }) == 1; }),
+          "the open stream drains once the connection ended");
+    sockets.With([](FakeSockets& s) {
+      s.remotes[1].capacity = 1 << 20;
+      return 0;
+    });
+    Check(Eventually([&] { return h.host_done(); }), "the host ends");
+    sockets.Drain(1);
+    Check(sockets.With([&](FakeSockets& s) { return s.remotes[1].received == job && s.remotes[1].closed; }),
+          "its bytes reached the remote first");
+  }
 }
 
 // --- a listener ---------------------------------------------------------------------------
@@ -733,6 +997,9 @@ int main() {
   ClientWindows();
   ClientClose();
   ClientBroken();
+  HostWriteThenClose();
+  ClientWriteThenClose();
+  ClientUntakenLimit();
   Listener();
   ListenerBlockedAccept();
   ListenerLimit();

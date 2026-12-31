@@ -2026,7 +2026,7 @@ thread_local RfcommFailure t_rfcomm_failure;
 
 // Records a failed Winsock step and answers its HRESULT.
 HRESULT RfcommFailed(radio_broker::RfcommStep step, int error) {
-  t_rfcomm_failure = RfcommFailure{step, error, false};
+  t_rfcomm_failure = RfcommFailure{step, error, false, false};
   return HRESULT_FROM_WIN32(error);
 }
 
@@ -2095,14 +2095,14 @@ bool SetRfcommService(const std::wstring& name, GUID* uuid, SOCKADDR_BTH* local,
 HRESULT OpenRfcommSocket(bool secure, SOCKET* out) {
   *out = INVALID_SOCKET;
   if (!StartWinsock()) {
-    t_rfcomm_failure = RfcommFailure{radio_broker::kStepStartup, 0, false};
+    t_rfcomm_failure = RfcommFailure{radio_broker::kStepStartup, 0, false, false};
     return E_NOTIMPL;
   }
   SOCKET s = Ws().socket(AF_BTH, SOCK_STREAM, BTHPROTO_RFCOMM);
   if (s == INVALID_SOCKET) return RfcommFailed(radio_broker::kStepSocket, WSAGetLastError());
   HRESULT hr = SetRfcommSecurity(s, secure);
   if (FAILED(hr)) {
-    t_rfcomm_failure = RfcommFailure{radio_broker::kStepSecurity, HRESULT_CODE(hr), false};
+    t_rfcomm_failure = RfcommFailure{radio_broker::kStepSecurity, HRESULT_CODE(hr), false, false};
     closesocket(s);
     return hr;
   }
@@ -2302,6 +2302,7 @@ class RelaySockets final : public radio_broker::rfcomm::HostSockets {
       *error = WSAENOTSOCK;
       return -1;
     }
+    if (GetTickCount64() < retry_at_) return 0;
     SOCKADDR_BTH peer = {};
     int size = sizeof(peer);
     SOCKET c = Ws().accept(listener_, reinterpret_cast<SOCKADDR*>(&peer), &size);
@@ -2309,9 +2310,20 @@ class RelaySockets final : public radio_broker::rfcomm::HostSockets {
       const int e = WSAGetLastError();
       // A connection the remote reset before it was accepted is no failure of the listener.
       if (e == WSAEWOULDBLOCK || e == WSAECONNRESET) return 0;
-      *error = e;
-      return -1;
+      // The listener itself is gone: the radio, or a socket that no longer listens.
+      if (e == WSAENETDOWN || e == WSAENOTSOCK || e == WSAEINVAL || e == WSAEFAULT ||
+          e == WSAEOPNOTSUPP || e == WSANOTINITIALISED) {
+        *error = e;
+        return -1;
+      }
+      // Else only that connection failed, as one accept() of the Winsock backend's
+      // would: the listener goes on, and tries again after a pause (50 ms, doubling
+      // up to 1 s while it recurs) so that an error that repeats does not spin.
+      retry_pause_ = retry_pause_ == 0 ? 50 : (std::min<ULONGLONG>)(retry_pause_ * 2, 1000);
+      retry_at_ = GetTickCount64() + retry_pause_;
+      return 0;
     }
+    retry_pause_ = 0;
     u_long nonBlocking = 1;
     if (ioctlsocket(c, FIONBIO, &nonBlocking) != 0) {
       closesocket(c);
@@ -2334,6 +2346,11 @@ class RelaySockets final : public radio_broker::rfcomm::HostSockets {
     if (it == streams_.end()) return -WSAENOTSOCK;
     const int n = Ws().send(it->second, reinterpret_cast<const char*>(buffer), length, 0);
     return n == SOCKET_ERROR ? -WSAGetLastError() : n;
+  }
+
+  void Shutdown(uint32_t stream) override {
+    auto it = streams_.find(stream);
+    if (it != streams_.end()) Ws().shutdown(it->second, SD_SEND);
   }
 
   void Close(uint32_t stream) override {
@@ -2359,7 +2376,7 @@ class RelaySockets final : public radio_broker::rfcomm::HostSockets {
     FD_ZERO(&failed);
     int count = 0;
     // At most a listener and kMaxStreams streams in each set (FD_SETSIZE is 64).
-    if (accept && listener_ != INVALID_SOCKET) {
+    if (accept && listener_ != INVALID_SOCKET && GetTickCount64() >= retry_at_) {
       FD_SET(listener_, &readable);
       ++count;
     }
@@ -2392,6 +2409,8 @@ class RelaySockets final : public radio_broker::rfcomm::HostSockets {
   GUID uuid_{};
   SOCKADDR_BTH local_ = {};
   bool registered_ = false;
+  ULONGLONG retry_at_ = 0;     // after an accept that failed: no accept before then
+  ULONGLONG retry_pause_ = 0;  // the last pause (0: the last accept did not fail)
   std::map<uint32_t, SOCKET> streams_;
 };
 
@@ -3075,7 +3094,7 @@ std::unique_ptr<radio_broker::rfcomm::HostSockets> ConnectLocalRfcomm(
     for (;;) {
       if (!keep_going()) {
         closesocket(s);
-        t_rfcomm_failure = RfcommFailure{radio_broker::kStepConnect, 0, false};
+        t_rfcomm_failure = RfcommFailure{radio_broker::kStepConnect, 0, false, false};
         return failed(E_ABORT);
       }
       fd_set writable, errors;
@@ -3106,16 +3125,15 @@ std::unique_ptr<radio_broker::rfcomm::HostSockets> ConnectLocalRfcomm(
       return failed(hr);
     }
   }
+  // The channel the connection took; as the Winsock backend's own sockets, a
+  // connection whose channel Windows does not tell stays connected, with the
+  // channel asked for (0 for one by UUID).
   SOCKADDR_BTH peer = {};
   int size = sizeof(peer);
   int channel = request.channel;
-  if (Ws().getpeername(s, reinterpret_cast<SOCKADDR*>(&peer), &size) == 0) {
+  if (Ws().getpeername(s, reinterpret_cast<SOCKADDR*>(&peer), &size) == 0 && peer.port >= 1 &&
+      peer.port <= radio_broker::kMaxRfcommChannel) {
     channel = static_cast<int>(peer.port);
-  }
-  if (channel < 1 || channel > static_cast<int>(radio_broker::kMaxRfcommChannel)) {
-    hr = RfcommFailed(radio_broker::kStepConnect, WSAEINVAL);
-    closesocket(s);
-    return failed(hr);
   }
   answer->hr = 0;
   answer->step = radio_broker::kStepNone;

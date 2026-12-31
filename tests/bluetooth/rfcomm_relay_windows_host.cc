@@ -8,6 +8,10 @@
 //   connect 0xB0: kDownload bytes of a pattern, then the end of the stream
 //   connect 0xEE: refused at connect, WSAEHOSTUNREACH
 //   connect 0xC0: waits until the system server gives up, then E_ABORT
+//   connect 0xD0 / 0xD1: a printer that takes its bytes slowly; the host's exit code tells
+//                        whether it got kJob (0xD0) or 100 (0xD1) bytes of the pattern, all of
+//                        them before its socket was shut down and closed (kSinkOk), or not
+//                        (kSinkShort)
 //   listen "relay test": channel 7, two connections (0xA1, 0xA2) that greet ("hello N") and echo
 #include "../../compat/devices/brokered_bluetooth_radio.h"
 
@@ -21,6 +25,9 @@ namespace rb = radio_broker;
 namespace rf = radio_broker::rfcomm;
 
 constexpr size_t kDownload = 300 * 1024;
+constexpr size_t kJob = 200 * 1024;
+constexpr int kSinkOk = 0x5A, kSinkShort = 0x5F;
+int g_exit = 0;
 constexpr int kHostUnreachable = 10065;  // WSAEHOSTUNREACH
 constexpr rb::Uuid kSpp = {0x00, 0x00, 0x11, 0x01, 0x00, 0x00, 0x10, 0x00,
                            0x80, 0x00, 0x00, 0x80, 0x5F, 0x9B, 0x34, 0xFB};
@@ -50,6 +57,10 @@ struct Scripted {
   std::vector<uint8_t> pending;  // to the host
   bool echo = false;
   bool eof = false;  // after pending
+  size_t sink = 0;   // a printer: the bytes it expects
+  std::vector<uint8_t> got;
+  bool shut = false;
+  unsigned calls = 0;
 };
 
 class ScriptedSockets final : public rf::HostSockets {
@@ -80,6 +91,13 @@ class ScriptedSockets final : public rf::HostSockets {
     auto it = streams.find(stream);
     if (it == streams.end()) return -10038;
     Scripted& s = it->second;
+    if (s.sink != 0) {
+      // Slow: every other call finds no room, the others take at most 2000 bytes.
+      if (s.shut || ++s.calls % 2 == 0) return s.shut ? -10058 : -rf::kWouldBlock;  // WSAESHUTDOWN
+      const int n = length < 2000 ? length : 2000;
+      s.got.insert(s.got.end(), buffer, buffer + n);
+      return n;
+    }
     if (!s.echo) return length;
     // A small socket buffer: partial writes, and no room while the echo waits.
     if (s.pending.size() >= 32 * 1024) return -rf::kWouldBlock;
@@ -87,7 +105,21 @@ class ScriptedSockets final : public rf::HostSockets {
     s.pending.insert(s.pending.end(), buffer, buffer + n);
     return n;
   }
-  void Close(uint32_t stream) override { streams.erase(stream); }
+  void Shutdown(uint32_t stream) override {
+    auto it = streams.find(stream);
+    if (it != streams.end()) it->second.shut = true;
+  }
+  void Close(uint32_t stream) override {
+    auto it = streams.find(stream);
+    if (it == streams.end()) return;
+    const Scripted& s = it->second;
+    if (s.sink != 0) {
+      bool same = s.shut && s.got.size() == s.sink;
+      for (size_t i = 0; same && i < s.got.size(); ++i) same = s.got[i] == PatternByte(i);
+      g_exit = same ? kSinkOk : kSinkShort;
+    }
+    streams.erase(it);
+  }
   void StopListening() override { listening = false; }
   void Wait(bool, const std::vector<uint32_t>&, const std::vector<uint32_t>&, int timeout_ms) override {
     Sleep(static_cast<DWORD>(timeout_ms));
@@ -117,6 +149,10 @@ std::unique_ptr<rf::HostSockets> ConnectLocalRfcomm(const rb::RfcommConnect& req
       remote.pending.resize(kDownload);
       for (size_t i = 0; i < kDownload; ++i) remote.pending[i] = PatternByte(i);
       remote.eof = true;
+      break;
+    case 0xD0:
+    case 0xD1:
+      remote.sink = request.address == 0xD0 ? kJob : 100;
       break;
     case 0xEE:
       return fail(HRESULT_FROM_WIN32(kHostUnreachable), rb::kStepConnect);
@@ -158,5 +194,5 @@ int wmain() {
   HANDLE data = GetStdHandle(STD_INPUT_HANDLE);
   if (GetFileType(data) != FILE_TYPE_PIPE) return ERROR_INVALID_HANDLE;
   gesher::devices::bluetooth::radio_broker::ServeBrokeredBluetoothRadio(data, [] { return true; });
-  return 0;
+  return gesher::devices::bluetooth::g_exit;
 }

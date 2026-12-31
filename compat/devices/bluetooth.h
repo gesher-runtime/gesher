@@ -241,10 +241,12 @@ RadioSwitchReport LastRadioSwitch();  // bluetooth_win.cc
 // RfcommStep: the Winsock call, or the media host that could not be asked) and
 // its error (Winsock's, or for the media host its HRESULT), and whether the
 // installed device's desktop-user media host made the call. Step 0: no failure.
+// `hresult`: the error is an HRESULT that is no Winsock error (E_ABORT...).
 struct RfcommFailure {
   int step = 0;
   long error = 0;
   bool host = false;
+  bool hresult = false;
 };
 RfcommFailure LastRfcommFailure();                    // bluetooth_win.cc
 void SetRfcommFailure(const RfcommFailure& failure);  // bluetooth_win.cc

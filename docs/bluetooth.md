@@ -111,28 +111,51 @@ Design: [0085](decisions/0085-bluetooth-host-radio.md). Tests:
   window: neither side sends a stream's bytes past what the other has credited back, so
   neither holds more than 64 KiB of it, a slow remote blocks the app's write as a full
   socket would, and a stream the app does not read stops only its own socket's reads. A
-  listener's connection relays at most 32 open streams (the broker's per-process socket
-  limit); past it the host leaves the next connections in Windows' backlog until one
-  ends. The host reads the system server's frames even while its own wait for room, so
-  neither side's writes can wait on the other's. Both ends check every frame (types,
-  sizes, streams announced in order, windows, nothing after a stream's end) and end the
-  connection on any break; frames for a stream already finished on the receiving side
-  are dropped. Reads, writes, `Available`, accepts and their time-outs, and closes behave
-  as the Winsock backend's: a read gives what arrived, then 0 at the end of the stream or
-  Winsock's error (WSAECONNABORTED once the connection itself broke); a write after the
-  remote's end fails (WSAECONNRESET); `Close()` ends a blocked read (0), write
-  (WSAENOTCONN), accept or connect (E_ABORT), and closing a listener closes the
-  connections it accepted that the app did not take, while those it took go on. The host
-  ends when the system server closes the connection or dies, or when the system server
-  takes nothing for 10 s; a connect gives up after 60 s. The system server holds at most
-  32 such connections at once (then `HRESULT_FROM_WIN32(ERROR_TOO_MANY_OPEN_FILES)`).
+  listener's host holds at most 32 open sockets (the broker's per-process socket limit,
+  counting those still writing a closed stream's last bytes) and does not call `accept`
+  past it, so further connections stay in Windows' listen queue (and Windows refuses
+  those past its backlog) until one ends. The system server holds at most 32 accepted
+  connections the app has not taken yet (ended ones too, each with at most 64 KiB): it
+  closes one more at once, so its remote sees the connection close. When the app closes a
+  stream, the host sends nothing more of it and discards what its socket still reads, but
+  writes the app's bytes it still holds (a write returns once its bytes are on their way,
+  so a write then close, as a printer's job, leaves up to 64 KiB there), then shuts the
+  socket's sending side down and closes it; once the connection itself ends, every
+  stream does the same. A socket that has not taken its bytes within 10 s is closed as it
+  is. A listener's `accept` that fails for one connection does not end the listener: the
+  host tries again after a pause (50 ms, doubling up to 1 s while it recurs); only an
+  error of the listener itself (WSAENETDOWN, WSAENOTSOCK, WSAEINVAL, WSAEFAULT,
+  WSAEOPNOTSUPP) ends it. A connect whose channel Windows does not tell (`getpeername`
+  failed) stays connected with the channel asked for, 0 for one by UUID, as the Winsock
+  backend's own sockets. The host reads the system server's frames even while its own
+  wait for room, so neither side's writes can wait on the other's. Both ends check every
+  frame (types, sizes, streams announced in order, windows, nothing after a stream's
+  end) and end the connection on any break; frames for a stream already finished on the
+  receiving side are dropped. Reads, writes, `Available`, accepts and their time-outs,
+  and closes behave as the Winsock backend's: a read gives what arrived, then 0 at the
+  end of the stream or Winsock's error (WSAECONNABORTED once the connection itself
+  broke); a write after the remote's end fails (WSAECONNRESET); `Close()` ends a blocked
+  read (0), write (WSAENOTCONN), accept or connect (E_ABORT), and closing a listener
+  closes the connections it accepted that the app did not take, while those it took go
+  on. The host ends when the system server closes the connection or dies, or when the system server
+  takes nothing for 10 s, once its streams have written what they hold (at most 10 s
+  more); a connect gives up after 60 s. The system server holds at most 32 such
+  connections at once, for all apps together (then
+  `HRESULT_FROM_WIN32(ERROR_TOO_MANY_OPEN_FILES)`). Costs: each connection is a
+  `gesher-media-host.exe` process of its own (one of the 128 media-host processes the
+  runtime session runs at once, so RFCOMM may take up to 32 of them, and a closed
+  connection's host stays up to 10 s more while it writes its last bytes), with one
+  thread there and a reader thread in the system server; both sides poll their pipe,
+  backing off to 16 ms when idle, so a byte that arrives after a quiet spell may wait up
+  to about 32 ms for the round trip.
   `BluetoothBroker` keeps every Android check (BLUETOOTH_CONNECT, its handle limits) and
   the app-facing API is unchanged; portable runs, the developer device and the test
   radio keep their own Winsock sockets. The log names the step that failed:
   `bluetooth: RFCOMM listen (uuid ..., secure): HRESULT 0x8007271D, ch 0; bind failed:
-  10013` (with ` (in the media host)` when the host made the call, or `media host not
-  reached: HRESULT ...` when it could not be asked), and the same tail after an open's or
-  a connect's line.
+  10013` (with ` (in the media host)` when the host made the call, `HRESULT 0x...` in
+  place of Winsock's number when the host's failure is no Winsock error, such as E_ABORT,
+  or `media host not reached: HRESULT ...` when it could not be asked), and the same tail
+  after an open's or a connect's line.
 - **Apps on the installed device**: an isolated app's AppContainer has no `bluetooth`
   capability at all, so apps do not ask Windows for the radio either. An app run
   unisolated (`GESHER_ISOLATION_APPROVED`) runs as the desktop user without an
@@ -454,13 +477,18 @@ application class.
   answer encodings and their refusals, and `tests/bluetooth/rfcomm_relay_test.cc` joins
   the relay's two halves (the host's over fake sockets, the system server's with its
   blocking calls) in memory: 1 MiB each way, each direction's window, the end of a stream
-  and its errors, Close and StopListening ending blocked calls, a listener's accepts,
-  limit and failure, a broken connection, and each side's refusal of frames that break
+  and its errors, Close and StopListening ending blocked calls, a write then close (also
+  their two frames in one read, and the connection ending right after) reaching the
+  remote before the socket is shut down and closed, the 10 s bound, a listener's
+  accepts, both limits (open sockets in the host, connections not taken in the system
+  server) and failure, a broken connection, and each side's refusal of frames that break
   the protocol (also under ThreadSanitizer by hand).
   `tests/bluetooth/rfcomm_relay_windows_test.cc` runs the system server's client code
   (its sockets, listener and reader threads) against the production host loop over
   scripted sockets (`rfcomm_relay_windows_host.cc`), a host process per connection over
-  real Windows pipes, without a radio; `radio_broker_windows_test.cc` also makes a real
+  real Windows pipes, without a radio, including a 200 KiB printer job and a 100-byte one
+  written and closed at once through a slow socket, which the host must deliver whole
+  before it shuts the socket down; `radio_broker_windows_test.cc` also makes a real
   listener in the production host, closes it and listens again on its UUID, and checks
   that an invalid connect is refused. Both targets are EXCLUDE_FROM_ALL and run by hand
   (they ran under Wine, where Winsock has no AF_BTH: the listen answers its `socket`

@@ -404,6 +404,10 @@ std::string RfcommFailureText(HRESULT hr) {
   if (failure.step == rb::kStepHost) {
     snprintf(text, sizeof(text), "; media host not reached: HRESULT 0x%08lX",
              static_cast<unsigned long>(failure.error));
+  } else if (failure.hresult) {
+    snprintf(text, sizeof(text), "; %s failed: HRESULT 0x%08lX%s",
+             rb::RfcommStepName(static_cast<uint8_t>(failure.step)),
+             static_cast<unsigned long>(failure.error), failure.host ? " (in the media host)" : "");
   } else {
     snprintf(text, sizeof(text), "; %s failed: %ld%s",
              rb::RfcommStepName(static_cast<uint8_t>(failure.step)), failure.error,

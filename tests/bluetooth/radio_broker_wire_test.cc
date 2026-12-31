@@ -655,11 +655,19 @@ int main() {
     Check(rb::EncodeRfcommAnswer(a, &bytes) && rb::DecodeRfcommAnswer(bytes, &b) &&
               b.hr == a.hr && b.step == rb::kStepBind && b.channel == 0,
           "a failure with its step");
+    a.hr = 0;
+    a.step = rb::kStepNone;
+    a.channel = 0;
+    Check(rb::EncodeRfcommAnswer(a, &bytes) && rb::DecodeRfcommAnswer(bytes, &b) && b.hr == 0 &&
+              b.channel == 0,
+          "S_OK without a channel: a connection whose channel Windows did not tell");
+    a.hr = static_cast<int32_t>(0x8007271Du);
+    a.step = rb::kStepBind;
     const struct {
       int32_t hr;
       uint8_t step, channel;
     } invalid[] = {
-        {0, 0, 0}, {0, 0, 31}, {0, rb::kStepBind, 5}, {a.hr, rb::kStepNone, 0},
+        {0, 0, 31}, {0, rb::kStepBind, 5}, {a.hr, rb::kStepNone, 0},
         {a.hr, rb::kStepBind, 1}, {a.hr, rb::kStepHost, 0}, {1, 0, 5}, {1, rb::kStepBind, 0},
     };
     for (const auto& v : invalid) {
