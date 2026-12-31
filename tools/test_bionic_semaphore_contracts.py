@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """Test actual semaphore/sysconf/deadline code with Linux futexes and controlled clocks.
 
-Production code and public registrations are copied verbatim. This envelope
-does not exercise Windows WaitOnAddress, signal delivery or cross-process
-semaphores. The shared public fixture also runs in the native ELF suites.
+Production code and public registrations are copied verbatim. A directed
+signal is a real host signal that ends the real futex wait with EINTR; the
+guest handlers the shim's delivery reports are the test's choice. This
+envelope does not exercise Windows WaitOnAddress, the Windows signal wake or
+cross-process semaphores. The shared public fixture also runs in the native
+ELF suites.
 """
 import argparse
 import hashlib
@@ -74,7 +77,7 @@ def main() -> int:
         if args.sanitize:
             env["UBSAN_OPTIONS"] = "halt_on_error=1:" + env.get("UBSAN_OPTIONS", "")
         failed = []
-        for case in ("limits", "waits", "deadlines"):
+        for case in ("limits", "waits", "deadlines", "signals"):
             result = subprocess.run([str(executable), case], env=env, cwd=folder, text=True,
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
             print(result.stdout, end="", flush=True)

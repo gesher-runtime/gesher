@@ -158,6 +158,20 @@ int BIONIC_SYSV SemTrywait(void* s) {
   return -1;
 }
 
+// Whether a semaphore wait that a signal handler interrupted goes on, as
+// bionic's does over a Linux futex: a timed wait fails with EINTR after any
+// handler (the kernel ends a timed futex wait with EINTR then); an untimed
+// one only after a handler without SA_RESTART (the kernel restarts it under
+// SA_RESTART), and only in a program that targets API 24 or later (bionic's
+// sem_wait kept waiting before). A wait no handler interrupted goes on.
+bool SemaphoreWaitGoesOn(int handlers, bool timed) {
+  if (handlers == kNoHandler) return true;
+  if (timed) return false;
+  if (handlers == kHandlersRestart) return true;
+  const auto target_sdk = Shim<int (BIONIC_SYSV*)()>("android_get_application_target_sdk_version");
+  return target_sdk != nullptr && target_sdk() < 24;
+}
+
 int WaitSharedSemaphore(void* s, const LinuxTimespec* abs, int clock) {
   timespec deadline{};
   if (abs != nullptr) {
@@ -177,13 +191,7 @@ int WaitSharedSemaphore(void* s, const LinuxTimespec* abs, int clock) {
   if (interrupt != nullptr) {
     DetachSignalInterrupt();
     const int handlers = DeliverAfterInterrupt();
-    if (error == kEINTR) {
-      if (handlers == kNoHandler) return 0;
-      if (abs == nullptr) {
-        const auto target_sdk = Shim<int (BIONIC_SYSV*)()>("android_get_application_target_sdk_version");
-        if (handlers == kHandlersRestart || (target_sdk != nullptr && target_sdk() < 24)) return 0;
-      }
-    }
+    if (error == kEINTR && SemaphoreWaitGoesOn(handlers, abs != nullptr)) return 0;
   }
   return error == kEAGAIN ? 0 : error;
 }
@@ -207,8 +215,22 @@ int SemWaitUntil(void* s, const LinuxTimespec* abs, int clock) {
         if (left < 0) return errno = kETIMEDOUT, -1;
         ms = static_cast<DWORD>(left);
       }
+      // A signal another thread directs at this one (pthread_kill, tgkill)
+      // interrupts the wait as it interrupts a futex wait on Linux: its handler
+      // runs here, then the wait goes on or fails with EINTR as the shared
+      // wait's does. A collector that stops the world with signals needs that
+      // of every thread blocked on a semaphore.
       uint32_t zero = 0;
-      WaitOnAddress(Word(s), &zero, 4, ms);
+      int handlers = kNoHandler;
+      InterruptibleAddressWait(Word(s), &zero, 4, ms, &handlers);
+      if (!SemaphoreWaitGoesOn(handlers, abs != nullptr)) {
+        // A post wakes one private waiter. If that wake landed here, or a
+        // count is otherwise left with this wait about to fail, pass the wake
+        // on so another waiter is not left asleep beside the count; an
+        // interrupted wait still takes no count.
+        if (Word(s)->load() & kSemCountMask) WakeByAddressSingle(Word(s));
+        return errno = kEINTR, -1;
+      }
     }
   }
 }

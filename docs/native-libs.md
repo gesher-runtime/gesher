@@ -1014,12 +1014,18 @@ see "After that" for what is left._
   code). A thread-directed signal the target does not block also interrupts
   its futex wait (`syscall(SYS_futex, FUTEX_WAIT*)`: the handler runs, then an
   untimed wait restarts under `SA_RESTART`; a timed one, or one whose handler
-  lacks `SA_RESTART`, returns `EINTR`, as Linux's restart rules give) and the
-  shim's pthread waits (a spurious wake after the handler), through
-  `gesher/futex_interrupt.h`. x86-64
-  code cannot be interrupted, and other blocking calls take the signal only at
-  a delivery point. Not done: **synchronous signals from faults** (`SIGSEGV`,
-  `SIGBUS`, `SIGFPE`, `SIGILL`, `SIGTRAP`) do not reach the `.so`'s handlers
+  lacks `SA_RESTART`, returns `EINTR`, as Linux's restart rules give), the
+  shim's pthread waits (a spurious wake after the handler) and its semaphore
+  waits, process-private and shared alike, through
+  `gesher/futex_interrupt.h`. A semaphore wait fails with `EINTR` as bionic's
+  does: `sem_timedwait`, `sem_timedwait_monotonic_np` and `sem_clockwait`
+  after any handler; `sem_wait` after a handler without `SA_RESTART`, in a
+  program that targets API 24 or later (earlier ones keep waiting, as every
+  wait does when no handler ran); an interrupted wait takes no count, and
+  passes on a post's wake it was given, so another waiter takes the count.
+  x86-64 code cannot be interrupted, and other blocking calls take the signal
+  only at a delivery point. Not done: **synchronous signals from faults**
+  (`SIGSEGV`, `SIGBUS`, `SIGFPE`, `SIGILL`, `SIGTRAP`) do not reach the `.so`'s handlers
   (a crash reporter's): Windows exceptions in loaded code go to ART's fault
   handling and the loader's diagnostics; the handler gets no machine context
   (`ucontext` is zeroed); `alarm`/`setitimer` timers; `kill` of other
@@ -1028,7 +1034,11 @@ see "After that" for what is left._
   `MINSIGSTKSZ`/`ENOMEM`), and an `SA_ONSTACK` handler runs on the supplied
   stack: an x86-64 handler on a switched stack, a translated ARM64 handler
   with its guest stack pointer there (`gesher/signal_stack.h`). A `SIG_DFL` that would
-  terminate does (`abort()` for the core-dumping signals).
+  terminate does (`abort()` for the core-dumping signals), and first prints
+  the guest state of the thread that took it (registers and an approximate
+  backtrace, when guest code is under way there) for every such signal, so a
+  program that ends itself (`kill(getpid(), SIGKILL)`) names the code that
+  did it.
 - **libandroid stand-ins**: sensors (none), tracing (off), performance hints
   (unsupported; `APerformanceHint_getManager` returns `nullptr`, sessions
   fail cleanly), OBB mounting (unsupported; scanning works),

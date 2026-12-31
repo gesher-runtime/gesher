@@ -468,7 +468,12 @@ the design are [ADR 0047](decisions/0047-arm64-translation.md).
   mapping calls that updated the code record, invalidations the thread
   broadcast and those that reached its Jits (with their pages), and whole
   code caches Gesher dropped (`JitCode::Clear`; dynarmic emptying a full
-  cache by itself is not counted). `GESHER_ARM64_PROFILE_PC=1` also turns off
+  cache by itself is not counted). Then each guest thread that made no guest
+  -> host call and entered no `Run()` all period while inside a host function:
+  that function (by libc name when it is one of the usual blocking calls,
+  such as `sem_wait`, `pthread_cond_wait`, `poll` or `read`) and the guest
+  code that called it, so a program that stops making progress shows where
+  each thread waits. `GESHER_ARM64_PROFILE_PC=1` also turns off
   block linking so the sampled PC is the current block's, not the last
   dispatched one (slower).
 

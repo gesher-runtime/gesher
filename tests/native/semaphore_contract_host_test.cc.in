@@ -12,7 +12,9 @@
 #include <cstring>
 #include <dlfcn.h>
 #include <linux/futex.h>
+#include <pthread.h>
 #include <semaphore.h>
+#include <signal.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -39,6 +41,39 @@ static void WakeByAddressSingle(void* address) {
 }
 
 namespace gesher::bionic {
+// Directed signals at the platform boundary. A real host signal, whose
+// handler has no SA_RESTART, ends the real futex wait it lands in with EINTR;
+// the shim's delivery then reports the guest handlers the test chose
+// (kNoHandler, kHandlersRestart, kHandlersWithoutRestart). How Windows wakes
+// the wait and runs the guest handler is not exercised here.
+static thread_local volatile sig_atomic_t host_signal_seen;
+static std::atomic<int> guest_handlers{kNoHandler};
+static std::atomic<int> interruptions{0};
+static bool shared_waits_attach;
+static thread_local bool attached;
+alignas(16) static unsigned char interrupt_cell[64];
+static int DeliverHostSignal() {
+  if (!host_signal_seen) return kNoHandler;
+  host_signal_seen = 0;
+  interruptions.fetch_add(1);
+  return guest_handlers.load();
+}
+// When armed, the next wait a wake ends (not a host signal) reports a handler
+// without SA_RESTART, as when a signal becomes deliverable on a thread that a
+// post has just woken.
+static std::atomic<bool> interrupt_next_wake{false};
+static std::atomic<int> address_waits{0};
+bool InterruptibleAddressWait(volatile void* address, const void* compare, size_t size,
+                              unsigned long milliseconds, int* handlers) {
+  address_waits.fetch_add(1);
+  bool woke = WaitOnAddress(const_cast<void*>(address), const_cast<void*>(compare), size,
+                            static_cast<DWORD>(milliseconds));
+  int ran = DeliverHostSignal();
+  if (ran == kNoHandler && woke && interrupt_next_wake.exchange(false))
+    ran = kHandlersWithoutRestart;
+  if (handlers != nullptr) *handlers = ran;
+  return woke || ran != kNoHandler;
+}
 static bool fixed_clock;
 static LinuxTimespec realtime;
 static int64_t monotonic_ns;
@@ -54,13 +89,29 @@ int64_t MonotonicNanos() {
       std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 void DeliverPendingSignals() {}
-::gesher_futex_interrupt* AttachSignalInterrupt() { return nullptr; }
-void DetachSignalInterrupt() { std::abort(); }
-int DeliverAfterInterrupt() { std::abort(); }
+::gesher_futex_interrupt* AttachSignalInterrupt() {
+  if (!shared_waits_attach) return nullptr;
+  if (attached) std::abort();
+  attached = true;
+  return reinterpret_cast<::gesher_futex_interrupt*>(interrupt_cell);
+}
+void DetachSignalInterrupt() {
+  if (!attached) std::abort();
+  attached = false;
+}
+int DeliverAfterInterrupt() {
+  if (attached) std::abort();
+  return DeliverHostSignal();
+}
 
 namespace {
+static int target_sdk = 34;
+static int BIONIC_SYSV TargetSdk() { return target_sdk; }
 template <class Fn>
-Fn Shim(const char*) { std::abort(); }
+Fn Shim(const char* name) {
+  if (std::strcmp(name, "android_get_application_target_sdk_version") != 0) std::abort();
+  return reinterpret_cast<Fn>(&TargetSdk);
+}
 
 int64_t NowRealtimeNs() {
   auto now = RealtimeNow();
@@ -133,6 +184,202 @@ static void test_deadlines() {
   }
   fixed_clock = false;
 }
+// A guest signal directed at a thread blocked in a semaphore wait, private
+// and shared alike, follows bionic over Linux: a timed wait returns EINTR
+// after any handler; sem_wait does after a handler without SA_RESTART when the
+// program targets API 24 or later, and otherwise keeps waiting, as it does
+// when no handler ran. The count is never taken by an interrupted wait.
+static void host_signal_handler(int) { gesher::bionic::host_signal_seen = 1; }
+enum WaitKind { kUntimed, kRealtime, kMonotonic, kClockMonotonic };
+struct SignalWait {
+  sem_t* semaphore;
+  WaitKind kind;
+  std::atomic<int> done{0};
+  int result = 0, error = 0;
+};
+static void* signal_waiter(void* context) {
+  auto* work = static_cast<SignalWait*>(context);
+  timespec deadline;
+  clock_gettime(work->kind == kRealtime ? CLOCK_REALTIME : CLOCK_MONOTONIC, &deadline);
+  deadline.tv_sec += 30;
+  errno = 0;
+  using Timed = int (*)(sem_t*, const timespec*);
+  using Clock = int (*)(sem_t*, clockid_t, const timespec*);
+  switch (work->kind) {
+    case kUntimed:
+      work->result = reinterpret_cast<int (*)(sem_t*)>(semaphore_symbol(nullptr, "sem_wait"))(
+          work->semaphore);
+      break;
+    case kRealtime:
+      work->result = reinterpret_cast<Timed>(semaphore_symbol(nullptr, "sem_timedwait"))(
+          work->semaphore, &deadline);
+      break;
+    case kMonotonic:
+      work->result = reinterpret_cast<Timed>(
+          semaphore_symbol(nullptr, "sem_timedwait_monotonic_np"))(work->semaphore, &deadline);
+      break;
+    case kClockMonotonic:
+      work->result = reinterpret_cast<Clock>(semaphore_symbol(nullptr, "sem_clockwait"))(
+          work->semaphore, CLOCK_MONOTONIC, &deadline);
+      break;
+  }
+  work->error = errno;
+  work->done.store(1);
+  return nullptr;
+}
+// Signals the waiter until it returns or, with `keep_waiting`, until a few
+// signals have interrupted its wait; then posts once if it is still waiting.
+// Returns false if no signal interrupted the wait, or if a waiter expected to
+// return by itself needed the post.
+static bool interrupt_waiter(SignalWait& work, pthread_t waiter, bool keep_waiting) {
+  const int before = gesher::bionic::interruptions.load();
+  for (int i = 0; i < 1000 && !work.done.load(); ++i) {
+    if (keep_waiting && gesher::bionic::interruptions.load() - before >= 3) break;
+    pthread_kill(waiter, SIGUSR1);
+    timespec pause{0, 2000000};
+    nanosleep(&pause, nullptr);
+  }
+  const bool interrupted = gesher::bionic::interruptions.load() != before;
+  const bool returned = work.done.load() != 0;
+  if (!returned) {
+    auto post = reinterpret_cast<int (*)(sem_t*)>(semaphore_symbol(nullptr, "sem_post"));
+    post(work.semaphore);
+  }
+  pthread_join(waiter, nullptr);
+  return interrupted && (keep_waiting || returned);
+}
+static void test_semaphore_signals() {
+  using namespace gesher::bionic;
+  struct sigaction action{};
+  action.sa_handler = host_signal_handler;
+  sigemptyset(&action.sa_mask);
+  action.sa_flags = 0;  // no SA_RESTART: the host futex wait ends with EINTR
+  sigaction(SIGUSR1, &action, nullptr);
+  shared_waits_attach = true;
+  auto init = reinterpret_cast<int (*)(sem_t*, int, unsigned)>(semaphore_symbol(nullptr, "sem_init"));
+  auto value = reinterpret_cast<int (*)(sem_t*, int*)>(semaphore_symbol(nullptr, "sem_getvalue"));
+  struct Case {
+    const char* name;
+    WaitKind kind;
+    int handlers, sdk;
+    bool eintr;
+  } cases[] = {
+    {"sem_wait, handler without SA_RESTART", kUntimed, kHandlersWithoutRestart, 34, true},
+    {"sem_wait, handler with SA_RESTART", kUntimed, kHandlersRestart, 34, false},
+    {"sem_wait, no handler ran", kUntimed, kNoHandler, 34, false},
+    {"sem_wait, without SA_RESTART, API 23", kUntimed, kHandlersWithoutRestart, 23, false},
+    {"sem_wait, without SA_RESTART, API 24", kUntimed, kHandlersWithoutRestart, 24, true},
+    {"sem_timedwait, handler with SA_RESTART", kRealtime, kHandlersRestart, 34, true},
+    {"sem_timedwait, without SA_RESTART, API 23", kRealtime, kHandlersWithoutRestart, 23, true},
+    {"sem_timedwait, no handler ran", kRealtime, kNoHandler, 34, false},
+    {"sem_timedwait_monotonic_np, handler", kMonotonic, kHandlersRestart, 34, true},
+    {"sem_clockwait monotonic, handler", kClockMonotonic, kHandlersWithoutRestart, 34, true},
+  };
+  for (int shared = 0; shared < 2; ++shared) {
+    for (const Case& test : cases) {
+      sem_t semaphore;
+      init(&semaphore, shared, 0);
+      guest_handlers.store(test.handlers);
+      target_sdk = test.sdk;
+      SignalWait work;
+      work.semaphore = &semaphore;
+      work.kind = test.kind;
+      pthread_t waiter;
+      pthread_create(&waiter, nullptr, signal_waiter, &work);
+      const bool interrupted = interrupt_waiter(work, waiter, !test.eintr);
+      int count = -1;
+      value(&semaphore, &count);
+      char label[128];
+      std::snprintf(label, sizeof(label), "signal: %s %s", shared ? "shared" : "private", test.name);
+      check(label, interrupted && work.done.load() &&
+                       (test.eintr ? work.result == -1 && work.error == EINTR && count == 0
+                                   : work.result == 0 && count == 0));
+    }
+  }
+  shared_waits_attach = false;
+  target_sdk = 34;
+  guest_handlers.store(kNoHandler);
+  action.sa_handler = SIG_DFL;
+  sigaction(SIGUSR1, &action, nullptr);
+}
+// Two threads wait on a private semaphore and one post wakes one of them; a
+// signal whose handler lacks SA_RESTART then interrupts the woken wait before
+// it takes the count. That wait fails with EINTR and takes no count, and the
+// other waiter gets the count (Linux: the woken futex waiter returns 0, and
+// bionic's sem_post wakes every waiter), so neither is left asleep beside it.
+struct WakeWait {
+  SignalWait wait;
+  std::atomic<pid_t> tid{0};
+};
+static void* wake_waiter(void* context) {
+  auto* work = static_cast<WakeWait*>(context);
+  work->tid.store(static_cast<pid_t>(syscall(SYS_gettid)));
+  return signal_waiter(&work->wait);
+}
+// Whether the thread sleeps; once it has counted its address wait, the futex
+// is the only place it can.
+static bool sleeping(pid_t tid) {
+  char path[64], stat[512] = {};
+  std::snprintf(path, sizeof(path), "/proc/self/task/%d/stat", static_cast<int>(tid));
+  FILE* file = std::fopen(path, "r");
+  if (file == nullptr) return false;
+  const size_t length = std::fread(stat, 1, sizeof(stat) - 1, file);
+  std::fclose(file);
+  stat[length] = 0;
+  const char* end = std::strrchr(stat, ')');
+  return end != nullptr && end[1] == ' ' && end[2] == 'S';
+}
+static void test_semaphore_interrupted_wake() {
+  using namespace gesher::bionic;
+  auto init = reinterpret_cast<int (*)(sem_t*, int, unsigned)>(semaphore_symbol(nullptr, "sem_init"));
+  auto post = reinterpret_cast<int (*)(sem_t*)>(semaphore_symbol(nullptr, "sem_post"));
+  auto value = reinterpret_cast<int (*)(sem_t*, int*)>(semaphore_symbol(nullptr, "sem_getvalue"));
+  sem_t semaphore;
+  init(&semaphore, 0, 0);
+  target_sdk = 34;
+  guest_handlers.store(kNoHandler);
+  address_waits.store(0);
+  WakeWait works[2];
+  pthread_t waiters[2];
+  for (int i = 0; i < 2; ++i) {
+    works[i].wait.semaphore = &semaphore;
+    works[i].wait.kind = kUntimed;
+    pthread_create(&waiters[i], nullptr, wake_waiter, &works[i]);
+  }
+  bool blocked = false;
+  for (int i = 0; i < 5000 && !blocked; ++i) {
+    blocked = address_waits.load() >= 2 && works[0].tid.load() && works[1].tid.load() &&
+              sleeping(works[0].tid.load()) && sleeping(works[1].tid.load());
+    if (!blocked) {
+      timespec pause{0, 1000000};
+      nanosleep(&pause, nullptr);
+    }
+  }
+  interrupt_next_wake.store(true);
+  post(&semaphore);
+  bool both = false;
+  for (int i = 0; i < 10000 && !both; ++i) {
+    both = works[0].wait.done.load() && works[1].wait.done.load();
+    if (!both) {
+      timespec pause{0, 1000000};
+      nanosleep(&pause, nullptr);
+    }
+  }
+  const bool consumed = !interrupt_next_wake.exchange(false);
+  int count = -1;
+  value(&semaphore, &count);
+  // Release a waiter the wake was lost for, so the test ends.
+  for (int i = 0; i < 2; ++i)
+    if (!works[i].wait.done.load()) post(&semaphore);
+  for (int i = 0; i < 2; ++i) pthread_join(waiters[i], nullptr);
+  int interrupted = 0, taken = 0;
+  for (const WakeWait& work : works) {
+    if (work.wait.result == -1 && work.wait.error == EINTR) ++interrupted;
+    if (work.wait.result == 0) ++taken;
+  }
+  check("signal: private, an interrupted woken wait passes the post on",
+        blocked && consumed && both && interrupted == 1 && taken == 1 && count == 0);
+}
 int main(int argc, char** argv) {
   if (argc != 2) return 2;
   if (std::strcmp(argv[1], "limits") == 0) test_semaphore_limits();
@@ -140,6 +387,10 @@ int main(int argc, char** argv) {
     test_semaphore_waits();
     test_semaphore_named_unavailable();
   } else if (std::strcmp(argv[1], "deadlines") == 0) test_deadlines();
+  else if (std::strcmp(argv[1], "signals") == 0) {
+    test_semaphore_signals();
+    test_semaphore_interrupted_wake();
+  }
   else return 2;
   return failures == 0 ? 0 : 1;
 }

@@ -23,7 +23,8 @@
 //    if the handlers have SA_RESTART, else, and always for a timed wait as
 //    the kernel's -ERESTART_RESTARTBLOCK, it fails with EINTR) and the shim's
 //    pthread waits (mutex, condition variable, join, once: a spurious wake
-//    after the handler). It cannot
+//    after the handler) and semaphore waits (EINTR as bionic's sem_wait and
+//    sem_timedwait give it, extra_sys_bionic.cc). It cannot
 //    interrupt x86-64 code or other blocking calls, which take it at their
 //    next delivery point. A handler of translated code leaves the
 //    interrupted code's FPCR/FPSR as they were, as sigreturn does.
@@ -557,7 +558,10 @@ size_t MinSigstksz() {
 [[noreturn]] void Terminate(int sig) {
   std::fprintf(stderr, "gesher bionic: signal %d (SIG%s) with its default action: terminating\n",
                sig, sig < 32 && kNames[sig] ? kNames[sig] : "RT");
-  if (DefaultDumpsCore(sig)) PrintGuestState();
+  // Also for the signals that dump no core: a program that ends itself (its own
+  // kill(getpid(), SIGKILL), as anti-tamper code does) names the guest code
+  // that did it; nothing is printed on a thread with no guest code under way.
+  PrintGuestState();
   // A forked child ends as Linux ends a process a signal kills: no stdio
   // flush (its buffers are copies of the parent's), no exit work, and an exit
   // code its parent reads as that signal (ADR 0092). Elsewhere stdio is
@@ -2192,6 +2196,12 @@ int DeliverAfterInterrupt() {
 
 bool InterruptibleAddressWait(volatile void* address, const void* compare, size_t size,
                               DWORD ms) {
+  return InterruptibleAddressWait(address, compare, size, ms, nullptr);
+}
+
+bool InterruptibleAddressWait(volatile void* address, const void* compare, size_t size,
+                              DWORD ms, int* handlers) {
+  if (handlers != nullptr) *handlers = kNoHandler;
   ThreadState* self = Self();
   if (self == nullptr) return WaitOnAddress(address, const_cast<void*>(compare), size, ms) ||
                               GetLastError() != ERROR_TIMEOUT;
@@ -2227,7 +2237,9 @@ bool InterruptibleAddressWait(volatile void* address, const void* compare, size_
   // As a futex wait a handler interrupted: the caller rechecks its word. A
   // signal whose request a real wake overtook is delivered here too.
   if (InterlockedExchange(&cell->requested, 0) != 0) woke = true;
-  if (DeliverAfterInterrupt() != kNoHandler) woke = true;
+  const int ran = DeliverAfterInterrupt();
+  if (handlers != nullptr) *handlers = ran;
+  if (ran != kNoHandler) woke = true;
   return woke;
 }
 
