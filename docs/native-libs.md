@@ -1021,10 +1021,11 @@ see "After that" for what is left._
   does: `sem_timedwait`, `sem_timedwait_monotonic_np` and `sem_clockwait`
   after any handler; `sem_wait` after a handler without `SA_RESTART`, in a
   program that targets API 24 or later (earlier ones keep waiting, as every
-  wait does when no handler ran); an interrupted wait takes no count. x86-64
-  code cannot be interrupted, and other blocking calls take the signal only at
-  a delivery point. Not done: **synchronous signals from faults** (`SIGSEGV`,
-  `SIGBUS`, `SIGFPE`, `SIGILL`, `SIGTRAP`) do not reach the `.so`'s handlers
+  wait does when no handler ran); an interrupted wait takes no count, and
+  passes on a post's wake it was given, so another waiter takes the count.
+  x86-64 code cannot be interrupted, and other blocking calls take the signal
+  only at a delivery point. Not done: **synchronous signals from faults**
+  (`SIGSEGV`, `SIGBUS`, `SIGFPE`, `SIGILL`, `SIGTRAP`) do not reach the `.so`'s handlers
   (a crash reporter's): Windows exceptions in loaded code go to ART's fault
   handling and the loader's diagnostics; the handler gets no machine context
   (`ucontext` is zeroed); `alarm`/`setitimer` timers; `kill` of other

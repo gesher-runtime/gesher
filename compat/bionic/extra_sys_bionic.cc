@@ -223,7 +223,14 @@ int SemWaitUntil(void* s, const LinuxTimespec* abs, int clock) {
       uint32_t zero = 0;
       int handlers = kNoHandler;
       InterruptibleAddressWait(Word(s), &zero, 4, ms, &handlers);
-      if (!SemaphoreWaitGoesOn(handlers, abs != nullptr)) return errno = kEINTR, -1;
+      if (!SemaphoreWaitGoesOn(handlers, abs != nullptr)) {
+        // A post wakes one private waiter. If that wake landed here, or a
+        // count is otherwise left with this wait about to fail, pass the wake
+        // on so another waiter is not left asleep beside the count; an
+        // interrupted wait still takes no count.
+        if (Word(s)->load() & kSemCountMask) WakeByAddressSingle(Word(s));
+        return errno = kEINTR, -1;
+      }
     }
   }
 }

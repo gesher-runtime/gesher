@@ -2937,6 +2937,10 @@ void PrintTop(const char* what, std::array<ProfileSlot, N>& slots, uint32_t samp
 // ReadCounters' order: the first eight are the guest's own operations, the
 // rest the translator's work for it.
 constexpr int kProfileCounters = 19;
+// Positions in ReadCounters' order of the guest's host calls and runs of
+// translated code; a thread for which neither moved made no progress.
+constexpr int kCounterHostCalls = 0;
+constexpr int kCounterRuns = 7;
 struct ProfileState {
   DWORD tid = 0;               // the thread these numbers are about
   uint64_t user = 0;           // the thread's user time at the last tick (100 ns)
@@ -2951,15 +2955,17 @@ struct ProfileState {
 
 void ReadCounters(Env* env, uint64_t out[kProfileCounters]) {
   const ThreadCounters& c = env->counters_;
-  const Counter* all[] = {&c.host_calls,     &c.excl_reads,         &c.excl_writes,
-                          &c.excl_cas_failed, &c.syscalls,           &c.hints,
-                          &c.waits,          &c.runs,               &c.code_reads,
-                          &c.code_runs,      &c.access_faults,      &c.ordered_faults,
-                          &c.queries,        &c.region_lookups,     &c.protection_changes,
-                          &c.invalidations_sent, &c.cache_clears};
+  using T = ThreadCounters;
+  constexpr Counter T::*all[] = {&T::host_calls,     &T::excl_reads,         &T::excl_writes,
+                                 &T::excl_cas_failed, &T::syscalls,           &T::hints,
+                                 &T::waits,          &T::runs,               &T::code_reads,
+                                 &T::code_runs,      &T::access_faults,      &T::ordered_faults,
+                                 &T::queries,        &T::region_lookups,     &T::protection_changes,
+                                 &T::invalidations_sent, &T::cache_clears};
   constexpr int kOwn = static_cast<int>(sizeof(all) / sizeof(all[0]));
   static_assert(kOwn + 2 == kProfileCounters);
-  for (int i = 0; i < kOwn; ++i) out[i] = all[i]->Get();
+  static_assert(all[kCounterHostCalls] == &T::host_calls && all[kCounterRuns] == &T::runs);
+  for (int i = 0; i < kOwn; ++i) out[i] = (c.*all[i]).Get();
   out[kOwn] = c.invalidations_received.Get();
   out[kOwn + 1] = c.invalidated_pages.Get();
 }
@@ -3058,7 +3064,11 @@ DWORD WINAPI ProfilerThread(void*) {
         for (int i = 0; i < kProfileCounters; ++i) h.delta[i] = c[i] - st.base[i];
         hot.push_back(h);
       }
-      if (c[0] == st.base[0] && c[7] == st.base[7]) {
+      if (c[kCounterHostCalls] == st.base[kCounterHostCalls] &&
+          c[kCounterRuns] == st.base[kCounterRuns]) {
+        // Approximate: the function and its caller are read apart from each
+        // other and from the counters, so a thread that returns between the
+        // reads can pair a function with another call's caller.
         void* fn = env->sampled_host_fn_.load(std::memory_order_relaxed);
         if (fn != nullptr) waiting.push_back({env->tid_, fn, env->host_caller()});
       }
