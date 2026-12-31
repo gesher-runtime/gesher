@@ -1028,7 +1028,11 @@ see "After that" for what is left._
   `MINSIGSTKSZ`/`ENOMEM`), and an `SA_ONSTACK` handler runs on the supplied
   stack: an x86-64 handler on a switched stack, a translated ARM64 handler
   with its guest stack pointer there (`gesher/signal_stack.h`). A `SIG_DFL` that would
-  terminate does (`abort()` for the core-dumping signals).
+  terminate does (`abort()` for the core-dumping signals), and first prints
+  the guest state of the thread that took it (registers and an approximate
+  backtrace, when guest code is under way there) for every such signal, so a
+  program that ends itself (`kill(getpid(), SIGKILL)`) names the code that
+  did it.
 - **libandroid stand-ins**: sensors (none), tracing (off), performance hints
   (unsupported; `APerformanceHint_getManager` returns `nullptr`, sessions
   fail cleanly), OBB mounting (unsupported; scanning works),
