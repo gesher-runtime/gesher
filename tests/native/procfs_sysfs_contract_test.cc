@@ -1369,7 +1369,11 @@ static void TestThreadPidDirectory() {
   HANDLE ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
   HANDLE stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
   CHECK(ready != nullptr && stop != nullptr);
-  if (ready == nullptr || stop == nullptr) return;
+  if (ready == nullptr || stop == nullptr) {
+    if (ready != nullptr) CloseHandle(ready);
+    if (stop != nullptr) CloseHandle(stop);
+    return;
+  }
   struct Events {
     HANDLE ready, stop;
   } events = {ready, stop};
@@ -1385,7 +1389,11 @@ static void TestThreadPidDirectory() {
       },
       &events, 0, &win_tid);
   CHECK(thread != nullptr);
-  if (thread == nullptr) return;
+  if (thread == nullptr) {
+    CloseHandle(ready);
+    CloseHandle(stop);
+    return;
+  }
   CHECK(WaitForSingleObject(ready, 5000) == WAIT_OBJECT_0);
   const std::string tid = std::to_string(gesher::LinuxTidFromWinTid(win_tid));
   CHECK(tid != pid);
@@ -1422,6 +1430,11 @@ static void TestThreadPidDirectory() {
   CHECK(proc.count(pid) == 1 && proc.count(tid) == 0);
 
   int error = 0;
+  // A leading zero names nothing, as Linux's name_to_int has it.
+  CHECK(!Exists("/proc/0" + tid, &error) && error == ENOENT);
+  CHECK(!Exists("/proc/0" + pid, &error) && error == ENOENT);
+  CHECK(!Exists("/proc/self/task/0" + tid, &error) && error == ENOENT);
+
   // The main thread has one Linux TID, the process ID; its raw Windows ID names nothing.
   const DWORD main_win_tid = gesher::MainThreadWinTid();
   if (main_win_tid != 0) {
