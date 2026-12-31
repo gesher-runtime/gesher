@@ -2517,7 +2517,7 @@ void FinishRecordReply(HANDLE pipe, int error, const locks::LinuxFlock* result =
 
 void ServeDataAncestor(HANDLE pipe, In in) {
   uint32_t version = 0, units = 0;
-  if (!in.Get(&version) || version != wire::kVersion || !in.Get(&units) || units <= 3 || units > 4096)
+  if (!in.Get(&version) || version != wire::kVersion || !in.Get(&units) || units < 3 || units > 4096)
     return FinishRecordReply(pipe, EINVAL);
   const auto guest = AuthenticateBroker(pipe);
   if (!guest || guest->role != peer::Role::kApplication ||

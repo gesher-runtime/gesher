@@ -143,6 +143,21 @@ void AcceptedSelectors(const fs::path& base) {
           Truth(root / L"data").index != Truth(root / L"user_de").index,
       "different selectors are different directories");
 
+  // The root of the drive that holds the trusted root: Linux's "/", which
+  // Chromium's base::CreateDirectory stats first (#986). Real identity too.
+  const std::wstring drive_root = root.wstring().substr(0, 3);
+  {
+    wire::DataAncestor result{};
+    const Identity truth = Truth(drive_root);
+    const int error = Query(root, drive_root, &result);
+    Check(error == 0 && truth.ok && result.inode == truth.index && result.volume == truth.volume &&
+          result.links == truth.links && std::llabs(result.modified - truth.modified) < 20000000,
+        "the trusted root's drive root reports the real directory");
+    std::wstring lower_root = drive_root;
+    lower_root[0] = static_cast<wchar_t>(lower_root[0] | 0x20);
+    Check(Accepts(root, lower_root), "the drive root's letter case is not significant");
+  }
+
   // The same selector written with a lower-case drive letter or the \\?\ prefix.
   std::wstring lower = (root / L"data").wstring();
   lower[0] = static_cast<wchar_t>(lower[0] | 0x20);
@@ -166,7 +181,14 @@ void RefusedSelectors(const fs::path& base) {
   Check(Refuses(root, data + L"\\.."), "parent traversal is refused");
   Check(Refuses(root, user + L"\\0\\..\\..\\data"), "traversal back into another selector is refused");
   Check(Refuses(root, data + L"/pkg"), "forward-slash separator is refused");
-  Check(Refuses(root, std::wstring(L"C:\\")), "drive root is refused");
+  const std::wstring drive = data.substr(0, 3);
+  std::wstring other_drive = drive;
+  other_drive[0] = (other_drive[0] | 0x20) == L'z' ? L'Y' : L'Z';
+  Check(Refuses(root, other_drive), "another drive's root is refused");
+  Check(Refuses(root, drive.substr(0, 2)), "a drive without its root separator is refused");
+  Check(Refuses(root, drive.substr(0, 2) + L"/"), "a forward-slash drive root is refused");
+  Check(Refuses(root, drive + L"\\"), "a drive root with a second separator is refused");
+  Check(Refuses(root, L"\\\\?\\" + drive), "an extended-length drive root is refused");
   Check(Refuses(root, L""), "empty name is refused");
   Check(Refuses(root, L"\\\\server\\share\\data"), "UNC name is refused");
   Check(Refuses(root, L"\\\\?\\" + data), "extended-length request is refused");
