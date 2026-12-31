@@ -11,7 +11,7 @@ Design: [0085](decisions/0085-bluetooth-host-radio.md). Tests:
 |---|---|
 | Backend interface | `compat/devices/bluetooth.h` (adapter, paired devices, inquiry, SDP service classes, LE scan, GATT client, RFCOMM client and listener) |
 | Windows backend | `compat/devices/bluetooth_win.cc`: Windows.Devices.Bluetooth, .Advertisement, .GenericAttributeProfile, Windows.Devices.Radios and Windows.Devices.Enumeration through their ABI (winrt.h); BluetoothApis.dll (inquiry, loaded at run time); Winsock AF_BTH (RFCOMM, WSASetService) |
-| Radio broker (installed device) | `compat/devices/brokered_bluetooth_radio.{h,cc}` and `brokered_bluetooth_radio_wire.h`: the private system server's radio state and switch through `binderd` and the desktop-user media host (`gesher-media-host.exe`, Kind `kBluetoothRadio`) |
+| Radio broker (installed device) | `compat/devices/brokered_bluetooth_radio.{h,cc}` and `brokered_bluetooth_radio_wire.h`: the private system server's radio state and switch, and its classic inquiries, through `binderd` and the desktop-user media host (`gesher-media-host.exe`, Kind `kBluetoothRadio`) |
 | Apps' operations broker (installed device) | `app/java/com/gesher/server/BluetoothBroker.java` (`gesher.bluetooth.broker`, in `Services.create`): the adapter's name and LE features, LE scans, GATT and RFCOMM of the apps, run in the system server; `WindowsBluetooth`'s `native*` methods dispatch to it, its natives are `raw*` |
 | Test radio | `compat/devices/bluetooth_test.cc`, chosen by `GESHER_BLUETOOTH_TEST=1` |
 | JNI | `compat/devices/bluetooth_jni.cc` (`com.gesher.server.WindowsBluetooth`, registered by `register_gesher_devices`) |
@@ -60,8 +60,38 @@ Design: [0085](decisions/0085-bluetooth-host-radio.md). Tests:
   server's own reading through BluetoothApis (a local radio is listed only while it is
   on; from the AppContainer it may see none, and so the radio off), and a switch's log
   line says that the host could not be reached, did not answer in time or gave no valid answer. In the
-  system server the adapter's other properties, its paired devices and classic inquiry
-  (discovery) are still its own calls.
+  system server the adapter's other properties and its paired devices (WinRT's
+  `DeviceInformation`, which the `bluetooth` capability covers) are still its own calls;
+  classic inquiry (discovery) is the host's too, below.
+- **Classic inquiry on the installed device** (#951): every discovery in the system
+  server found nothing, not even paired earbuds that Windows had connected and played
+  to, which BluetoothApis' `BluetoothFindFirstDevice` lists with its
+  `fReturnConnected`/`fReturnAuthenticated` flags without an inquiry: it evidently lists
+  no local radio from the AppContainer (as for the radio's state, above), and the log
+  could not tell that from an empty room. The backend therefore asks the media host for
+  the inquiry (`kInquiry`): `binderd` admits the same caller as for the radio (the
+  system server, `wire::kBluetoothRadio`), and the host runs the backend's own call
+  (`InquireLocal`, the same `BluetoothFindFirstDevice` as elsewhere) as the desktop user.
+  The request is the inquiry's length only (1 to 30 s; discovery asks 10); the reply is
+  `{HRESULT, count, count x {address, class of device, bonded and connected flags, UTF-8
+  name}}`, at most 128 devices, names of at most 744 bytes (BLUETOOTH_DEVICE_INFO's 248
+  UTF-16 units) and 64 KiB in all. The host leaves out what breaks them (an address of 0
+  or past 48 bits, a class past 24 bits, a repeated address, the devices past either
+  bound; a name that is not UTF-8 goes as none) and never sends a success code other than
+  S_OK, or a failure with devices; the system server refuses a reply that breaks any of
+  these rules, whole. Each inquiry has a connection, and so a host process, of its own,
+  closed when it answers, so that the radio's state is still read on the kept connection
+  meanwhile; one runs at a time. `cancelDiscovery()` ends the wait at once; that host's
+  inquiry still runs to its end (Windows' call cannot be cut short), and the next
+  inquiry waits for it, or for its deadline, before it starts, so that two never run at
+  once. The wait for an answer is the inquiry's length and 20 s; a host that cannot be
+  asked is the inquiry's failure (no fallback to the AppContainer's own call, which finds
+  nothing): `HRESULT_FROM_WIN32(ERROR_PIPE_NOT_CONNECTED)`, `ERROR_BROKEN_PIPE`'s,
+  `ERROR_TIMEOUT`'s, or `E_UNEXPECTED` for an invalid answer. Android's checks
+  (BLUETOOTH_SCAN, or BLUETOOTH_ADMIN below 31, and the radio on) stay in
+  `BluetoothManagerService`. The host learns no more than the inquiry's length, and gives
+  the system server the devices around the PC that answer an inquiry and those Windows
+  lists as paired, connected or remembered, as Windows gives them to any desktop program.
 - **Apps on the installed device**: an isolated app's AppContainer has no `bluetooth`
   capability at all, so apps do not ask Windows for the radio either. An app run
   unisolated (`GESHER_ISOLATION_APPROVED`) runs as the desktop user without an
@@ -182,10 +212,10 @@ Design: [0085](decisions/0085-bluetooth-host-radio.md). Tests:
     length and terminator; about 700 attributes of the usual 45-character lines; the
     attributes past either bound are cut), advertisements 1650 bytes, one transaction's
     bytes 64 KiB, a PULL's reports 64 KiB.
-  - Whether the system server's AppContainer is enough for Winsock AF_BTH RFCOMM (and
-    for BluetoothApis' inquiry, which it already ran) is not verified: Microsoft
-    documents the `bluetooth` capability for WinRT's GATT, advertisement and RFCOMM
-    (StreamSocket) APIs, not for Winsock's AF_BTH. If Windows refuses it there, RFCOMM
+  - Whether the system server's AppContainer is enough for Winsock AF_BTH RFCOMM is not
+    verified (BluetoothApis' inquiry was not, #951, and now runs in the media host):
+    Microsoft documents the `bluetooth` capability for WinRT's GATT, advertisement and
+    RFCOMM (StreamSocket) APIs, not for Winsock's AF_BTH. If Windows refuses it there, RFCOMM
     needs the media host or WinRT's RFCOMM API.
 - **Permissions**: BLUETOOTH_CONNECT / BLUETOOTH_SCAN for apps targeting API 31+,
   BLUETOOTH / BLUETOOTH_ADMIN below, else SecurityException. Scan results need
@@ -213,8 +243,14 @@ Design: [0085](decisions/0085-bluetooth-host-radio.md). Tests:
   (`UnpairAsync`) after the user confirms (Gesher's consent dialog); the watch broadcasts
   BONDED>NONE.
 - **Discovery**: `startDiscovery()` runs a classic inquiry (BluetoothFindFirstDevice,
-  about 10 s) in the system server: ACTION_DISCOVERY_STARTED, ACTION_FOUND (device, name,
-  class) and ACTION_DISCOVERY_FINISHED. LE devices are found by LE scans.
+  about 10 s) in the system server, on the installed device in the media host (above):
+  ACTION_DISCOVERY_STARTED, ACTION_FOUND (device, name, class) and
+  ACTION_DISCOVERY_FINISHED. Windows lists the paired and connected classic devices
+  with the devices that answer, so these are found too. LE devices are found by LE
+  scans. The log line names the inquiry's HRESULT, so that a failed inquiry reads apart
+  from one that found nothing: `bluetooth: discovery found N device(s) (HRESULT 0x…)`.
+  The watch's first look names the paired devices Windows listed and that listing's
+  HRESULT the same way (`…; N paired device(s) (HRESULT 0x…)`, with the radio on).
 - **LE scan**: one active BluetoothLEAdvertisementWatcher per process for all scans.
   Reports are rebuilt as AD structures from the advertisement's data sections and parsed
   by AOSP's ScanRecord; a scan response is merged with the advertisement it follows.
@@ -361,12 +397,18 @@ application class.
   radio; Windows' real calls answer "no adapter", HRESULT 0x8007048F, on runners without
   a radio); see the bluetooth track's runs.
 - The installed device's radio broker: `tools/test_bluetooth_radio_broker.py` (the
-  protocol's dispatch, request, reply and reader-bound checks, and the switch's outcome
-  on the build host; `--sanitize` under AddressSanitizer and UBSan), run by
-  framework.yml; `tests/bluetooth/radio_broker_windows_test.cc` runs the production
-  host's state query and its refusal of an invalid switch on Windows, without switching
-  the radio, but only by hand: its target `bluetooth_radio_broker_windows_test` is
-  EXCLUDE_FROM_ALL, and CI neither builds nor runs it;
+  protocol's dispatch, request, reply and reader-bound checks, the switch's outcome, and
+  the inquiry's: its seconds, the host's dropping of what breaks the bounds, and the
+  system server's refusal of malformed, contradictory or oversized replies, on the build
+  host; `--sanitize` under AddressSanitizer and UBSan), run by
+  framework.yml; `tools/test_bluetooth_watch_contracts.py` (ci.yml) runs discovery and
+  the watch's look, copied unchanged, over a scripted Windows and checks that their log
+  lines carry the inquiry's and the listing's HRESULT;
+  `tests/bluetooth/radio_broker_windows_test.cc` runs the production host's state query,
+  a one-second inquiry, and its refusal of an invalid switch on Windows, without
+  switching the radio, but only by hand: its target
+  `bluetooth_radio_broker_windows_test` is EXCLUDE_FROM_ALL, and CI neither builds nor
+  runs it;
   `tests/native/desktop_media_host_test.cc` checks that the host does nothing before
   binderd's live answer. `tools/test_bluetooth_adapter_contracts.py` (ci.yml,
   `--sanitize`) runs the backend's production adapter reading (`RefreshAdapterLocked`,
@@ -374,7 +416,9 @@ application class.
   system server never asks Windows.Devices.Radios for the radio, with the host or
   without it (then BluetoothApis), while other processes still read and watch it
   (#991). The end-to-end path (binderd, the authority's launch, the AppContainer system
-  server and a real radio) still needs a PC with a radio.
+  server and a real radio) still needs a PC with a radio, and so does the inquiry's: that
+  the media host's `BluetoothFindFirstDevice` lists the paired buds on the installed
+  device (#951) is not verified.
 - Built and run by ci.yml's tests: BluetoothHostTest (61-bluetooth.ps1), which also
   checks `gesher.bluetooth`'s `STATE` and `BONDED` answers that the installed device's
   apps use (`BONDED` before the watch's first look, and as each OFF/ON broadcast is

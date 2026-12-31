@@ -15,8 +15,9 @@
 // AppContainer even with wiFiControl. Android's Wi-Fi policy stays in the
 // system server.
 // Kind kBluetoothRadio serves the private system server's Windows Bluetooth
-// radio, its state and switch (compat/devices/brokered_bluetooth_radio_wire.h):
-// its AppContainer has no radio control. Android's Bluetooth checks and the
+// radio, its state and switch, and classic inquiries
+// (compat/devices/brokered_bluetooth_radio_wire.h): its AppContainer has no
+// radio control, and BluetoothApis lists no radio there. Android's Bluetooth checks and the
 // user's consent stay in the system server.
 #include "desktop_media_wire.h"
 #include "../windows/brokered_clipboard.h"

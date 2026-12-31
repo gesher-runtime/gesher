@@ -36,11 +36,13 @@ bool WriteChunked(HANDLE pipe, const void* data, size_t size, ULONGLONG deadline
   return true;
 }
 
-// The desktop user's radio, read and switched with bluetooth_win.cc's own calls.
+// The desktop user's radio, read and switched, and its classic inquiry, with
+// bluetooth_win.cc's own calls.
 class WindowsRadio final : public Backend {
  public:
   State GetState() override { return ReadLocalRadio(); }
   Switch SetState(bool on) override { return SwitchLocalRadio(on); }
+  Inquiry Inquire(int seconds) override { return InquireLocal(seconds); }
 };
 
 }  // namespace
@@ -113,7 +115,22 @@ enum class Exchange {
   kBroken,     // a write or read failed before the deadline: the pipe is dead
   kTimedOut,   // the deadline passed: the host may still be working
   kMalformed,  // the host answered something that is not this protocol
+  kCancelled,  // *cancel was set before the answer began: the host may still be working
 };
+
+// Waits until `bytes` can be read, the pipe breaks, the deadline passes or
+// *cancel is set (checked every 20 ms).
+Exchange WaitReadable(HANDLE pipe, DWORD bytes, ULONGLONG deadline,
+                      const std::atomic<bool>* cancel) {
+  for (;;) {
+    DWORD available = 0;
+    if (!PeekNamedPipe(pipe, nullptr, 0, nullptr, &available, nullptr)) return Exchange::kBroken;
+    if (available >= bytes) return Exchange::kAnswered;
+    if (cancel != nullptr && cancel->load()) return Exchange::kCancelled;
+    if (GetTickCount64() >= deadline) return Exchange::kTimedOut;
+    Sleep(20);
+  }
+}
 
 // WriteFile on a PIPE_NOWAIT byte pipe returns TRUE with nothing written while
 // the buffer is full, and fails (ERROR_NO_DATA) once the other end is closing,
@@ -136,7 +153,8 @@ bool WriteAll(HANDLE pipe, const void* data, size_t size, ULONGLONG deadline) {
 }
 
 Exchange SendAndReceive(HANDLE pipe, uint32_t op, const std::vector<uint8_t>& request,
-                        int32_t* status, std::vector<uint8_t>* reply, DWORD timeout_ms) {
+                        int32_t* status, std::vector<uint8_t>* reply, DWORD timeout_ms,
+                        const std::atomic<bool>* cancel = nullptr) {
   Header header{kMagic, op, static_cast<uint32_t>(request.size())};
   const ULONGLONG deadline = GetTickCount64() + timeout_ms;
   // Transfer gives up at once on a pipe error, and only at the deadline otherwise.
@@ -145,6 +163,10 @@ Exchange SendAndReceive(HANDLE pipe, uint32_t op, const std::vector<uint8_t>& re
   };
   if (!WriteAll(pipe, &header, sizeof(header), deadline)) return failed();
   if (!request.empty() && !WriteAll(pipe, request.data(), request.size(), deadline)) return failed();
+  if (cancel != nullptr) {
+    const Exchange waited = WaitReadable(pipe, sizeof(Header), deadline, cancel);
+    if (waited != Exchange::kAnswered) return waited;
+  }
   Header answer{};
   if (!Transfer(pipe, &answer, sizeof(answer), false, deadline)) return failed();
   if (answer.magic != kMagic || answer.bytes > kMaxReplyPayload) return Exchange::kMalformed;
@@ -217,6 +239,80 @@ bool QueryState(State* out, HRESULT* failure) {
     return false;
   }
   return true;
+}
+
+namespace {
+
+std::mutex g_inquiry_lock;
+// A cancelled inquiry's connection, kept until its host answers, ends or
+// passes its deadline (guarded by g_inquiry_lock).
+HANDLE g_abandoned = INVALID_HANDLE_VALUE;
+ULONGLONG g_abandoned_until = 0;
+
+// Closes the cancelled inquiry's connection once its host has answered (a
+// closed connection then ends that host), ended, or passed its deadline;
+// false when *cancel is set first (the connection is still kept).
+bool SettleAbandoned(const std::atomic<bool>* cancel) {
+  while (g_abandoned != INVALID_HANDLE_VALUE) {
+    DWORD available = 0;
+    if (!PeekNamedPipe(g_abandoned, nullptr, 0, nullptr, &available, nullptr) || available != 0 ||
+        GetTickCount64() >= g_abandoned_until) {
+      CloseHandle(g_abandoned);
+      g_abandoned = INVALID_HANDLE_VALUE;
+      break;
+    }
+    if (cancel != nullptr && cancel->load()) return false;
+    Sleep(20);
+  }
+  return true;
+}
+
+}  // namespace
+
+bool RequestInquiry(int seconds, const std::atomic<bool>* cancel, Inquiry* out, HRESULT* failure) {
+  std::lock_guard lock(g_inquiry_lock);
+  *out = Inquiry{};
+  if (!SettleAbandoned(cancel)) return true;
+  const int bounded = (std::max)(1, (std::min)(seconds, static_cast<int>(kMaxInquirySeconds)));
+  HANDLE pipe = gesher::binder_endpoint::OpenBluetoothRadioBroker();
+  if (pipe == INVALID_HANDLE_VALUE) {
+    *failure = HRESULT_FROM_WIN32(ERROR_PIPE_NOT_CONNECTED);
+    return false;
+  }
+  DWORD mode = PIPE_READMODE_BYTE | PIPE_NOWAIT;
+  SetNamedPipeHandleState(pipe, &mode, nullptr, nullptr);
+  std::vector<uint8_t> request;
+  PutU8(&request, static_cast<uint8_t>(bounded));
+  std::vector<uint8_t> reply;
+  int32_t status = kFailed;
+  // Windows' inquiry (units of 1.28 s), then the host's start and its answer.
+  const DWORD timeout_ms = static_cast<DWORD>(bounded) * 1300 + 20000;
+  const ULONGLONG started = GetTickCount64();
+  const Exchange exchange = SendAndReceive(pipe, kInquiry, request, &status, &reply, timeout_ms, cancel);
+  if (exchange == Exchange::kCancelled) {
+    // The host still runs Windows' inquiry: keep its connection until it
+    // answers (or 10 s past the deadline, the host's own for writing).
+    g_abandoned = pipe;
+    g_abandoned_until = started + timeout_ms + 10000;
+    return true;
+  }
+  CloseHandle(pipe);
+  switch (exchange) {
+    case Exchange::kAnswered:
+      if (status == kOk && DecodeInquiry(reply, out)) return true;
+      *out = Inquiry{};
+      *failure = E_UNEXPECTED;
+      return false;
+    case Exchange::kTimedOut:
+      *failure = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+      return false;
+    case Exchange::kBroken:
+      *failure = HRESULT_FROM_WIN32(ERROR_BROKEN_PIPE);
+      return false;
+    default:
+      *failure = E_UNEXPECTED;
+      return false;
+  }
 }
 
 bool RequestSwitch(bool on, Switch* out, HRESULT* failure) {

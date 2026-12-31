@@ -6,9 +6,11 @@
 // E_ACCESSDENIED and the radio's state cannot be read, so Android saw the
 // radio off and could never turn it on. binderd therefore starts the
 // desktop-user media host (Kind kBluetoothRadio) and relays this protocol
-// between it and the system server. Only the radio's on/off state and its
-// switch cross it; BluetoothManagerService and BluetoothRequests keep every
-// Android permission check and the user's consent.
+// between it and the system server. Only the radio's on/off state, its
+// switch, and a classic inquiry's result cross it (BluetoothApis'
+// BluetoothFindFirstDevice lists no radio, and so no device, from the
+// AppContainer: #951); BluetoothManagerService and BluetoothRequests keep
+// every Android permission check and the user's consent.
 //
 // This header has no Windows dependency so its framing, dispatch and reply
 // checks run in host tests (tools/test_bluetooth_radio_broker.py). Frames are
@@ -17,6 +19,8 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <string>
+#include <utility>
 #include <vector>
 
 namespace gesher::devices::bluetooth::radio_broker {
@@ -28,6 +32,10 @@ enum Op : uint32_t {
   kGetState = 1,
   // -> {on:u8 (0|1)}; <- {access:i32, result:i32, hr:i32}
   kSetState = 2,
+  // -> {seconds:u8 (1..kMaxInquirySeconds)};
+  // <- {hr:i32, count:u16, count x {address:u64, class:u32, flags:u8 (1 bonded,
+  //     2 connected), name_bytes:u16, name (UTF-8)}}
+  kInquiry = 3,
 };
 
 inline constexpr int32_t kOk = 0, kFailed = 1, kInvalid = 2;
@@ -35,7 +43,19 @@ inline constexpr int32_t kOk = 0, kFailed = 1, kInvalid = 2;
 inline constexpr uint32_t kMaxRequestPayload = 1;
 inline constexpr uint32_t kStateReplyBytes = 3 + 2 * 4;
 inline constexpr uint32_t kSwitchReplyBytes = 3 * 4;
-inline constexpr uint32_t kMaxReplyPayload = kSwitchReplyBytes;
+// An inquiry: at most this long (Windows takes it in units of 1.28 s), at most
+// this many devices, names of at most 248 UTF-16 units (BLUETOOTH_DEVICE_INFO's
+// szName) as UTF-8, and at most 64 KiB in all; the host leaves out the devices
+// past either bound.
+inline constexpr uint32_t kMaxInquirySeconds = 30;
+inline constexpr uint32_t kMaxInquiryDevices = 128;
+inline constexpr uint32_t kMaxNameBytes = 248 * 3;
+inline constexpr uint32_t kInquiryHeaderBytes = 4 + 2;
+inline constexpr uint32_t kInquiryDeviceBytes = 8 + 4 + 1 + 2;  // before its name
+inline constexpr uint32_t kMaxInquiryReplyBytes = 64 * 1024;
+inline constexpr uint64_t kMaxAddress = 0xFFFFFFFFFFFFull;      // 48 bits, never 0
+inline constexpr uint32_t kMaxClassOfDevice = 0xFFFFFF;          // 24 bits
+inline constexpr uint32_t kMaxReplyPayload = kMaxInquiryReplyBytes;
 inline constexpr size_t kHeaderBytes = 3 * sizeof(uint32_t);
 
 struct Header {
@@ -72,6 +92,62 @@ struct Switch {
   int32_t result = kNotReached;
   int32_t hr = 0;
 };
+
+// One device a classic inquiry found (BLUETOOTH_DEVICE_INFO).
+struct Found {
+  uint64_t address = 0;
+  uint32_t class_of_device = 0;
+  bool bonded = false;     // fAuthenticated
+  bool connected = false;  // fConnected
+  std::string name;        // UTF-8, may be empty
+};
+
+// A classic inquiry: BluetoothFindFirstDevice's failure (< 0, then no
+// devices) or S_OK with what it found.
+struct Inquiry {
+  int32_t hr = 0;
+  std::vector<Found> devices;
+};
+
+// Well-formed UTF-8 (no overlong forms, surrogates or code points past
+// U+10FFFF) without NUL.
+inline bool ValidName(const std::string& name) {
+  if (name.size() > kMaxNameBytes) return false;
+  const auto* p = reinterpret_cast<const uint8_t*>(name.data());
+  const size_t n = name.size();
+  for (size_t i = 0; i < n;) {
+    const uint8_t c = p[i];
+    if (c == 0) return false;
+    if (c < 0x80) {
+      ++i;
+      continue;
+    }
+    size_t extra = 0;
+    uint32_t cp = 0, min = 0;
+    if ((c & 0xE0) == 0xC0) {
+      extra = 1, cp = c & 0x1F, min = 0x80;
+    } else if ((c & 0xF0) == 0xE0) {
+      extra = 2, cp = c & 0x0F, min = 0x800;
+    } else if ((c & 0xF8) == 0xF0) {
+      extra = 3, cp = c & 0x07, min = 0x10000;
+    } else {
+      return false;
+    }
+    if (n - i - 1 < extra) return false;
+    for (size_t k = 1; k <= extra; ++k) {
+      if ((p[i + k] & 0xC0) != 0x80) return false;
+      cp = (cp << 6) | (p[i + k] & 0x3F);
+    }
+    if (cp < min || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) return false;
+    i += extra + 1;
+  }
+  return true;
+}
+
+inline bool ValidFound(const Found& d) {
+  return d.address != 0 && d.address <= kMaxAddress && d.class_of_device <= kMaxClassOfDevice &&
+         ValidName(d.name);
+}
 
 // The rules both ends hold the host's answers to, so that a malformed or
 // contradictory answer is never taken for the radio's state.
@@ -116,6 +192,18 @@ class Reader {
   bool GetU8(uint8_t* out) {
     if (size_ - pos_ < 1) return false;
     *out = data_[pos_++];
+    return true;
+  }
+  bool GetBig16(uint16_t* out) {
+    if (size_ - pos_ < 2) return false;
+    *out = static_cast<uint16_t>((uint32_t{data_[pos_]} << 8) | data_[pos_ + 1]);
+    pos_ += 2;
+    return true;
+  }
+  bool GetBytes(size_t count, std::string* out) {
+    if (size_ - pos_ < count) return false;
+    out->assign(reinterpret_cast<const char*>(data_ + pos_), count);
+    pos_ += count;
     return true;
   }
   bool GetBig32(int32_t* out) {
@@ -177,15 +265,93 @@ inline bool DecodeSwitch(const std::vector<uint8_t>& reply, Switch* out) {
   return true;
 }
 
+inline void PutBig16(std::vector<uint8_t>* out, uint32_t value) {
+  out->push_back(static_cast<uint8_t>(value >> 8));
+  out->push_back(static_cast<uint8_t>(value));
+}
+
+// The host's inquiry, as sent: false (nothing to send) for a success code
+// other than S_OK or a failure that lists devices. Devices that break
+// ValidFound for their address or class, and repeats of an address, are left
+// out; a name that is not valid UTF-8 or too long goes as none; the devices
+// past kMaxInquiryDevices or kMaxInquiryReplyBytes are left out.
+inline bool EncodeInquiry(const Inquiry& inquiry, std::vector<uint8_t>* out) {
+  out->clear();
+  if (inquiry.hr > 0 || (inquiry.hr < 0 && !inquiry.devices.empty())) return false;
+  std::vector<uint8_t> body;
+  std::vector<uint64_t> seen;
+  uint32_t count = 0;
+  for (const Found& d : inquiry.devices) {
+    if (count == kMaxInquiryDevices) break;
+    Found sent = d;
+    if (!ValidName(sent.name)) sent.name.clear();
+    if (!ValidFound(sent)) continue;
+    bool repeat = false;
+    for (uint64_t a : seen) repeat = repeat || a == sent.address;
+    if (repeat) continue;
+    if (kInquiryHeaderBytes + body.size() + kInquiryDeviceBytes + sent.name.size() >
+        kMaxInquiryReplyBytes)
+      break;
+    seen.push_back(sent.address);
+    PutBig32(&body, static_cast<uint32_t>(sent.address >> 32));
+    PutBig32(&body, static_cast<uint32_t>(sent.address));
+    PutBig32(&body, sent.class_of_device);
+    PutU8(&body, static_cast<uint8_t>((sent.bonded ? 1 : 0) | (sent.connected ? 2 : 0)));
+    PutBig16(&body, static_cast<uint32_t>(sent.name.size()));
+    body.insert(body.end(), sent.name.begin(), sent.name.end());
+    ++count;
+  }
+  PutBig32(out, static_cast<uint32_t>(inquiry.hr));
+  PutBig16(out, count);
+  out->insert(out->end(), body.begin(), body.end());
+  return true;
+}
+
+// The system server's check of the host's inquiry: every bound and rule of
+// EncodeInquiry, with nothing left out or repaired; any break refuses it all.
+inline bool DecodeInquiry(const std::vector<uint8_t>& reply, Inquiry* out) {
+  if (reply.size() < kInquiryHeaderBytes || reply.size() > kMaxInquiryReplyBytes) return false;
+  Reader reader(reply.data(), reply.size());
+  Inquiry inquiry;
+  uint16_t count = 0;
+  if (!reader.GetBig32(&inquiry.hr) || !reader.GetBig16(&count) || inquiry.hr > 0 ||
+      count > kMaxInquiryDevices || (inquiry.hr < 0 && count != 0))
+    return false;
+  for (uint32_t i = 0; i < count; ++i) {
+    int32_t high = 0, low = 0, cod = 0;
+    uint8_t flags = 0;
+    uint16_t length = 0;
+    if (!reader.GetBig32(&high) || !reader.GetBig32(&low) || !reader.GetBig32(&cod) ||
+        !reader.GetU8(&flags) || flags > 3 || !reader.GetBig16(&length) || length > kMaxNameBytes)
+      return false;
+    Found d;
+    d.address = (uint64_t{static_cast<uint32_t>(high)} << 32) | static_cast<uint32_t>(low);
+    d.class_of_device = static_cast<uint32_t>(cod);
+    d.bonded = (flags & 1) != 0;
+    d.connected = (flags & 2) != 0;
+    if (!reader.GetBytes(length, &d.name) || !ValidFound(d)) return false;
+    for (const Found& have : inquiry.devices) {
+      if (have.address == d.address) return false;
+    }
+    inquiry.devices.push_back(std::move(d));
+  }
+  if (!reader.Done()) return false;
+  *out = std::move(inquiry);
+  return true;
+}
+
 struct Backend {
   virtual ~Backend() = default;
   virtual State GetState() = 0;
   virtual Switch SetState(bool on) = 0;
+  // A classic inquiry of about `seconds` (1..kMaxInquirySeconds).
+  virtual Inquiry Inquire(int seconds) = 0;
 };
 
 // One request: kInvalid for an unknown op or a payload that is not exactly
 // the op's (the host then closes the connection), kFailed when the backend's
-// answer breaks ValidState/ValidSwitch (nothing is sent but the status).
+// answer breaks ValidState/ValidSwitch or EncodeInquiry's rules (nothing is
+// sent but the status).
 inline int32_t Dispatch(Backend& backend, uint32_t op, const std::vector<uint8_t>& request,
                         std::vector<uint8_t>* reply) {
   reply->clear();
@@ -199,6 +365,12 @@ inline int32_t Dispatch(Backend& backend, uint32_t op, const std::vector<uint8_t
       uint8_t on = 0;
       if (!reader.GetU8(&on) || on > 1 || !reader.Done()) return kInvalid;
       return EncodeSwitch(backend.SetState(on != 0), reply) ? kOk : kFailed;
+    }
+    case kInquiry: {
+      uint8_t seconds = 0;
+      if (!reader.GetU8(&seconds) || seconds < 1 || seconds > kMaxInquirySeconds || !reader.Done())
+        return kInvalid;
+      return EncodeInquiry(backend.Inquire(seconds), reply) ? kOk : kFailed;
     }
     default:
       return kInvalid;

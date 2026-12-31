@@ -56,6 +56,30 @@ public final class BluetoothPollHost {
     }
 
     public static void main(String[] args) throws Exception {
+        // The first look logs the paired devices Windows listed and the listing's HRESULT
+        // (#951), and with the radio off no listing at all.
+        WindowsBluetooth.script(true);
+        WindowsBluetooth.lists(true);
+        SystemServer.lines.clear();
+        new Service().poll();
+        check(SystemServer.lines.equals(List.of(
+                "bluetooth: scripted radio on; 1 paired device(s) (HRESULT 0x00000000)")),
+                "first look names the paired devices: " + SystemServer.lines);
+        WindowsBluetooth.lists(false);
+        WindowsBluetooth.listingHr = 0x80070005;
+        SystemServer.lines.clear();
+        new Service().poll();
+        check(SystemServer.lines.equals(List.of(
+                "bluetooth: scripted radio on; 0 paired device(s) (HRESULT 0x80070005)")),
+                "a failed listing reads apart from none: " + SystemServer.lines);
+        WindowsBluetooth.listingHr = 0;
+        WindowsBluetooth.script(false);
+        SystemServer.lines.clear();
+        new Service().poll();
+        check(SystemServer.lines.equals(List.of("bluetooth: scripted radio off")),
+                "off: no paired devices named: " + SystemServer.lines);
+        WindowsBluetooth.reset();
+
         // Switched off while Windows listed the paired devices: the look is off, with no
         // paired devices; the bonds are kept (Android keeps them across off/on).
         Service s = baseline();
@@ -110,7 +134,8 @@ public final class BluetoothPollHost {
         check(s.mState == BluetoothAdapter.STATE_OFF && WindowsBluetooth.reads == 1
                 && WindowsBluetooth.listings == 0, "off: one reading, no list");
         System.out.println("BluetoothPollHost passed: " + checks
-                + " checks (a switch under the list: no BOND_NONE, bounded looks)");
+                + " checks (the first look's paired devices and HRESULT; a switch under the list:"
+                + " no BOND_NONE, bounded looks)");
     }
 }
 class BluetoothAdapter {
@@ -118,6 +143,7 @@ class BluetoothAdapter {
 }
 class BluetoothDevice { static final int BOND_NONE = 10, BOND_BONDING = 11, BOND_BONDED = 12; }
 class WindowsBluetooth {
+    static String hresult(int hr) { return String.format("HRESULT 0x%08X", hr); }
     static final class Adapter {
         final boolean present = true;
         final boolean on;
@@ -152,7 +178,10 @@ class WindowsBluetooth {
         reads++;
         return new Adapter(sStates.size() > 1 ? sStates.poll() : sStates.peek());
     }
-    static List<Device> bonded() {
+    /** The HRESULT each listing answers. */
+    static int listingHr;
+    static List<Device> bonded(int[] hr) {
+        hr[0] = listingHr;
         listings++;
         boolean on = sLists.size() > 1 ? sLists.poll() : sLists.peek();
         List<Device> out = new ArrayList<>();
@@ -160,4 +189,7 @@ class WindowsBluetooth {
         return out;
     }
 }
-class SystemServer { static void log(String text) {} }
+class SystemServer {
+    static final List<String> lines = new ArrayList<>();
+    static void log(String text) { lines.add(text); }
+}

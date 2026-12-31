@@ -3,7 +3,7 @@
 
 Compiles compat/devices/brokered_bluetooth_radio_wire.h (no Windows dependency)
 with tests/bluetooth/radio_broker_wire_test.cc and runs its dispatch, request,
-reply, reader-bound and outcome checks; --sanitize builds them with
+reply, reader-bound and outcome checks, and the classic inquiry's bounds; --sanitize builds them with
 AddressSanitizer and UndefinedBehaviorSanitizer. The desktop-user host's
 Windows.Devices.Radios calls, binderd's relay, and the AppContainer system
 server run only on Windows (tests/bluetooth/radio_broker_windows_test.cc, a

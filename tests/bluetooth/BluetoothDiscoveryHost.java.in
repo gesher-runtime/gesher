@@ -1,0 +1,146 @@
+/* Copyright (C) 2026 The Gesher Authors. SPDX-License-Identifier: Apache-2.0 */
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * BluetoothManagerService's discovery (startDiscovery, discover, cancelDiscovery,
+ * isDiscovering), copied unchanged, over a scripted inquiry: its log line names the devices
+ * found and the inquiry's HRESULT, so that a failed inquiry (on the installed device, a
+ * media host that could not be asked, or BluetoothApis without a radio) reads apart from one
+ * that found nothing (#951); the broadcasts are those of Android either way.
+ */
+public final class BluetoothDiscoveryHost {
+    private static final class Service {
+        static final int DISCOVERY_SECONDS = 10;
+        private final Object mLock = new Object();
+        private Thread mDiscovery;
+        private volatile boolean mDiscovering;
+        final List<String> sent = new ArrayList<>();
+        int state = BluetoothAdapter.STATE_ON;
+
+        int state() { return state; }
+        private void send(Intent i) {
+            synchronized (sent) {
+                sent.add(i.action + (i.name != null ? " " + i.name : ""));
+            }
+        }
+        static BluetoothDevice device(WindowsBluetooth.Device d) { return new BluetoothDevice(); }
+        // PRODUCTION_DISCOVERY_METHODS
+    }
+
+    private static int checks;
+
+    private static void check(boolean value, String message) {
+        if (!value) throw new AssertionError(message);
+        checks++;
+    }
+
+    private static List<String> run(Service s) throws InterruptedException {
+        SystemServer.lines.clear();
+        check(s.startDiscovery(), "startDiscovery");
+        // The discovery's thread sends FINISHED last.
+        long until = System.nanoTime() + 5_000_000_000L;
+        for (;;) {
+            synchronized (s.sent) {
+                if (s.sent.contains(BluetoothAdapter.ACTION_DISCOVERY_FINISHED)) {
+                    check(!s.isDiscovering(), "discovery ended");
+                    return new ArrayList<>(s.sent);
+                }
+            }
+            check(System.nanoTime() < until, "discovery ends within 5 s");
+            Thread.sleep(5);
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        // The media host could not be reached: no devices, the failure logged.
+        WindowsBluetooth.next(0x800700E9);  // HRESULT_FROM_WIN32(ERROR_PIPE_NOT_CONNECTED)
+        Service s = new Service();
+        List<String> sent = run(s);
+        check(SystemServer.lines.equals(List.of(
+                "bluetooth: discovery found 0 device(s) (HRESULT 0x800700E9)")),
+                "a failed inquiry logs its HRESULT: " + SystemServer.lines);
+        check(sent.equals(List.of(BluetoothAdapter.ACTION_DISCOVERY_STARTED,
+                BluetoothAdapter.ACTION_DISCOVERY_FINISHED)),
+                "and still ends as Android's: " + sent);
+        check(WindowsBluetooth.lastSeconds == Service.DISCOVERY_SECONDS, "about 10 s asked");
+
+        // Nothing found: S_OK.
+        WindowsBluetooth.next(0);
+        s = new Service();
+        run(s);
+        check(SystemServer.lines.equals(List.of(
+                "bluetooth: discovery found 0 device(s) (HRESULT 0x00000000)")),
+                "none found reads as S_OK: " + SystemServer.lines);
+
+        // The buds and a speaker: ACTION_FOUND for each, with its name.
+        WindowsBluetooth.next(0, "Galaxy Buds3 Pro", "");
+        s = new Service();
+        sent = run(s);
+        check(SystemServer.lines.equals(List.of(
+                "bluetooth: discovery found 2 device(s) (HRESULT 0x00000000)")),
+                "found devices are counted: " + SystemServer.lines);
+        check(sent.equals(List.of(BluetoothAdapter.ACTION_DISCOVERY_STARTED,
+                BluetoothDevice.ACTION_FOUND + " Galaxy Buds3 Pro", BluetoothDevice.ACTION_FOUND,
+                BluetoothAdapter.ACTION_DISCOVERY_FINISHED)), "FOUND for each: " + sent);
+
+        // With the radio off nothing starts, and nothing is logged.
+        s = new Service();
+        s.state = BluetoothAdapter.STATE_OFF;
+        SystemServer.lines.clear();
+        check(!s.startDiscovery() && s.sent.isEmpty() && SystemServer.lines.isEmpty(),
+                "off: no discovery");
+        System.out.println("BluetoothDiscoveryHost passed: " + checks
+                + " checks (the inquiry's HRESULT in discovery's log line)");
+    }
+}
+class BluetoothAdapter {
+    static final int STATE_OFF = 10, STATE_ON = 12;
+    static final String ACTION_DISCOVERY_STARTED = "DISCOVERY_STARTED";
+    static final String ACTION_DISCOVERY_FINISHED = "DISCOVERY_FINISHED";
+}
+class BluetoothDevice {
+    static final String ACTION_FOUND = "FOUND";
+    static final String EXTRA_DEVICE = "device", EXTRA_CLASS = "class", EXTRA_RSSI = "rssi",
+            EXTRA_NAME = "name";
+}
+class BluetoothClass {
+    BluetoothClass(int value) {}
+}
+class Intent {
+    final String action;
+    String name;
+    Intent(String action) { this.action = action; }
+    void putExtra(String key, Object value) {}
+    void putExtra(String key, short value) {}
+    void putExtra(String key, String value) { if (key.equals(BluetoothDevice.EXTRA_NAME)) name = value; }
+}
+class WindowsBluetooth {
+    static final class Device {
+        final String name;
+        final int classOfDevice = 0x240404;
+        Device(String name) { this.name = name; }
+    }
+    private static int sHr;
+    private static String[] sNames = new String[0];
+    static int lastSeconds;
+
+    /** The next inquiry's HRESULT and the names of the devices it finds. */
+    static void next(int hr, String... names) {
+        sHr = hr;
+        sNames = names;
+    }
+    static List<Device> inquiry(int seconds, int[] hr) {
+        lastSeconds = seconds;
+        hr[0] = sHr;
+        List<Device> out = new ArrayList<>();
+        for (String n : sNames) out.add(new Device(n));
+        return out;
+    }
+    static void cancelInquiry() {}
+    static String hresult(int hr) { return String.format("HRESULT 0x%08X", hr); }
+}
+class SystemServer {
+    static final List<String> lines = new ArrayList<>();
+    static synchronized void log(String text) { lines.add(text); }
+}
