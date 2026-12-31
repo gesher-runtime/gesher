@@ -532,6 +532,12 @@ AInputQueue, AChoreographer). It builds in steps, each verified in CI
   per-thread proxy. The `.so` only sees proxy `JNIEnv`/`JavaVM` objects whose
   System V tables forward to ART's Microsoft-ABI ones; variadic and `va_list`
   calls are turned into `jvalue` arrays by the method's parameter types.
+  The words after the tables are a device's: a proxy `JNIEnv` holds ART's
+  `JNIEnvExt::self_` (the thread) and then `vm_` (the proxy `JavaVM`, as
+  `GetJavaVM` gives), and the proxy `JavaVM` holds `JavaVMExt::runtime_` (the
+  process's Runtime). AliExpress's `libmain.so` reads `env+16` and then the
+  word after that JavaVM's table (issue #986); `tools/test_jni_proxy_layout.py`
+  checks these words on the production proxies.
   The APK's extracted library directory is a default DT_NEEDED search path.
 
 - **gesher-app** copies the APK's `lib/x86_64/*.so` into

@@ -23,6 +23,7 @@
 
 #include "jni_argument_callbacks.h"
 #include "jni_getenv_checks.h"
+#include "jni_layout_checks.h"
 
 static jclass g_class;  // gesher/Arm64Jni, a global reference
 static int g_onload_ran;
@@ -114,6 +115,7 @@ JNIEXPORT jint JNICALL Java_gesher_Arm64Jni_callbacks(JNIEnv* env, jclass cls, j
   check("GetEnv gives this JNIEnv",
         (*vm)->GetEnv(vm, (void**)&again, JNI_VERSION_1_6) == JNI_OK && again == env);
   check("GetEnv version and interface boundary", jni_getenv_contracts(vm, env));
+  check("JNIEnvExt self_/vm_ and JavaVMExt runtime_ words", jni_device_layout(env, vm));
   return failures;
 }
 

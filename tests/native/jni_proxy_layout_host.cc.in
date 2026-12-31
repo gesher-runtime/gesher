@@ -1,0 +1,143 @@
+// Copyright (C) 2026 The Gesher Authors; SPDX-License-Identifier: Apache-2.0
+// The production JNIEnv and JavaVM proxies (jni_bridge.cc) over a declared
+// boundary: a JNIEnvExt-shaped real JNIEnv, a Runtime pointer, and a
+// translator that binds every table slot to itself. What a loaded library can
+// read from the proxies it is handed is production's layout and production's
+// filling: on a device, the words after JNIEnv's table are ART's JNIEnvExt
+// `self_` (the Thread*) and `vm_` (the JavaVMExt*, which GetJavaVM gives), and
+// the word after JavaVM's table is JavaVMExt's `runtime_` (issue #986).
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <thread>
+
+// The JNI types the proxies use, as jni.h declares them.
+struct JNINativeInterface { void* slots[229]; };
+struct JNIInvokeInterface { void* slots[8]; };
+struct _JNIEnv { const JNINativeInterface* functions; };
+struct _JavaVM { const JNIInvokeInterface* functions; };
+using JNIEnv = _JNIEnv;
+using JavaVM = _JavaVM;
+using jint = int32_t;
+using jsize = int32_t;
+constexpr jint JNI_OK = 0;
+
+// ART's JNIEnvExt and JavaVMExt as far as a device's app can read them.
+struct FakeThread { int id; };
+struct FakeRuntime { int id; };
+struct FakeVmExt : _JavaVM { FakeRuntime* runtime_; };
+struct FakeEnvExt : _JNIEnv {
+  FakeThread* self_;
+  FakeVmExt* vm_;
+  uint32_t local_ref_cookie_;
+  uintptr_t locals_[64];  // the local reference table: larger than a proxy
+};
+
+static JNINativeInterface real_env_table;
+static JNIInvokeInterface real_vm_table;
+static FakeRuntime runtime_object{7};
+static std::atomic<void*> current_runtime{nullptr};
+static FakeVmExt real_vm{{&real_vm_table}, &runtime_object};
+extern "C" void* gesher_art_runtime_current() { return current_runtime.load(); }
+extern "C" jint JNI_GetCreatedJavaVMs(JavaVM** vms, jsize, jsize* count) {
+  *vms = &real_vm;
+  *count = 1;
+  return JNI_OK;
+}
+namespace gesher::arm64 {
+static bool EnsureLoaded() { return true; }
+static void* BindHostFunction(void* function) { return function; }
+}
+namespace gesher::bionic {
+static void EnterLoadedCode() {}
+}
+
+namespace {
+@PROXIES@
+void RegisterVaListSlots() {}
+}
+
+static int checks, failures;
+static void Check(const char* name, bool ok) {
+  ++checks;
+  if (!ok) { ++failures; std::printf("FAIL %s\n", name); std::fflush(stdout); }
+}
+static void* Word(const void* object, size_t index) {
+  void* value;
+  std::memcpy(&value, static_cast<const char*>(object) + index * sizeof(void*), sizeof(value));
+  return value;
+}
+
+static void CheckProxy(const char* side, JNIEnv* proxy, FakeEnvExt* real, JavaVM* vm, FakeThread* thread) {
+  char name[160];
+  auto check = [&](const char* what, bool ok) {
+    std::snprintf(name, sizeof(name), "%s: %s", side, what);
+    Check(name, ok);
+  };
+  check("a proxy, not the real JNIEnv", proxy != real && IsProxy(proxy));
+  check("its real JNIEnv", Real(proxy) == real);
+  check("env+8 is the thread, as JNIEnvExt::self_", Word(proxy, 1) == thread);
+  check("env+16 is the proxy JavaVM, as JNIEnvExt::vm_", Word(proxy, 2) == vm);
+  check("the JavaVM's table first", Word(vm, 0) != nullptr);
+  check("vm+8 is the Runtime, as JavaVMExt::runtime_", Word(vm, 1) == &runtime_object);
+  // What AliExpress's libmain.so reads (#986): env+16, then the word after
+  // that JavaVM's table. A device gives a Runtime*; it must be an address.
+  check("env->vm_->runtime_ is the Runtime",
+        Word(proxy, 2) != nullptr && Word(Word(proxy, 2), 1) == &runtime_object);
+}
+
+int main() {
+  // No JNIEnv before the Runtime: the proxies' Runtime is filled on first use
+  // after it exists, and a JavaVM handed out before is filled then too.
+  JavaVM* early = ProxyVmPtr();
+  Check("no Runtime yet: vm+8 empty", Word(early, 1) == nullptr);
+  current_runtime.store(&runtime_object);
+
+  FakeThread main_thread{1};
+  FakeEnvExt real{};
+  real.functions = &real_env_table;
+  real.self_ = &main_thread;
+  real.vm_ = &real_vm;
+  Check("a real JNIEnvExt is no proxy", !IsProxy(reinterpret_cast<JNIEnv*>(&real)));
+  Check("nor a null one", !IsProxy(nullptr));
+  // Its local reference table holds pointers and counts where a proxy keeps
+  // its tag, never its own address mixed with the tag's constant.
+  for (uintptr_t& word : real.locals_) word = reinterpret_cast<uintptr_t>(&real.locals_[0]);
+  Check("nor one whose table holds pointers", !IsProxy(reinterpret_cast<JNIEnv*>(&real)));
+
+  JNIEnv* host = Wrap(&real);
+  CheckProxy("x86-64 proxy", host, &real, ProxyVmPtr(), &main_thread);
+  Check("an early JavaVM is filled too", Word(early, 1) == &runtime_object);
+  Check("wrapping a proxy gives the same proxy", Wrap(host) == host);
+
+  JNIEnv* guest = WrapGuest(&real);
+  CheckProxy("arm64 proxy", guest, &real, GuestVmPtr(), &main_thread);
+  Check("arm64 proxy is the guest's", IsGuestEnv(guest) && !IsGuestEnv(host));
+  Check("the guest JavaVM is its own", IsGuestVm(GuestVmPtr()) && GuestVmPtr() != ProxyVmPtr());
+  Check("the x86-64 proxy still mirrors the thread", Word(host, 1) == &main_thread);
+
+  // Another thread: its own proxies, its own thread, the same JavaVMs.
+  FakeThread other_thread{2};
+  FakeEnvExt other{};
+  other.functions = &real_env_table;
+  other.self_ = &other_thread;
+  other.vm_ = &real_vm;
+  std::thread worker([&] {
+    JNIEnv* g = WrapGuest(&other);
+    CheckProxy("arm64 proxy of another thread", g, &other, GuestVmPtr(), &other_thread);
+    Check("another thread's proxy is its own", g != guest);
+    // Detached: the proxy no longer names a thread or a JavaVM.
+    Mirror(reinterpret_cast<ProxyEnv*>(g), nullptr, nullptr);
+    Check("detached: no real JNIEnv", Real(g) == nullptr);
+    Check("detached: no thread", Word(g, 1) == nullptr);
+    Check("detached: no JavaVM", Word(g, 2) == nullptr);
+  });
+  worker.join();
+  Check("this thread's proxy is unchanged by another's", Word(guest, 1) == &main_thread);
+
+  std::printf("%d checks, %d failures\n", checks, failures);
+  return failures == 0 ? 0 : 1;
+}

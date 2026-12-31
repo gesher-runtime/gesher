@@ -54,8 +54,9 @@ boundaries remain between it and ART:
     argument passes unchanged;
   - anything else: the address itself.
 - **Proxies with System V tables.** The `.so` never sees ART's `JNIEnv`: each
-  thread has a proxy `{functions, real}` whose table holds System V functions
-  that call the same entry of the real `JNIEnv`'s table (a template generates
+  thread has a proxy `{functions, self, vm, real}` whose table holds System V
+  functions that call the same entry of the real `JNIEnv`'s table (`self` and
+  `vm` are where ART's `JNIEnvExt` has them, issue #986; a template generates
   the ~200 plain ones from the `JNINativeInterface` member types). The proxy
   `JavaVM`'s `GetEnv`, `AttachCurrentThread(AsDaemon)` hand out the calling
   thread's proxy; `GetJavaVM` gives the proxy `JavaVM`; `RegisterNatives`
