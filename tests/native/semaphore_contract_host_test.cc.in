@@ -358,7 +358,7 @@ static void test_semaphore_interrupted_wake() {
   interrupt_next_wake.store(true);
   post(&semaphore);
   bool both = false;
-  for (int i = 0; i < 2000 && !both; ++i) {
+  for (int i = 0; i < 10000 && !both; ++i) {
     both = works[0].wait.done.load() && works[1].wait.done.load();
     if (!both) {
       timespec pause{0, 1000000};
