@@ -8,6 +8,7 @@
 //   /sys/devices/system/cpu/online, present, possible
 //   fds open on /proc names: fstat, readlink of /proc/self/fd/<n>, directory
 //   fds (getdents64, openat), and /proc/self/map_files
+//   /proc/<tid>: a thread of this process, as Linux resolves it
 
 #include <dirent.h>
 #include <errno.h>
@@ -34,6 +35,7 @@
 #include <gesher/fork.h>
 #include <gesher/procfs_fd.h>
 #include <gesher/process_name.h>
+#include <gesher/tid.h>
 
 namespace gesher {
 // dirent.cc, for this test: the stream slots' handles, with the fork set held.
@@ -1349,6 +1351,111 @@ static void TestStatusStatAndThreadCount() {
   if (exited != nullptr) CloseHandle(exited);
 }
 
+static bool Exists(const std::string& path, int* error) {
+  struct stat st = {};
+  errno = 0;
+  const bool found = stat(path.c_str(), &st) == 0;
+  *error = found ? 0 : errno;
+  return found;
+}
+
+// Linux resolves /proc/<tid> for every thread of the group, though readdir of
+// /proc lists only the leader: the process's directory, with the thread's
+// comm, stat and status (proc_pid_lookup). A thread of another process, an
+// exited thread or the main thread's raw Windows ID stays ENOENT.
+static void TestThreadPidDirectory() {
+  printf("Testing /proc/<tid> for a thread of this process...\n");
+  const std::string pid = std::to_string(GetCurrentProcessId());
+  HANDLE ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  HANDLE stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  CHECK(ready != nullptr && stop != nullptr);
+  if (ready == nullptr || stop == nullptr) return;
+  struct Events {
+    HANDLE ready, stop;
+  } events = {ready, stop};
+  DWORD win_tid = 0;
+  HANDLE thread = CreateThread(
+      nullptr, 0,
+      [](void* arg) -> DWORD {
+        auto* e = static_cast<Events*>(arg);
+        SetThreadDescription(GetCurrentThread(), L"tid-probe");
+        SetEvent(e->ready);
+        WaitForSingleObject(e->stop, INFINITE);
+        return 0;
+      },
+      &events, 0, &win_tid);
+  CHECK(thread != nullptr);
+  if (thread == nullptr) return;
+  CHECK(WaitForSingleObject(ready, 5000) == WAIT_OBJECT_0);
+  const std::string tid = std::to_string(gesher::LinuxTidFromWinTid(win_tid));
+  CHECK(tid != pid);
+  const std::string dir = "/proc/" + tid;
+
+  struct stat st = {}, self = {};
+  CHECK_MSG(stat(dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode), dir.c_str());
+  // The process's own times, as /proc/self's.
+  CHECK(stat(("/proc/" + pid).c_str(), &self) == 0);
+  CHECK(st.st_mtim.tv_sec == self.st_mtim.tv_sec && st.st_mtim.tv_nsec == self.st_mtim.tv_nsec);
+
+  const std::string status = ReadAll((dir + "/status").c_str());
+  CHECK_MSG(status.find("Name:\ttid-probe\n") != std::string::npos, status.c_str());
+  CHECK_MSG(status.find("\nPid:\t" + tid + "\n") != std::string::npos, status.c_str());
+  CHECK_MSG(status.find("\nTgid:\t" + pid + "\n") != std::string::npos, status.c_str());
+  CHECK(ReadAll((dir + "/comm").c_str()) == "tid-probe\n");
+  CHECK(ReadAll((dir + "/comm").c_str()) == ReadAll(("/proc/self/task/" + tid + "/comm").c_str()));
+  CHECK(ReadAll((dir + "/stat").c_str()).rfind(tid + " (tid-probe) S ", 0) == 0);
+  CHECK(ReadAll((dir + "/cmdline").c_str()) == ReadAll("/proc/self/cmdline"));
+  CHECK(!ReadAll((dir + "/maps").c_str()).empty());
+
+  // The same directory: task lists the whole group, the leader included.
+  std::set<std::string> task, proc;
+  if (DIR* d = opendir((dir + "/task").c_str())) {
+    while (struct dirent* e = readdir(d)) task.insert(e->d_name);
+    closedir(d);
+  }
+  CHECK(task.count(pid) == 1 && task.count(tid) == 1);
+  // ... but /proc lists only the leader.
+  if (DIR* d = opendir("/proc")) {
+    while (struct dirent* e = readdir(d)) proc.insert(e->d_name);
+    closedir(d);
+  }
+  CHECK(proc.count(pid) == 1 && proc.count(tid) == 0);
+
+  int error = 0;
+  // The main thread has one Linux TID, the process ID; its raw Windows ID names nothing.
+  const DWORD main_win_tid = gesher::MainThreadWinTid();
+  if (main_win_tid != 0) {
+    CHECK(!Exists("/proc/" + std::to_string(main_win_tid), &error) && error == ENOENT);
+  }
+
+  // A thread of another process: a suspended copy of this test, which runs nothing.
+  wchar_t exe[MAX_PATH];
+  STARTUPINFOW si = {};
+  si.cb = sizeof(si);
+  PROCESS_INFORMATION pi = {};
+  CHECK(GetModuleFileNameW(nullptr, exe, MAX_PATH) > 0);
+  if (CreateProcessW(exe, nullptr, nullptr, nullptr, FALSE, CREATE_SUSPENDED, nullptr, nullptr, &si, &pi)) {
+    CHECK(!Exists("/proc/" + std::to_string(pi.dwThreadId), &error) && error == ENOENT);
+    CHECK(!Exists("/proc/" + std::to_string(pi.dwThreadId) + "/status", &error) && error == ENOENT);
+    CHECK(!Exists("/proc/" + std::to_string(pi.dwProcessId), &error) && error == ENOENT);
+    TerminateProcess(pi.hProcess, 0);
+    WaitForSingleObject(pi.hProcess, 5000);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+  } else {
+    CHECK_MSG(false, "CreateProcessW of a suspended copy");
+  }
+
+  // An exited thread, while its handle (and so its ID) is still held.
+  SetEvent(stop);
+  CHECK(WaitForSingleObject(thread, 5000) == WAIT_OBJECT_0);
+  CHECK(!Exists(dir, &error) && error == ENOENT);
+  CHECK(!Exists(dir + "/status", &error) && error == ENOENT);
+  CloseHandle(thread);
+  CloseHandle(ready);
+  CloseHandle(stop);
+}
+
 int main(int argc, char** argv) {
   if (argc == 2 && strcmp(argv[1], "--boot-id") == 0) {
     std::string id = ReadAll("/proc/sys/kernel/random/boot_id");
@@ -1372,6 +1479,7 @@ int main(int argc, char** argv) {
   TestForkWhileProcReaders();
   TestForkSeesStreamHandles();
   TestStatusStatAndThreadCount();
+  TestThreadPidDirectory();
 
   if (g_failed == 0) {
     printf("procfs & sysfs contracts: all passed (%d checks)\n", g_checks);
