@@ -73,8 +73,9 @@ target_compile_options(gesher_wifi_broker PRIVATE -Wall -Wextra -Werror -fexcept
 target_link_libraries(gesher_wifi_broker PUBLIC iphlpapi mincore)
 
 # Desktop-user Bluetooth radio host for the private system server (Kind
-# kBluetoothRadio): the radio's state and switch with the Windows backend's own
-# calls (bluetooth_win.cc's ReadLocalRadio and SwitchLocalRadio). The backend's
+# kBluetoothRadio): the radio's state and switch, and classic inquiries, with the
+# Windows backend's own calls (bluetooth_win.cc's ReadLocalRadio, SwitchLocalRadio
+# and InquireLocal). The backend's
 # other files come along for its helpers; Windows' Bluetooth DLLs and combase
 # are still found at run time, never imported. The flags are the bluetooth
 # track's (framework_runtime's warning set).

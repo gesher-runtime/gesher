@@ -222,7 +222,7 @@ enum Op : uint32_t {
   // closes it.
   kWifi = 44,
   // The private system server only: its Windows Bluetooth radio's state and
-  // switch through the desktop-user media host
+  // switch, and classic inquiries, through the desktop-user media host
   // (compat/devices/brokered_bluetooth_radio_wire.h). The payload is
   // {version, 1}; the connection then carries that protocol until either end
   // closes it.

@@ -21,9 +21,10 @@ enum class Kind : uint32_t {
   // even with wiFiControl, so the desktop-user host runs wlanapi.dll calls.
   kWifi = 10,
   // The private system server's Windows Bluetooth radio, its on/off state and
-  // switch (compat/devices/brokered_bluetooth_radio_wire.h): info 1, no owner
-  // and no label. Its AppContainer has no radio control, so the desktop-user
-  // host runs Windows.Devices.Radios' calls.
+  // switch, and classic inquiries (compat/devices/brokered_bluetooth_radio_wire.h):
+  // info 1, no owner and no label. Its AppContainer has no radio control and
+  // BluetoothApis lists no radio there, so the desktop-user host runs
+  // Windows.Devices.Radios' and BluetoothFindFirstDevice's calls.
   kBluetoothRadio = 11,
 };
 struct Request {

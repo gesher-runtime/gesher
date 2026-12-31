@@ -489,12 +489,13 @@ public final class BluetoothManagerService extends Binder {
         WindowsBluetooth.Adapter adapter;
         int state;
         Map<Long, WindowsBluetooth.Device> now = new HashMap<>();
+        int[] listed = new int[1];
         for (int look = 1; ; look++) {
             adapter = WindowsBluetooth.adapter(0);
             state = stateOf(adapter);
             now.clear();
             if (state != BluetoothAdapter.STATE_ON) break;
-            for (WindowsBluetooth.Device d : WindowsBluetooth.bonded()) now.put(d.address, d);
+            for (WindowsBluetooth.Device d : WindowsBluetooth.bonded(listed)) now.put(d.address, d);
             // Windows lists no paired devices while its radio is off: if it switched off
             // while they were listed, ON with that list would broadcast BOND_NONE for every
             // paired device. Still on: the list is ON's. Otherwise look again; after
@@ -520,7 +521,12 @@ public final class BluetoothManagerService extends Binder {
             mDevices = now;
         }
         if (before == -1) {
-            SystemServer.log("bluetooth: " + adapter.describe());
+            // The first look names the paired devices Windows listed, and how the listing
+            // ended, so that "none found" reads apart from a listing that failed.
+            SystemServer.log("bluetooth: " + adapter.describe()
+                    + (state == BluetoothAdapter.STATE_ON ? "; " + now.size()
+                            + " paired device(s) (" + WindowsBluetooth.hresult(listed[0]) + ")"
+                            : ""));
         } else if (before != state) {
             SystemServer.log("bluetooth: the radio is " + (state == BluetoothAdapter.STATE_ON ? "on" : "off"));
             if (state == BluetoothAdapter.STATE_ON) {
@@ -734,8 +740,11 @@ public final class BluetoothManagerService extends Binder {
 
     private void discover() {
         try {
-            List<WindowsBluetooth.Device> found = WindowsBluetooth.inquiry(DISCOVERY_SECONDS);
-            SystemServer.log("bluetooth: discovery found " + found.size() + " device(s)");
+            int[] hr = new int[1];
+            List<WindowsBluetooth.Device> found = WindowsBluetooth.inquiry(DISCOVERY_SECONDS, hr);
+            // The HRESULT tells a failed inquiry from one that found nothing (#951).
+            SystemServer.log("bluetooth: discovery found " + found.size() + " device(s) ("
+                    + WindowsBluetooth.hresult(hr[0]) + ")");
             for (WindowsBluetooth.Device d : found) {
                 if (!mDiscovering) break;
                 Intent i = new Intent(BluetoothDevice.ACTION_FOUND);

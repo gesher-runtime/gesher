@@ -2,13 +2,14 @@
 // The installed device's Bluetooth radio broker protocol
 // (compat/devices/brokered_bluetooth_radio_wire.h) on the build host: the
 // host's dispatch and request checks, its refusal to send a malformed
-// answer, the system server's checks of each reply, and the switch's
-// outcome. Run by tools/test_bluetooth_radio_broker.py.
+// answer, the system server's checks of each reply, the switch's outcome,
+// and the classic inquiry's bounds. Run by tools/test_bluetooth_radio_broker.py.
 #include "brokered_bluetooth_radio_wire.h"
 
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <string>
 #include <vector>
 
 namespace rb = gesher::devices::bluetooth::radio_broker;
@@ -28,8 +29,15 @@ void Check(bool ok, const char* msg) {
 struct FakeRadio final : rb::Backend {
   rb::State state;
   rb::Switch answer;
-  int gets = 0, sets = 0;
+  rb::Inquiry inquiry;
+  int gets = 0, sets = 0, inquiries = 0, last_seconds = 0;
   bool last_on = false;
+
+  rb::Inquiry Inquire(int seconds) override {
+    ++inquiries;
+    last_seconds = seconds;
+    return inquiry;
+  }
 
   rb::State GetState() override {
     ++gets;
@@ -78,6 +86,34 @@ std::vector<uint8_t> SwitchBytes(uint32_t access, uint32_t result, uint32_t hr) 
   rb::PutBig32(&out, access);
   rb::PutBig32(&out, result);
   rb::PutBig32(&out, hr);
+  return out;
+}
+
+rb::Found Dev(uint64_t address, uint32_t cod, bool bonded, bool connected, std::string name) {
+  rb::Found d;
+  d.address = address;
+  d.class_of_device = cod;
+  d.bonded = bonded;
+  d.connected = connected;
+  d.name = std::move(name);
+  return d;
+}
+
+// One device as the wire lays it out.
+void PutDevice(std::vector<uint8_t>* out, uint64_t address, uint32_t cod, uint8_t flags,
+               const std::string& name, int length = -1) {
+  rb::PutBig32(out, static_cast<uint32_t>(address >> 32));
+  rb::PutBig32(out, static_cast<uint32_t>(address));
+  rb::PutBig32(out, cod);
+  rb::PutU8(out, flags);
+  rb::PutBig16(out, length < 0 ? static_cast<uint32_t>(name.size()) : static_cast<uint32_t>(length));
+  out->insert(out->end(), name.begin(), name.end());
+}
+
+std::vector<uint8_t> InquiryHead(uint32_t hr, uint32_t count) {
+  std::vector<uint8_t> out;
+  rb::PutBig32(&out, hr);
+  rb::PutBig16(&out, count);
   return out;
 }
 
@@ -217,7 +253,8 @@ int main() {
   Check(rb::Dispatch(radio, rb::kSetState, Big32(1), &reply) == rb::kInvalid, "switch flag as u32 rejected");
   Check(radio.sets == sets, "a rejected switch reaches no Windows call");
   Check(rb::Dispatch(radio, 0, {}, &reply) == rb::kInvalid, "op 0 rejected");
-  Check(rb::Dispatch(radio, 3, {}, &reply) == rb::kInvalid, "op 3 rejected");
+  Check(rb::Dispatch(radio, 3, {}, &reply) == rb::kInvalid, "op 3 (inquiry) without seconds rejected");
+  Check(rb::Dispatch(radio, 4, {10}, &reply) == rb::kInvalid, "op 4 rejected");
   Check(rb::Dispatch(radio, 0xffffffffu, {1}, &reply) == rb::kInvalid, "op ~0 rejected");
   Check(radio.sets == sets && reply.empty(), "unknown ops reach no Windows call");
 
@@ -276,6 +313,169 @@ int main() {
   Check(!rb::DecodeSwitch(StateBytes(1, 1, rb::kPathRadios, 1, 0), &answer), "a state is not a switch");
   Check(!rb::DecodeState(SwitchBytes(1, 1, 0), &state), "a switch is not a state");
 
+  // --- kInquiry: BluetoothFindFirstDevice in the host (#951).
+  constexpr uint64_t kBuds = 0x00025B00A5A5ull;
+  constexpr uint64_t kSpeaker = 0x00025B00B0B0ull;
+  constexpr int32_t kNoRadio = static_cast<int32_t>(0x80070490u);  // ERROR_NOT_FOUND
+  rb::Inquiry inquiry;
+  radio.inquiry.hr = 0;
+  radio.inquiry.devices = {Dev(kBuds, 0x240404, true, true, "Galaxy Buds3 Pro (A5A5)"),
+                           Dev(kSpeaker, 0x240414, false, false, u8"רמקול")};
+  Check(rb::Dispatch(radio, rb::kInquiry, {10}, &reply) == rb::kOk && radio.last_seconds == 10,
+        "inquiry reaches the radio with its seconds");
+  {
+    std::vector<uint8_t> want = InquiryHead(0, 2);
+    PutDevice(&want, kBuds, 0x240404, 3, "Galaxy Buds3 Pro (A5A5)");
+    PutDevice(&want, kSpeaker, 0x240414, 0, u8"רמקול");
+    Check(reply == want, "inquiry wire bytes (big-endian, UTF-8 names)");
+  }
+  Check(rb::DecodeInquiry(reply, &inquiry) && inquiry.hr == 0 && inquiry.devices.size() == 2 &&
+            inquiry.devices[0].address == kBuds && inquiry.devices[0].bonded &&
+            inquiry.devices[0].connected && inquiry.devices[0].class_of_device == 0x240404 &&
+            inquiry.devices[0].name == "Galaxy Buds3 Pro (A5A5)" && !inquiry.devices[1].bonded &&
+            !inquiry.devices[1].connected && inquiry.devices[1].name == u8"רמקול",
+        "inquiry decodes");
+  radio.inquiry.devices.clear();
+  Check(rb::Dispatch(radio, rb::kInquiry, {1}, &reply) == rb::kOk && reply == InquiryHead(0, 0) &&
+            rb::DecodeInquiry(reply, &inquiry) && inquiry.devices.empty() && inquiry.hr == 0,
+        "none found: S_OK and no devices");
+  radio.inquiry.hr = kNoRadio;
+  Check(rb::Dispatch(radio, rb::kInquiry, {30}, &reply) == rb::kOk &&
+            rb::DecodeInquiry(reply, &inquiry) && inquiry.hr == kNoRadio && inquiry.devices.empty(),
+        "a failed inquiry crosses with its HRESULT");
+  // Requests: seconds 1..30, exactly one byte.
+  const int inquiries = radio.inquiries;
+  Check(rb::Dispatch(radio, rb::kInquiry, {}, &reply) == rb::kInvalid, "inquiry without seconds rejected");
+  Check(rb::Dispatch(radio, rb::kInquiry, {0}, &reply) == rb::kInvalid, "inquiry of 0 s rejected");
+  Check(rb::Dispatch(radio, rb::kInquiry, {31}, &reply) == rb::kInvalid, "inquiry of 31 s rejected");
+  Check(rb::Dispatch(radio, rb::kInquiry, {255}, &reply) == rb::kInvalid, "inquiry of 255 s rejected");
+  Check(rb::Dispatch(radio, rb::kInquiry, {10, 0}, &reply) == rb::kInvalid, "inquiry trailing byte rejected");
+  Check(radio.inquiries == inquiries && reply.empty(), "a rejected inquiry reaches no Windows call");
+
+  // The host never sends a contradictory inquiry; it leaves out what breaks the bounds.
+  radio.inquiry.hr = kNoRadio;
+  radio.inquiry.devices = {Dev(kBuds, 0, true, true, "")};
+  Check(rb::Dispatch(radio, rb::kInquiry, {10}, &reply) == rb::kFailed && reply.empty(),
+        "a failure with devices is not sent");
+  radio.inquiry.hr = 1;  // S_FALSE
+  radio.inquiry.devices.clear();
+  Check(rb::Dispatch(radio, rb::kInquiry, {10}, &reply) == rb::kFailed, "S_FALSE is not sent");
+  radio.inquiry.hr = 0;
+  radio.inquiry.devices = {Dev(0, 0, false, false, "zero"), Dev(rb::kMaxAddress + 1, 0, false, false, "wide"),
+                           Dev(kBuds, rb::kMaxClassOfDevice + 1, false, false, "class"),
+                           Dev(kSpeaker, 0x240414, false, false, std::string("nul\0name", 8)),
+                           Dev(kSpeaker, 0x240414, true, false, "again"),
+                           Dev(kBuds, 0x240404, false, true, std::string("\xC0\xAF", 2))};
+  Check(rb::Dispatch(radio, rb::kInquiry, {10}, &reply) == rb::kOk &&
+            rb::DecodeInquiry(reply, &inquiry) && inquiry.devices.size() == 2 &&
+            inquiry.devices[0].address == kSpeaker && inquiry.devices[0].name.empty() &&
+            !inquiry.devices[0].bonded && inquiry.devices[1].address == kBuds &&
+            inquiry.devices[1].name.empty() && inquiry.devices[1].connected,
+        "bad addresses and classes left out, a repeat left out, bad names sent as none");
+  radio.inquiry.devices.clear();
+  for (uint64_t i = 1; i <= rb::kMaxInquiryDevices + 5; ++i) {
+    radio.inquiry.devices.push_back(Dev(i, 0, false, false, "d"));
+  }
+  Check(rb::Dispatch(radio, rb::kInquiry, {10}, &reply) == rb::kOk &&
+            rb::DecodeInquiry(reply, &inquiry) && inquiry.devices.size() == rb::kMaxInquiryDevices,
+        "at most 128 devices are sent");
+  radio.inquiry.devices.clear();
+  const std::string longest(rb::kMaxNameBytes, 'n');
+  for (uint64_t i = 1; i <= 100; ++i) radio.inquiry.devices.push_back(Dev(i, 0, false, false, longest));
+  Check(rb::Dispatch(radio, rb::kInquiry, {10}, &reply) == rb::kOk &&
+            reply.size() <= rb::kMaxInquiryReplyBytes && rb::DecodeInquiry(reply, &inquiry) &&
+            inquiry.devices.size() ==
+                (rb::kMaxInquiryReplyBytes - rb::kInquiryHeaderBytes) /
+                    (rb::kInquiryDeviceBytes + rb::kMaxNameBytes) &&
+            inquiry.devices.back().name == longest,
+        "at most 64 KiB are sent, whole devices only");
+  radio.inquiry.devices = {Dev(kBuds, 0, false, false, std::string(rb::kMaxNameBytes + 1, 'n')),
+                           Dev(kSpeaker, 0, false, false, u8"\U0001F3A7 \u05D0")};
+  Check(rb::Dispatch(radio, rb::kInquiry, {10}, &reply) == rb::kOk &&
+            rb::DecodeInquiry(reply, &inquiry) && inquiry.devices.size() == 2 &&
+            inquiry.devices[0].name.empty() && inquiry.devices[1].name == u8"\U0001F3A7 \u05D0",
+        "a name past 744 bytes goes as none; 4-byte UTF-8 crosses");
+
+  // The system server takes only a well-formed inquiry, whole.
+  inquiry = rb::Inquiry{};
+  inquiry.hr = 7;
+  const auto refused = [&](const std::vector<uint8_t>& bytes, const char* what) {
+    Check(!rb::DecodeInquiry(bytes, &inquiry) && inquiry.hr == 7, what);
+  };
+  refused({}, "empty inquiry refused");
+  refused({0, 0, 0, 0, 0}, "short inquiry header refused");
+  refused(InquiryHead(1, 0), "S_FALSE refused");
+  {
+    std::vector<uint8_t> b = InquiryHead(static_cast<uint32_t>(kNoRadio), 1);
+    PutDevice(&b, kBuds, 0, 0, "");
+    refused(b, "a failure with devices refused");
+  }
+  refused(InquiryHead(0, rb::kMaxInquiryDevices + 1), "129 devices refused");
+  refused(InquiryHead(0, 1), "a count past the bytes refused");
+  {
+    std::vector<uint8_t> b = InquiryHead(0, 0);
+    b.push_back(0);
+    refused(b, "trailing byte refused");
+  }
+  {
+    std::vector<uint8_t> b = InquiryHead(0, 1);
+    PutDevice(&b, kBuds, 0, 0, "x");
+    b.push_back('y');
+    refused(b, "bytes after the last device refused");
+  }
+  {
+    std::vector<uint8_t> b = InquiryHead(0, 1);
+    PutDevice(&b, 0, 0, 0, "");
+    refused(b, "address 0 refused");
+  }
+  {
+    std::vector<uint8_t> b = InquiryHead(0, 1);
+    PutDevice(&b, rb::kMaxAddress + 1, 0, 0, "");
+    refused(b, "a 49-bit address refused");
+  }
+  {
+    std::vector<uint8_t> b = InquiryHead(0, 1);
+    PutDevice(&b, kBuds, rb::kMaxClassOfDevice + 1, 0, "");
+    refused(b, "a 25-bit class refused");
+  }
+  {
+    std::vector<uint8_t> b = InquiryHead(0, 1);
+    PutDevice(&b, kBuds, 0, 4, "");
+    refused(b, "unknown flags refused");
+  }
+  {
+    std::vector<uint8_t> b = InquiryHead(0, 1);
+    PutDevice(&b, kBuds, 0, 0, "abc", 4);
+    refused(b, "a name longer than its bytes refused");
+  }
+  {
+    std::vector<uint8_t> b = InquiryHead(0, 1);
+    PutDevice(&b, kBuds, 0, 0, std::string(rb::kMaxNameBytes + 1, 'n'));
+    refused(b, "a 745-byte name refused");
+  }
+  for (const std::string& bad :
+       {std::string("\xC0\xAF", 2), std::string("\xED\xA0\x80", 3), std::string("\xF4\x90\x80\x80", 4),
+        std::string("\xE0\x80", 2), std::string("\x80", 1), std::string("a\0b", 3),
+        std::string("\xF8\x88\x80\x80\x80", 5)}) {
+    std::vector<uint8_t> b = InquiryHead(0, 1);
+    PutDevice(&b, kBuds, 0, 0, bad);
+    refused(b, "a name that is not UTF-8 (overlong, surrogate, past U+10FFFF, cut, NUL) refused");
+  }
+  {
+    std::vector<uint8_t> b = InquiryHead(0, 2);
+    PutDevice(&b, kBuds, 0, 0, "a");
+    PutDevice(&b, kBuds, 0, 1, "b");
+    refused(b, "a repeated address refused");
+  }
+  {
+    std::vector<uint8_t> b = InquiryHead(0, 0);
+    b.resize(rb::kMaxInquiryReplyBytes + 1, 0);
+    refused(b, "a reply past 64 KiB refused");
+  }
+  refused(StateBytes(1, 1, rb::kPathRadios, 1, 0), "a state is not an inquiry");
+  Check(!rb::DecodeState(InquiryHead(0, 0), &state) && !rb::DecodeSwitch(InquiryHead(0, 0), &answer),
+        "an inquiry is neither a state nor a switch");
+
   // The reader never reads past its buffer: each case is a vector of exactly
   // that size, so a read beyond it is also caught by AddressSanitizer
   // (tools/test_bluetooth_radio_broker.py --sanitize).
@@ -323,9 +523,12 @@ int main() {
   }
 
   // Frame limits.
-  Check(rb::kStateReplyBytes <= rb::kMaxReplyPayload && rb::kSwitchReplyBytes <= rb::kMaxReplyPayload,
+  Check(rb::kStateReplyBytes <= rb::kMaxReplyPayload && rb::kSwitchReplyBytes <= rb::kMaxReplyPayload &&
+            rb::kMaxInquiryReplyBytes <= rb::kMaxReplyPayload,
         "replies fit the limit");
-  Check(rb::kMaxRequestPayload == 1, "requests carry at most the switch's flag");
+  Check(rb::kInquiryHeaderBytes + rb::kInquiryDeviceBytes + rb::kMaxNameBytes <= rb::kMaxInquiryReplyBytes,
+        "one device with the longest name always fits");
+  Check(rb::kMaxRequestPayload == 1, "requests carry at most the switch's flag or the inquiry's seconds");
 
   std::printf("bluetooth radio broker wire: %d checks passed\n", checks);
   return 0;

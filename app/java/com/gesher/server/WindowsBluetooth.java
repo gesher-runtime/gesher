@@ -345,18 +345,30 @@ public final class WindowsBluetooth {
     }
 
     public static List<Device> bonded() {
+        return bonded(new int[1]);
+    }
+
+    /** Windows' paired devices; {@code hr[0]} gets the listing's HRESULT. */
+    public static List<Device> bonded(int[] hr) {
         try {
-            return devices(nativeBonded(new int[1]));
+            return devices(nativeBonded(hr));
         } catch (UnsatisfiedLinkError e) {
+            hr[0] = 0x80004001;  // E_NOTIMPL
             return new ArrayList<>();
         }
     }
 
-    /** A classic inquiry of about {@code seconds} (blocks); {@link #cancelInquiry} ends it early. */
-    public static List<Device> inquiry(int seconds) {
+    /**
+     * A classic inquiry of about {@code seconds} (blocks); {@link #cancelInquiry} ends it
+     * early. {@code hr[0]} gets its HRESULT: Windows' (BluetoothFindFirstDevice's), or on the
+     * installed device's system server, where the desktop-user media host runs it, the
+     * host's when it could not be asked.
+     */
+    public static List<Device> inquiry(int seconds, int[] hr) {
         try {
-            return devices(nativeInquiry(seconds, new int[1]));
+            return devices(nativeInquiry(seconds, hr));
         } catch (UnsatisfiedLinkError e) {
+            hr[0] = 0x80004001;  // E_NOTIMPL
             return new ArrayList<>();
         }
     }

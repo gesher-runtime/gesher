@@ -10,10 +10,11 @@
 // - RFCOMM: Winsock's AF_BTH sockets (SDP lookup by service class UUID, SDP
 //   registration of listeners with WSASetService).
 // - The installed device's system server (an AppContainer without radio
-//   control) reads and switches the radio through the desktop-user media host
+//   control, where BluetoothApis lists no radio) reads and switches the radio
+//   and runs classic inquiries through the desktop-user media host
 //   (brokered_bluetooth_radio.h) when built with
 //   GESHER_BLUETOOTH_RADIO_BROKER_CLIENT; the host makes the same calls,
-//   ReadLocalRadio and SwitchLocalRadio below.
+//   ReadLocalRadio, SwitchLocalRadio and InquireLocal below.
 
 #include <winsock2.h>
 #include <ws2bth.h>
@@ -1095,6 +1096,61 @@ bool ClassicRadioOn() {
   api.FindRadioClose(find);
   return true;
 }
+
+// A classic inquiry in this process: BluetoothFindFirstDevice with an inquiry
+// of about `seconds`, listing the paired, connected and remembered devices too.
+// Its failure is BluetoothFindFirstDevice's; none found is S_OK.
+HRESULT LocalInquiry(int seconds, const std::atomic<bool>* cancel,
+                     const std::function<void(const Device&)>& found) {
+  const ClassicApi& api = Classic();
+  if (!api.ok) return E_NOTIMPL;
+  BLUETOOTH_DEVICE_SEARCH_PARAMS params = {};
+  params.dwSize = sizeof(params);
+  params.fReturnAuthenticated = TRUE;
+  params.fReturnRemembered = TRUE;
+  params.fReturnUnknown = TRUE;
+  params.fReturnConnected = TRUE;
+  params.fIssueInquiry = TRUE;
+  // Units of 1.28 s, at most 48.
+  int units = static_cast<int>(seconds / 1.28 + 0.5);
+  params.cTimeoutMultiplier = static_cast<UCHAR>(units < 1 ? 1 : units > 48 ? 48 : units);
+  BLUETOOTH_DEVICE_INFO info = {};
+  info.dwSize = sizeof(info);
+  HBLUETOOTH_DEVICE_FIND find = api.FindFirstDevice(&params, &info);
+  if (find == nullptr) {
+    DWORD error = GetLastError();
+    return error == ERROR_NO_MORE_ITEMS ? S_OK : HRESULT_FROM_WIN32(error);
+  }
+  do {
+    if (cancel != nullptr && cancel->load()) break;
+    Device d;
+    d.address = info.Address.ullLong;
+    d.name = Utf8(info.szName);
+    d.classOfDevice = info.ulClassofDevice;
+    d.kind = kClassic;
+    d.bonded = info.fAuthenticated != FALSE;
+    d.connected = info.fConnected != FALSE;
+    found(d);
+    info = {};
+    info.dwSize = sizeof(info);
+  } while (api.FindNextDevice(find, &info));
+  api.FindDeviceClose(find);
+  return S_OK;
+}
+
+#ifdef GESHER_BLUETOOTH_RADIO_BROKER_CLIENT
+// A device the host's inquiry found, as LocalInquiry reports one.
+Device FromInquiry(const radio_broker::Found& f) {
+  Device d;
+  d.address = f.address;
+  d.name = f.name;
+  d.classOfDevice = f.class_of_device;
+  d.kind = kClassic;
+  d.bonded = f.bonded;
+  d.connected = f.connected;
+  return d;
+}
+#endif
 
 // The radio's state from the cached adapter (present): its Radio object's
 // State, or without one (Windows.Devices.Radios unavailable or denied, or not
@@ -2399,40 +2455,22 @@ class Windows final : public Backend {
 
   HRESULT Inquiry(int seconds, const std::atomic<bool>* cancel,
                   const std::function<void(const Device&)>& found) override {
-    const ClassicApi& api = Classic();
-    if (!api.ok) return E_NOTIMPL;
-    BLUETOOTH_DEVICE_SEARCH_PARAMS params = {};
-    params.dwSize = sizeof(params);
-    params.fReturnAuthenticated = TRUE;
-    params.fReturnRemembered = TRUE;
-    params.fReturnUnknown = TRUE;
-    params.fReturnConnected = TRUE;
-    params.fIssueInquiry = TRUE;
-    // Units of 1.28 s, at most 48.
-    int units = static_cast<int>(seconds / 1.28 + 0.5);
-    params.cTimeoutMultiplier = static_cast<UCHAR>(units < 1 ? 1 : units > 48 ? 48 : units);
-    BLUETOOTH_DEVICE_INFO info = {};
-    info.dwSize = sizeof(info);
-    HBLUETOOTH_DEVICE_FIND find = api.FindFirstDevice(&params, &info);
-    if (find == nullptr) {
-      DWORD error = GetLastError();
-      return error == ERROR_NO_MORE_ITEMS ? S_OK : HRESULT_FROM_WIN32(error);
+#ifdef GESHER_BLUETOOTH_RADIO_BROKER_CLIENT
+    // The installed device's system server: BluetoothApis lists no radio from its
+    // AppContainer, so every inquiry there found nothing (#951). The desktop-user
+    // media host runs it; a host that cannot be asked is the inquiry's failure.
+    if (radio_broker::Brokered()) {
+      radio_broker::Inquiry inquiry;
+      HRESULT failure = S_OK;
+      if (!radio_broker::RequestInquiry(seconds, cancel, &inquiry, &failure)) return failure;
+      for (const radio_broker::Found& f : inquiry.devices) {
+        if (cancel != nullptr && cancel->load()) break;
+        found(FromInquiry(f));
+      }
+      return static_cast<HRESULT>(inquiry.hr);
     }
-    do {
-      if (cancel != nullptr && cancel->load()) break;
-      Device d;
-      d.address = info.Address.ullLong;
-      d.name = Utf8(info.szName);
-      d.classOfDevice = info.ulClassofDevice;
-      d.kind = kClassic;
-      d.bonded = info.fAuthenticated != FALSE;
-      d.connected = info.fConnected != FALSE;
-      found(d);
-      info = {};
-      info.dwSize = sizeof(info);
-    } while (api.FindNextDevice(find, &info));
-    api.FindDeviceClose(find);
-    return S_OK;
+#endif
+    return LocalInquiry(seconds, cancel, found);
   }
 
   HRESULT RemoteUuids(uint64_t address, bool refresh, std::vector<GUID>* out) override {
@@ -2816,6 +2854,23 @@ radio_broker::Switch SwitchLocalRadio(bool on) {
   }
   s.result = result >= 0 && result <= radio_broker::kAccessMax ? result : 0;
   return s;
+}
+
+radio_broker::Inquiry InquireLocal(int seconds) {
+  radio_broker::Inquiry inquiry;
+  HRESULT hr = LocalInquiry(seconds, nullptr, [&inquiry](const Device& d) {
+    radio_broker::Found f;
+    f.address = d.address;
+    f.class_of_device = d.classOfDevice;
+    f.bonded = d.bonded;
+    f.connected = d.connected;
+    f.name = d.name;
+    inquiry.devices.push_back(std::move(f));
+  });
+  inquiry.hr = static_cast<int32_t>(hr);
+  // A failure lists nothing (the wire holds the host to that).
+  if (FAILED(hr)) inquiry.devices.clear();
+  return inquiry;
 }
 
 RadioSwitchReport LastRadioSwitch() {

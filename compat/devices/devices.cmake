@@ -9,8 +9,8 @@ target_sources(framework_runtime PRIVATE
   ${CMAKE_SOURCE_DIR}/compat/devices/bluetooth_jni.cc
   ${CMAKE_SOURCE_DIR}/compat/devices/bluetooth_test.cc
   ${CMAKE_SOURCE_DIR}/compat/devices/bluetooth_win.cc
-  # The installed device's system server reads and switches the radio through
-  # the desktop-user media host (Kind kBluetoothRadio).
+  # The installed device's system server reads and switches the radio, and runs
+  # classic inquiries, through the desktop-user media host (Kind kBluetoothRadio).
   ${CMAKE_SOURCE_DIR}/compat/devices/brokered_bluetooth_radio.cc
   ${CMAKE_SOURCE_DIR}/compat/devices/camera_frames.cc
   ${CMAKE_SOURCE_DIR}/compat/devices/caption_jni.cc

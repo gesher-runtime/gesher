@@ -1,9 +1,10 @@
 // Copyright (C) 2026 The Gesher Authors; SPDX-License-Identifier: Apache-2.0
 // Runs the production gesher-media-host.exe in Kind::kBluetoothRadio (11) mode
 // against the host's real Windows Bluetooth radio with a live policy pipe. It
-// only reads the radio's state (a PC without a radio answers "no adapter") and
-// never switches it: the one switch request it sends carries an invalid flag,
-// which the host must refuse and then end.
+// only reads the radio's state (a PC without a radio answers "no adapter"),
+// runs one classic inquiry of a second (a PC without a radio answers its
+// failure) and never switches the radio: the one switch request it sends
+// carries an invalid flag, which the host must refuse and then end.
 #include "../../compat/binder/desktop_media_wire.h"
 #include "../../compat/binder/launch_channel.h"
 #include "../../compat/devices/brokered_bluetooth_radio_wire.h"
@@ -117,6 +118,12 @@ int wmain(int argc, wchar_t** argv) {
             rb::DecodeState(reply, &state),
         "kGetState again");
 
+  // A classic inquiry as the desktop user (#951): a well-formed answer, whatever it found.
+  rb::Inquiry inquiry;
+  Check(Exchange(data.get(), rb::kInquiry, {1}, &status, &reply) && status == rb::kOk &&
+            rb::DecodeInquiry(reply, &inquiry),
+        "kInquiry reply well-formed");
+
   Check(Exchange(data.get(), rb::kSetState, {2}, &status, &reply) && status == rb::kInvalid &&
             reply.empty(),
         "invalid switch flag rejected");
@@ -128,8 +135,9 @@ int wmain(int argc, wchar_t** argv) {
   Check(waited == WAIT_OBJECT_0, "helper exits after an invalid request");
 
   std::printf("PASS: gesher-media-host Kind::kBluetoothRadio (present=%d on=%d path=%u "
-              "radio_state=%ld hr=0x%08lX, invalid_closed=true)\n",
+              "radio_state=%ld hr=0x%08lX; inquiry hr=0x%08lX found=%zu; invalid_closed=true)\n",
               state.present ? 1 : 0, state.on ? 1 : 0, static_cast<unsigned>(state.path),
-              static_cast<long>(state.radio_state), static_cast<unsigned long>(state.hr));
+              static_cast<long>(state.radio_state), static_cast<unsigned long>(state.hr),
+              static_cast<unsigned long>(inquiry.hr), inquiry.devices.size());
   return 0;
 }
