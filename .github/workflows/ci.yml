@@ -1542,6 +1542,10 @@ jobs:
         if: matrix.group == 'platform'
         run: python3 tools/test_installation_stop_failure.py
 
+      - name: Protected command exit code after its pipe closes
+        if: matrix.group == 'platform'
+        run: python3 tools/test_protected_peer_exit_code.py
+
   build-framework-assets:
     needs: [plan, source-identity]
     if: ${{ needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.selected || '[]'), 'build-framework-assets') }}

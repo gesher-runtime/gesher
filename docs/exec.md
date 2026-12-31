@@ -196,7 +196,15 @@ gesher-base's signal mailbox (`compat/bionic/process_bionic.cc`):
   exit code of 128 + signal (the posix layer's `kill` and the launcher's
   fault mapping both use it), and `waitForProcessExit` passes such codes
   through unchanged, so Java's `waitFor()` sees the same 128 + N that
-  Linux's `Process` reports.
+  Linux's `Process` reports. In the protected (installed) runtime a program's
+  runtime closes its authority connection while `exit()` runs, before Windows
+  marks the process ended. The authority then waits up to 5 seconds for that
+  exact process to end on its own, so its parent reads the program's own exit
+  status (`which su` with no match is 1, `getprop` is 0) rather than 109, the
+  broken-connection status it was terminated with before (issue #1011). A
+  process still alive after the wait is terminated with 109 as before; a
+  device stop ends the wait at once, and any other connection failure and the
+  system server are terminated at once (`tools/test_protected_peer_exit_code.py`).
 - Static executables (`ET_EXEC`, no `PT_INTERP`) and non-NDK runtimes (Go)
   are not supported (`ENOEXEC`).
 - Windows programs get the command line quoted for the CRT's rules; a

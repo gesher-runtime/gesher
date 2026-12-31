@@ -671,6 +671,7 @@ class Session {
   DWORD StartEntry(std::unique_ptr<Entry> entry, const std::wstring& binary, std::wstring arguments,
                    std::vector<std::wstring> additions, Entry** created, const char** launch_stage = nullptr);
   void Serve(Entry& entry);
+  void EndServe(Entry& entry, DWORD status);
   void Reap();
   DWORD TerminateTree(Entry& entry, DWORD code);
   DWORD Dispatch(Entry& entry, const wire::Request& request, const std::vector<std::byte>& payload, wire::Reply* reply);
@@ -2998,16 +2999,28 @@ void Session::Serve(Entry& entry) {
     status = Transfer(*entry.peer, stop_, &reply, sizeof(reply), true);
     if (request.operation == wire::Operation::kInitialize && reply.status != ERROR_SUCCESS) break;
   }
+  EndServe(entry, status);
+}
+
+void Session::EndServe(Entry& entry, DWORD status) {
   bool reported = false;
+  bool system_server = false;
   {
     std::lock_guard lock(mutex_);
     reported = entry.webview_failure;
+    system_server = entry.system_server;
   }
-  if (reported) {
-    // It is ending through its ordinary uncaught-failure path (exit 1), and its
-    // runtime may close this pipe before ExitProcess. Let that exact process
-    // finish, bounded, so that its own exit code decides the notice rather
-    // than a termination with the transport status.
+  // The guest runtime closes this pipe from its static teardown (the client's
+  // State destructor) while exit() runs, before the process object is
+  // signaled. A command (getprop, mount, which, sh) or an app ending this way
+  // keeps its own exit code for the parent's waitpid and Process.exitValue(),
+  // rather than the transport status (109) of a termination racing its exit.
+  const bool peer_closed = !system_server && (status == ERROR_BROKEN_PIPE || status == ERROR_NO_DATA);
+  if (reported || peer_closed) {
+    // A marked app is ending through its ordinary uncaught-failure path
+    // (exit 1). Let that exact process finish, bounded, so that its own exit
+    // code decides the notice and its status. A stop ends the wait at once,
+    // and a process that stays alive past the grace is terminated below.
     const HANDLE waits[] = {entry.launch->process(), stop_};
     WaitForMultipleObjects(2, waits, FALSE, app_failure::kExitGraceMilliseconds);
   }

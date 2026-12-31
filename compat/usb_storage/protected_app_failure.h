@@ -66,9 +66,11 @@ inline Admission Admit(const Caller& caller, const runtime_wire::Request& reques
 // a transport error), so a stopped, uninstalled or isolated app is never offered.
 inline constexpr uint32_t kUncaughtFailureExitCode = 1;
 
-// A marked process's runtime may close its authority pipe while it is exiting.
-// The authority waits this long for the exact process to end on its own before
-// terminating it with the transport status (which would then offer nothing).
+// A marked process's runtime may close its authority pipe while it is exiting,
+// as every guest runtime does from its static teardown. The authority waits
+// this long for the exact process to end on its own before terminating it with
+// the transport status (which would then offer nothing, and which a command's
+// parent would otherwise read as its exit code).
 inline constexpr uint32_t kExitGraceMilliseconds = 5000;
 
 struct Ended {

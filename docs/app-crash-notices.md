@@ -85,7 +85,9 @@ reports the failure to the device's authority (`kReportWebViewFailure`,
   its own record: a fixed grammar with no report path, event, process id or
   other text of the app's. If the app's runtime closes its connection while
   exiting, the authority first waits up to 5 seconds for the process to end on
-  its own, so that its own exit code decides.
+  its own, so that its own exit code decides. The same bounded wait applies to
+  every app and command process whose connection closes as it exits
+  (docs/exec.md), so a closed connection no longer turns exit code 1 into 109.
 - The notice is started as the Control Center is
   (`Session::OpenControlPanel`): the desktop user's ordinary medium-integrity
   token from their WTS logon, the install location from their uninstall record
