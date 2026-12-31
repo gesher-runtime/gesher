@@ -214,12 +214,14 @@ function Get-PanelDiagnosticsFlowDirection {
     }
     return 'LeftToRight'
 }
-# A message box in the display language's reading order. Owned by the waiting
-# window while it is still shown, so it comes up in front with it.
+# A message box of the export. Owned by the waiting window while it is still
+# shown, so it comes up in front with it. Only the messages added with the
+# waiting window (#951) follow the display language's reading order
+# ($InLanguageOrder); the existing ones keep their rendering.
 function Show-PanelDiagnosticsMessage([string] $Text, [string] $Buttons = 'OK', [string] $Icon = 'Information',
-    [string] $Default = 'None', $Owner = $null) {
+    [string] $Default = 'None', $Owner = $null, [bool] $InLanguageOrder = $false) {
     $options = [System.Windows.MessageBoxOptions]::None
-    if ((Get-PanelDiagnosticsFlowDirection) -eq 'RightToLeft') {
+    if ($InLanguageOrder -and (Get-PanelDiagnosticsFlowDirection) -eq 'RightToLeft') {
         $options = [System.Windows.MessageBoxOptions]::RtlReading -bor [System.Windows.MessageBoxOptions]::RightAlign
     }
     $caption = Get-GesherText 'cp_title'
@@ -230,6 +232,18 @@ function Show-PanelDiagnosticsMessage([string] $Text, [string] $Buttons = 'OK', 
         return [System.Windows.MessageBox]::Show([System.Windows.Window]$Owner, $Text, $caption, $button, $image, $result, $options)
     }
     return [System.Windows.MessageBox]::Show($Text, $caption, $button, $image, $result, $options)
+}
+# A line in the Control Center log (logs\control-panel.log), in Write-PanelLog's
+# format; this helper runs in a process of its own. Never fails the caller.
+function Write-PanelDiagnosticsLog([string] $Message) {
+    try {
+        $file = $script:PanelDiagnosticsLogFile
+        if (-not $file) { return }
+        $directory = Split-Path -Parent $file
+        if (-not (Test-Path -LiteralPath $directory)) { [void](New-Item -ItemType Directory -Path $directory) }
+        [IO.File]::AppendAllText($file,
+            "$([DateTime]::Now.ToString('yyyy-MM-dd HH:mm:ss')) $Message`r`n", [Text.UTF8Encoding]::new($false))
+    } catch { }
 }
 # The window shown while an export runs (#951). It only informs: it is not
 # topmost, so a UAC prompt on the normal desktop (when the secure desktop is
@@ -282,41 +296,69 @@ function New-PanelDiagnosticsWaitWindow {
     }
     return $wait
 }
-# Shows the waiting window until the worker ends, however it ends; the user
-# cannot close it before then. $Finish runs with the result and the still
-# visible window (as the owner of any message) before the window closes. If
-# the window cannot be shown, the export is still awaited and finished.
-function Wait-PanelDiagnosticsExport($Worker, [scriptblock] $Finish = $null, [int] $PollMs = 200) {
-    $state = @{ Done = $false; Result = $null }
+# Shows the waiting window until the export ends, however it ends; the user
+# cannot close it before then. $Start starts the worker only once the window
+# has rendered, and the window never activates itself afterwards, so it does
+# not take the focus from a UAC prompt shown on the normal desktop. $Finish
+# runs with the result and the still visible window (as the owner of any
+# message) before the window closes; if that fails, it runs again with no
+# owner after the window closed, so an ending is never silent. If the window
+# cannot be shown, the reason goes to the Control Center log and the export is
+# still run, awaited and finished.
+function Wait-PanelDiagnosticsExport([scriptblock] $Start, [scriptblock] $Finish = $null, [int] $PollMs = 200) {
+    $state = @{ Done = $false; Result = $null; Worker = $null; Started = $false; FinishFailed = $false }
+    $begin = {
+        $state.Started = $true
+        try { $state.Worker = & $Start } catch {
+            $state.Result = [pscustomobject]@{ Outcome = 'Failed'; Message = [string]$_.Exception.Message }
+        }
+    }
+    $finishWith = {
+        param($owner)
+        if (-not $Finish) { return }
+        try { & $Finish $state.Result $owner } catch {
+            if ($owner) { $state.FinishFailed = $true }
+            else { Write-PanelDiagnosticsLog "diagnostics export message: $($_.Exception.Message)" }
+        }
+    }
     $wait = $null
-    try { $wait = New-PanelDiagnosticsWaitWindow } catch { }
+    try { $wait = New-PanelDiagnosticsWaitWindow } catch {
+        Write-PanelDiagnosticsLog "diagnostics waiting window: $($_.Exception.Message)"
+    }
     if ($wait) {
-        $wait.Add_Closing({ param($source, $e) if (-not $state.Done) { $e.Cancel = $true } })
-        $wait.Add_Loaded({ [void]$wait.Activate() })
         $timer = [System.Windows.Threading.DispatcherTimer]::new()
         $timer.Interval = [TimeSpan]::FromMilliseconds($PollMs)
+        $wait.Add_Closing({ param($source, $e) if (-not $state.Done) { $e.Cancel = $true } })
+        $wait.Add_ContentRendered({
+            if ($state.Started) { return }
+            & $begin
+            $timer.Start()
+        })
         $timer.Add_Tick({
-            if (-not $Worker.Handle.IsCompleted) { return }
+            if (-not $state.Result -and -not $state.Worker.Handle.IsCompleted) { return }
             $timer.Stop()
             try {
-                $state.Result = Receive-PanelDiagnosticsExport $Worker
-                if ($Finish) { & $Finish $state.Result $wait }
+                if (-not $state.Result) { $state.Result = Receive-PanelDiagnosticsExport $state.Worker }
+                & $finishWith $wait
             } catch { } finally {
                 $state.Done = $true
                 $wait.Close()
             }
         })
-        $timer.Start()
-        try { [void]$wait.ShowDialog() } catch { } finally { $timer.Stop() }
+        try { [void]$wait.ShowDialog() } catch {
+            Write-PanelDiagnosticsLog "diagnostics waiting window: $($_.Exception.Message)"
+        } finally { $timer.Stop() }
+        if ($state.FinishFailed) { & $finishWith $null }
     }
     if (-not $state.Done) {
         $state.Done = $true
         if ($wait) { try { $wait.Close() } catch { } }
+        if (-not $state.Started) { & $begin }
         if (-not $state.Result) {
-            [void]$Worker.Handle.AsyncWaitHandle.WaitOne()
-            $state.Result = Receive-PanelDiagnosticsExport $Worker
-            if ($Finish) { & $Finish $state.Result $null }
+            [void]$state.Worker.Handle.AsyncWaitHandle.WaitOne()
+            $state.Result = Receive-PanelDiagnosticsExport $state.Worker
         }
+        & $finishWith $null
     }
     return $state.Result
 }
@@ -325,7 +367,7 @@ function Wait-PanelDiagnosticsExport($Worker, [scriptblock] $Finish = $null, [in
 function Show-PanelDiagnosticsOutcome($Result, $Owner = $null) {
     switch ($Result.Outcome) {
         'Partial' { [void](Show-PanelDiagnosticsMessage (Get-GesherText 'cp_logs_partial') 'OK' 'Warning' 'None' $Owner) }
-        'Cancelled' { [void](Show-PanelDiagnosticsMessage (Get-GesherText 'cp_logs_cancelled') 'OK' 'Information' 'None' $Owner) }
+        'Cancelled' { [void](Show-PanelDiagnosticsMessage (Get-GesherText 'cp_logs_cancelled') 'OK' 'Information' 'None' $Owner $true) }
         'Failed' {
             [void](Show-PanelDiagnosticsMessage (Get-GesherText 'cp_open_logs_failed' @($Result.Message)) 'OK' 'Error' 'None' $Owner)
         }
@@ -335,17 +377,20 @@ if ($Action) {
     $ErrorActionPreference = 'Stop'
     Add-Type -AssemblyName PresentationFramework
     . (Join-Path $PSScriptRoot 'gesher-ui.ps1')
+    if ($ProfileRoot) { $script:PanelDiagnosticsLogFile = Join-Path $ProfileRoot 'logs/control-panel.log' }
     try {
         if ($Action -eq 'Open') {
             $message = Get-PanelLogsOpenMessage $PSScriptRoot $ProfileRoot
             if ($null -eq $message) { exit 0 }
-            $answer = Show-PanelDiagnosticsMessage $message 'YesNo' 'Information'
+            $answer = [System.Windows.MessageBox]::Show($message,
+                (Get-GesherText 'cp_title'), 'YesNo', 'Information')
             if ($answer -ne 'Yes') { exit 0 }
         }
         # Filtered is the default, including the Open fallback and error dialogs.
         # A full archive needs a separate explicit choice on every export.
         $mode = 'Filtered'
-        $choice = Show-PanelDiagnosticsMessage (Get-GesherText 'cp_logs_choose_mode') 'YesNoCancel' 'Question' 'Yes'
+        $choice = [System.Windows.MessageBox]::Show((Get-GesherText 'cp_logs_choose_mode'),
+            (Get-GesherText 'cp_title'), 'YesNoCancel', 'Question', 'Yes')
         if ($choice -eq 'Cancel') { exit 0 }
         if ($choice -eq 'No') { $mode = 'Full' }
         $picker = [Microsoft.Win32.SaveFileDialog]::new()
@@ -354,8 +399,10 @@ if ($Action) {
         if (-not $picker.ShowDialog()) { exit 0 }
         # The waiting window stays up while the export runs (UAC included) and
         # its outcome message comes up over it, then it closes on every path.
-        $worker = Start-PanelDiagnosticsExport $PSScriptRoot $ProfileRoot $picker.FileName $mode (Join-Path $PSScriptRoot 'gesher-diagnostics.ps1')
-        $result = Wait-PanelDiagnosticsExport $worker { param($result, $owner) Show-PanelDiagnosticsOutcome $result $owner }
+        $helper = Join-Path $PSScriptRoot 'gesher-diagnostics.ps1'
+        $result = Wait-PanelDiagnosticsExport { Start-PanelDiagnosticsExport $PSScriptRoot $ProfileRoot $picker.FileName $mode $helper } {
+            param($result, $owner) Show-PanelDiagnosticsOutcome $result $owner
+        }
         # A declined approval creates no archive; its message was shown.
         if ($result.Outcome -eq 'Cancelled') { exit 0 }
         if ($result.Outcome -eq 'Failed') { exit 1 }
@@ -364,7 +411,8 @@ if ($Action) {
         # A declined location lookup (Open) produces no archive and no notice.
         exit 0
     } catch {
-        [void](Show-PanelDiagnosticsMessage (Get-GesherText 'cp_open_logs_failed' @($_.Exception.Message)) 'OK' 'Error')
+        [void][System.Windows.MessageBox]::Show((Get-GesherText 'cp_open_logs_failed' @($_.Exception.Message)),
+            (Get-GesherText 'cp_title'), 'OK', 'Error')
         exit 1
     }
 }

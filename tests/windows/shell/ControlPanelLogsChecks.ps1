@@ -774,23 +774,25 @@ LSID=g.SAFE_MARKER
         [void]$worker.Handle.AsyncWaitHandle.WaitOne(120000)
         $background = Receive-PanelDiagnosticsExport $worker
         if ($background.Outcome -cne 'Failed' -or -not $background.Message) { throw 'A worker that cannot load must end as Failed' }
-        # The message for each ending, in the display language's order.
+        # The message for each ending. Only the new cancelled message follows
+        # the display language's reading order; the existing ones keep theirs.
         $script:Shown = [Collections.Generic.List[object]]::new()
         function Show-PanelDiagnosticsMessage([string] $Text, [string] $Buttons = 'OK', [string] $Icon = 'Information',
-            [string] $Default = 'None', $Owner = $null) {
-            $script:Shown.Add([pscustomobject]@{ Text = $Text; Icon = $Icon; Owner = $Owner })
+            [string] $Default = 'None', $Owner = $null, [bool] $InLanguageOrder = $false) {
+            $script:Shown.Add([pscustomobject]@{ Text = $Text; Icon = $Icon; Owner = $Owner; InLanguageOrder = $InLanguageOrder })
         }
         $owner = [pscustomobject]@{ Name = 'wait window' }
         Show-PanelDiagnosticsOutcome ([pscustomobject]@{ Outcome = 'Complete'; Message = '' }) $owner
         if ($script:Shown.Count) { throw 'A complete export must show no message (Explorer selects the file)' }
         $expected = @(
-            @('Partial', '', 'cp_logs_partial|', 'Warning'),
-            @('Cancelled', '', 'cp_logs_cancelled|', 'Information'),
-            @('Failed', 'disk full', 'cp_open_logs_failed|disk full', 'Error'))
+            @('Partial', '', 'cp_logs_partial|', 'Warning', $false),
+            @('Cancelled', '', 'cp_logs_cancelled|', 'Information', $true),
+            @('Failed', 'disk full', 'cp_open_logs_failed|disk full', 'Error', $false))
         foreach ($case in $expected) {
             $script:Shown.Clear()
             Show-PanelDiagnosticsOutcome ([pscustomobject]@{ Outcome = $case[0]; Message = $case[1] }) $owner
             if ($script:Shown.Count -ne 1 -or $script:Shown[0].Text -cne $case[2] -or $script:Shown[0].Icon -cne $case[3] -or
+                $script:Shown[0].InLanguageOrder -ne $case[4] -or
                 -not [object]::ReferenceEquals($script:Shown[0].Owner, $owner)) {
                 throw "The $($case[0]) export message changed"
             }
@@ -803,6 +805,44 @@ LSID=g.SAFE_MARKER
         if ($script:GesherUiCatalog.messages.cp_logs_export_wait.en -notmatch 'shield' -or
             -not $script:GesherUiCatalog.messages.cp_logs_export_wait.he.Contains([string]::new([char[]]@(0x05D4, 0x05DE, 0x05D2, 0x05DF)))) {
             throw 'The waiting text must point to the flashing UAC shield'
+        }
+        # The path in the failure message stays one isolated run in either
+        # reading order (cp_open_logs_failed wraps it in U+2068/U+2069).
+        $failedText = $script:GesherUiCatalog.messages.cp_open_logs_failed
+        foreach ($text in @($failedText.en, $failedText.he)) {
+            if (-not $text.Contains([string][char]0x2068 + '{0}' + [char]0x2069)) { throw 'The export failure must isolate its path' }
+        }
+        # A window that cannot be built is logged in the Control Center log;
+        # the export still starts, is awaited and its message shown (no owner).
+        $realWaitWindow = ${function:New-PanelDiagnosticsWaitWindow}
+        ${function:New-PanelDiagnosticsWaitWindow} = { throw 'fixture: no display' }
+        $script:PanelDiagnosticsLogFile = Join-Path $scratch 'panel log/control-panel.log'
+        try {
+            $finished = @{ Calls = 0; Owner = 'unset'; Result = $null }
+            $result = Wait-PanelDiagnosticsExport {
+                $fake = [PowerShell]::Create()
+                $null = $fake.AddScript("[pscustomobject]@{ Outcome = 'Partial'; Message = '' }")
+                [pscustomobject]@{ PowerShell = $fake; Handle = $fake.BeginInvoke() }
+            } { param($result, $owner) $finished.Calls++; $finished.Owner = $owner; $finished.Result = $result } 50
+            if ($result.Outcome -cne 'Partial' -or $finished.Calls -ne 1 -or $null -ne $finished.Owner -or
+                $finished.Result.Outcome -cne 'Partial') {
+                throw 'Without the waiting window the export must still finish with its message'
+            }
+            $log = [IO.File]::ReadAllText($script:PanelDiagnosticsLogFile)
+            if ($log -notmatch '(?m)^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d diagnostics waiting window: fixture: no display\r$') {
+                throw "A waiting window that cannot be built must be logged: $log"
+            }
+            # A worker that cannot start ends as Failed, with its message.
+            $finished = @{ Calls = 0; Owner = 'unset'; Result = $null }
+            $result = Wait-PanelDiagnosticsExport { throw 'fixture: no runspace' } {
+                param($result, $owner) $finished.Calls++; $finished.Result = $result
+            } 50
+            if ($result.Outcome -cne 'Failed' -or $result.Message -cne 'fixture: no runspace' -or $finished.Calls -ne 1) {
+                throw 'A worker that cannot start must end as Failed with its message'
+            }
+        } finally {
+            ${function:New-PanelDiagnosticsWaitWindow} = $realWaitWindow
+            $script:PanelDiagnosticsLogFile = $null
         }
         $script:GesherUiLanguage = 'he'
         if ((Get-PanelDiagnosticsFlowDirection) -cne 'RightToLeft') { throw 'Hebrew export windows must read right to left' }
@@ -818,20 +858,30 @@ LSID=g.SAFE_MARKER
             }
             $wait.Close()
             $script:GesherUiLanguage = 'en'
-            # The window closes on every ending, after its message, and its
-            # result is the worker's.
+            # The worker starts once, after the window rendered (so the window
+            # never takes the focus from a UAC prompt that follows); the window
+            # closes on every ending, after its message, and its result is the
+            # worker's.
             foreach ($ending in @('Complete', 'Partial', 'Cancelled', 'Failed')) {
-                $fake = [PowerShell]::Create()
-                $null = $fake.AddScript("Start-Sleep -Milliseconds 600; [pscustomobject]@{ Outcome = '$ending'; Message = 'fixture' }")
-                $worker = [pscustomobject]@{ PowerShell = $fake; Handle = $fake.BeginInvoke() }
-                $finished = @{ Result = $null; Owner = $null; Visible = $false }
-                $result = Wait-PanelDiagnosticsExport $worker {
+                $finished = @{ Result = $null; Owner = $null; Visible = $false; Starts = 0; Rendered = $false }
+                $result = Wait-PanelDiagnosticsExport {
+                    $finished.Starts++
+                    # $wait is the waiting function's window (dynamic scope).
+                    $finished.Rendered = ($wait -is [System.Windows.Window]) -and $wait.IsVisible
+                    $fake = [PowerShell]::Create()
+                    $null = $fake.AddScript("Start-Sleep -Milliseconds 600; [pscustomobject]@{ Outcome = '$ending'; Message = 'fixture' }")
+                    [pscustomobject]@{ PowerShell = $fake; Handle = $fake.BeginInvoke() }
+                } {
                     param($result, $owner)
                     $finished.Result = $result
                     $finished.Owner = $owner
                     if ($owner) { $finished.Visible = $owner.IsVisible }
                 } 50
                 if ($result.Outcome -cne $ending -or $finished.Result.Outcome -cne $ending) { throw "The waiting window lost the $ending result" }
+                if ($finished.Starts -ne 1) { throw "The $ending export must start exactly once" }
+                if ([Environment]::UserInteractive -and -not $finished.Rendered) {
+                    throw "The $ending export must start only once the waiting window is shown"
+                }
                 if ([Environment]::UserInteractive -and (-not ($finished.Owner -is [System.Windows.Window]) -or -not $finished.Visible)) {
                     throw "The $ending message must come up over the visible waiting window"
                 }
