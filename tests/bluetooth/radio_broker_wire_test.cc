@@ -3,7 +3,8 @@
 // (compat/devices/brokered_bluetooth_radio_wire.h) on the build host: the
 // host's dispatch and request checks, its refusal to send a malformed
 // answer, the system server's checks of each reply, the switch's outcome,
-// and the classic inquiry's bounds. Run by tools/test_bluetooth_radio_broker.py.
+// the classic inquiry's bounds, and the RFCOMM connect, listen and answer
+// encodings (#966). Run by tools/test_bluetooth_radio_broker.py.
 #include "brokered_bluetooth_radio_wire.h"
 
 #include <cstdint>
@@ -528,7 +529,167 @@ int main() {
         "replies fit the limit");
   Check(rb::kInquiryHeaderBytes + rb::kInquiryDeviceBytes + rb::kMaxNameBytes <= rb::kMaxInquiryReplyBytes,
         "one device with the longest name always fits");
-  Check(rb::kMaxRequestPayload == 1, "requests carry at most the switch's flag or the inquiry's seconds");
+  Check(rb::kMaxRequestPayload == rb::kRfcommListenHeaderBytes + rb::kMaxServiceNameBytes &&
+            rb::kRfcommConnectBytes <= rb::kMaxRequestPayload,
+        "requests carry at most a listener's request with the longest name");
+
+  // --- RFCOMM requests (#966): taken by the host's loop, never by Dispatch.
+  for (uint32_t op : {rb::kRfcommConnect, rb::kRfcommListen}) {
+    Check(rb::Dispatch(radio, op, {}, &reply) == rb::kInvalid && reply.empty(),
+          "Dispatch takes no RFCOMM request");
+  }
+  {
+    rb::Uuid spp = {0x00, 0x00, 0x11, 0x01, 0x00, 0x00, 0x10, 0x00,
+                    0x80, 0x00, 0x00, 0x80, 0x5F, 0x9B, 0x34, 0xFB};
+    rb::RfcommConnect c;
+    c.address = 0x0011223344AAull;
+    c.uuid = spp;
+    c.channel = 0;
+    c.secure = true;
+    std::vector<uint8_t> bytes;
+    Check(rb::EncodeRfcommConnect(c, &bytes) && bytes.size() == rb::kRfcommConnectBytes, "connect encodes");
+    std::vector<uint8_t> expected = {0x00, 0x00, 0x00, 0x11, 0x22, 0x33, 0x44, 0xAA};
+    expected.insert(expected.end(), spp.begin(), spp.end());
+    expected.push_back(0);
+    expected.push_back(1);
+    Check(bytes == expected, "connect wire bytes: address (big-endian), UUID, channel, secure");
+    rb::RfcommConnect d;
+    Check(rb::DecodeRfcommConnect(bytes, &d) && d.address == c.address && d.uuid == spp &&
+              d.channel == 0 && d.secure,
+          "connect decodes");
+    for (uint8_t channel : {1, 30}) {
+      c.channel = channel;
+      Check(rb::EncodeRfcommConnect(c, &bytes) && rb::DecodeRfcommConnect(bytes, &d) &&
+                d.channel == channel,
+            "a channel 1..30 round-trips");
+    }
+    c.channel = 31;
+    Check(!rb::EncodeRfcommConnect(c, &bytes) && bytes.empty(), "channel 31 is not sent");
+    c.channel = 3;
+    for (uint64_t address : {uint64_t{0}, rb::kMaxAddress + 1}) {
+      c.address = address;
+      Check(!rb::EncodeRfcommConnect(c, &bytes), "an address of 0 or past 48 bits is not sent");
+    }
+    c.address = 0x0011223344AAull;
+    Check(rb::EncodeRfcommConnect(c, &bytes), "a valid connect again");
+    std::vector<uint8_t> bad = bytes;
+    bad[rb::kRfcommConnectBytes - 1] = 2;
+    Check(!rb::DecodeRfcommConnect(bad, &d), "secure is 0 or 1");
+    bad = bytes;
+    bad[rb::kRfcommConnectBytes - 2] = 31;
+    Check(!rb::DecodeRfcommConnect(bad, &d), "a channel past 30 is refused");
+    bad = bytes;
+    for (int i = 0; i < 8; ++i) bad[i] = 0;
+    Check(!rb::DecodeRfcommConnect(bad, &d), "address 0 is refused");
+    bad = bytes;
+    bad[1] = 1;
+    Check(!rb::DecodeRfcommConnect(bad, &d), "an address past 48 bits is refused");
+    bad = bytes;
+    bad.pop_back();
+    Check(!rb::DecodeRfcommConnect(bad, &d), "a short connect is refused");
+    bad = bytes;
+    bad.push_back(0);
+    Check(!rb::DecodeRfcommConnect(bad, &d), "a long connect is refused");
+  }
+  {
+    rb::RfcommListen l;
+    l.secure = false;
+    l.uuid[15] = 7;
+    l.name = "Chat \xd7\xa9\xd7\x9c\xd7\x95\xd7\x9d";
+    std::vector<uint8_t> bytes;
+    Check(rb::EncodeRfcommListen(l, &bytes) &&
+              bytes.size() == rb::kRfcommListenHeaderBytes + l.name.size() && bytes[0] == 0 &&
+              bytes[16] == 7 && bytes[17] == 0 && bytes[18] == l.name.size(),
+          "listen encodes: secure, UUID, the name's length (big-endian) and the name");
+    rb::RfcommListen m;
+    Check(rb::DecodeRfcommListen(bytes, &m) && !m.secure && m.uuid == l.uuid && m.name == l.name,
+          "listen decodes");
+    l.name.clear();
+    Check(rb::EncodeRfcommListen(l, &bytes) && rb::DecodeRfcommListen(bytes, &m) && m.name.empty(),
+          "an empty name");
+    l.name.assign(rb::kMaxServiceNameBytes, 'n');
+    Check(rb::EncodeRfcommListen(l, &bytes) && rb::DecodeRfcommListen(bytes, &m) &&
+              m.name.size() == rb::kMaxServiceNameBytes && bytes.size() == rb::kMaxRequestPayload,
+          "the longest name");
+    l.name.push_back('n');
+    Check(!rb::EncodeRfcommListen(l, &bytes) && bytes.empty(), "a longer name is not sent");
+    for (const char* name : {"a\0b", "\xc0\x80", "\xed\xa0\x80", "\xff"}) {
+      l.name.assign(name, name[0] == 'a' ? 3 : std::char_traits<char>::length(name));
+      Check(!rb::EncodeRfcommListen(l, &bytes), "a name that is not UTF-8 without NUL is not sent");
+    }
+    l.name = "ok";
+    Check(rb::EncodeRfcommListen(l, &bytes), "a valid listen again");
+    std::vector<uint8_t> bad = bytes;
+    bad[0] = 2;
+    Check(!rb::DecodeRfcommListen(bad, &m), "secure is 0 or 1");
+    bad = bytes;
+    bad[18] = 3;
+    Check(!rb::DecodeRfcommListen(bad, &m), "a name longer than its bytes is refused");
+    bad = bytes;
+    bad.push_back('x');
+    Check(!rb::DecodeRfcommListen(bad, &m), "bytes after the name are refused");
+    bad = bytes;
+    bad[19] = 0;
+    Check(!rb::DecodeRfcommListen(bad, &m), "a NUL in the name is refused");
+    bad.assign(bytes.begin(), bytes.begin() + 18);
+    Check(!rb::DecodeRfcommListen(bad, &m), "a short listen is refused");
+    bad.assign(rb::kRfcommListenHeaderBytes, 0);
+    bad[17] = 0x03;
+    bad[18] = 0x01;  // 769 bytes
+    bad.resize(rb::kRfcommListenHeaderBytes + 769, 'n');
+    Check(!rb::DecodeRfcommListen(bad, &m), "a name past the limit is refused");
+  }
+  {
+    std::vector<uint8_t> bytes;
+    rb::RfcommAnswer a;
+    a.hr = 0;
+    a.channel = 5;
+    Check(rb::EncodeRfcommAnswer(a, &bytes) && bytes == std::vector<uint8_t>({0, 0, 0, 0, 0, 5}),
+          "an answer: S_OK, no step, the channel");
+    rb::RfcommAnswer b;
+    Check(rb::DecodeRfcommAnswer(bytes, &b) && b.hr == 0 && b.channel == 5 && b.step == 0,
+          "it decodes");
+    a.hr = static_cast<int32_t>(0x8007271Du);  // HRESULT_FROM_WIN32(WSAEACCES)
+    a.step = rb::kStepBind;
+    a.channel = 0;
+    Check(rb::EncodeRfcommAnswer(a, &bytes) && rb::DecodeRfcommAnswer(bytes, &b) &&
+              b.hr == a.hr && b.step == rb::kStepBind && b.channel == 0,
+          "a failure with its step");
+    a.hr = 0;
+    a.step = rb::kStepNone;
+    a.channel = 0;
+    Check(rb::EncodeRfcommAnswer(a, &bytes) && rb::DecodeRfcommAnswer(bytes, &b) && b.hr == 0 &&
+              b.channel == 0,
+          "S_OK without a channel: a connection whose channel Windows did not tell");
+    a.hr = static_cast<int32_t>(0x8007271Du);
+    a.step = rb::kStepBind;
+    const struct {
+      int32_t hr;
+      uint8_t step, channel;
+    } invalid[] = {
+        {0, 0, 31}, {0, rb::kStepBind, 5}, {a.hr, rb::kStepNone, 0},
+        {a.hr, rb::kStepBind, 1}, {a.hr, rb::kStepHost, 0}, {1, 0, 5}, {1, rb::kStepBind, 0},
+    };
+    for (const auto& v : invalid) {
+      rb::RfcommAnswer c;
+      c.hr = v.hr;
+      c.step = v.step;
+      c.channel = v.channel;
+      Check(!rb::EncodeRfcommAnswer(c, &bytes) && bytes.empty(), "a contradictory answer is not sent");
+      std::vector<uint8_t> raw;
+      rb::PutBig32(&raw, static_cast<uint32_t>(v.hr));
+      raw.push_back(v.step);
+      raw.push_back(v.channel);
+      Check(!rb::DecodeRfcommAnswer(raw, &b), "nor taken");
+    }
+    Check(!rb::DecodeRfcommAnswer({0, 0, 0, 0, 0}, &b), "a short answer is refused");
+    Check(!rb::DecodeRfcommAnswer({0, 0, 0, 0, 0, 5, 0}, &b), "a long answer is refused");
+    Check(std::string(rb::RfcommStepName(rb::kStepBind)) == "bind" &&
+              std::string(rb::RfcommStepName(rb::kStepRegister)) == "WSASetService" &&
+              std::string(rb::RfcommStepName(rb::kStepHost)) == "media host" &&
+              std::string(rb::RfcommStepName(200)) == "none",
+          "step names for the log");
+  }
 
   std::printf("bluetooth radio broker wire: %d checks passed\n", checks);
   return 0;

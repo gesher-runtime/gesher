@@ -3223,10 +3223,12 @@ void ServeWifi(HANDLE pipe, In in) {
 // The private system server's Windows Bluetooth radio. Its AppContainer has the
 // bluetooth capability but no radio control: Windows.Devices.Radios denies it
 // RequestAccessAsync/SetStateAsync (E_ACCESSDENIED) and the radio's state, and
-// BluetoothApis lists no radio there for a classic inquiry, so the closed
-// desktop-user media host reads and switches the radio and runs inquiries
-// (brokered_bluetooth_radio_wire.h) and binderd hands it this connection (one
-// host per connection: an inquiry has a connection of its own).
+// BluetoothApis lists no radio there for a classic inquiry, and Winsock
+// refuses AF_BTH sockets there (#966), so the closed desktop-user media host
+// reads and switches the radio, runs inquiries and makes RFCOMM sockets
+// (brokered_bluetooth_radio_wire.h, brokered_bluetooth_rfcomm.h) and binderd
+// hands it this connection (one host per connection: an inquiry, an RFCOMM
+// socket and a listener each have a connection of their own).
 // BluetoothManagerService and BluetoothRequests keep every Android check and
 // the user's consent.
 void ServeBluetoothRadio(HANDLE pipe, In in) {

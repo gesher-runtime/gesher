@@ -7,16 +7,21 @@
 // radio off and could never turn it on. binderd therefore starts the
 // desktop-user media host (Kind kBluetoothRadio) and relays this protocol
 // between it and the system server. Only the radio's on/off state, its
-// switch, and a classic inquiry's result cross it (BluetoothApis'
-// BluetoothFindFirstDevice lists no radio, and so no device, from the
-// AppContainer: #951); BluetoothManagerService and BluetoothRequests keep
-// every Android permission check and the user's consent.
+// switch, a classic inquiry's result (BluetoothApis' BluetoothFindFirstDevice
+// lists no radio, and so no device, from the AppContainer: #951) and RFCOMM
+// sockets cross it (Winsock refuses AF_BTH sockets there with WSAEACCES:
+// #966): a connection that asks kRfcommConnect or kRfcommListen becomes that
+// socket's (or listener's) relay (brokered_bluetooth_rfcomm.h).
+// BluetoothManagerService and BluetoothRequests keep every Android permission
+// check and the user's consent.
 //
 // This header has no Windows dependency so its framing, dispatch and reply
 // checks run in host tests (tools/test_bluetooth_radio_broker.py). Frames are
 // host-endian headers ({magic, op_or_status, bytes}) around big-endian
 // payloads.
 #pragma once
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -36,11 +41,25 @@ enum Op : uint32_t {
   // <- {hr:i32, count:u16, count x {address:u64, class:u32, flags:u8 (1 bonded,
   //     2 connected), name_bytes:u16, name (UTF-8)}}
   kInquiry = 3,
+  // RFCOMM (#966), each on a connection (a host) of its own, which then
+  // carries the socket's bytes (brokered_bluetooth_rfcomm.h):
+  // -> {address:u64, uuid:16, channel:u8 (0: by uuid, else 1..kMaxRfcommChannel),
+  //     secure:u8}; <- RfcommAnswer {hr:i32, step:u8, channel:u8}
+  kRfcommConnect = 4,
+  // -> {secure:u8, uuid:16, name_bytes:u16, name (UTF-8)}; <- RfcommAnswer
+  kRfcommListen = 5,
 };
 
 inline constexpr int32_t kOk = 0, kFailed = 1, kInvalid = 2;
 
-inline constexpr uint32_t kMaxRequestPayload = 1;
+// An RFCOMM listener's SDP name: at most 256 UTF-16 units (BluetoothBroker's
+// MAX_SERVICE_NAME) as UTF-8.
+inline constexpr uint32_t kMaxServiceNameBytes = 256 * 3;
+inline constexpr uint32_t kMaxRfcommChannel = 30;
+inline constexpr uint32_t kRfcommConnectBytes = 8 + 16 + 1 + 1;
+inline constexpr uint32_t kRfcommListenHeaderBytes = 1 + 16 + 2;  // before its name
+inline constexpr uint32_t kRfcommAnswerBytes = 4 + 1 + 1;
+inline constexpr uint32_t kMaxRequestPayload = kRfcommListenHeaderBytes + kMaxServiceNameBytes;
 inline constexpr uint32_t kStateReplyBytes = 3 + 2 * 4;
 inline constexpr uint32_t kSwitchReplyBytes = 3 * 4;
 // An inquiry: at most this long (Windows takes it in units of 1.28 s), at most
@@ -111,8 +130,7 @@ struct Inquiry {
 
 // Well-formed UTF-8 (no overlong forms, surrogates or code points past
 // U+10FFFF) without NUL.
-inline bool ValidName(const std::string& name) {
-  if (name.size() > kMaxNameBytes) return false;
+inline bool ValidUtf8(const std::string& name) {
   const auto* p = reinterpret_cast<const uint8_t*>(name.data());
   const size_t n = name.size();
   for (size_t i = 0; i < n;) {
@@ -142,6 +160,11 @@ inline bool ValidName(const std::string& name) {
     i += extra + 1;
   }
   return true;
+}
+
+// A device's name: ValidUtf8 and at most kMaxNameBytes.
+inline bool ValidName(const std::string& name) {
+  return name.size() <= kMaxNameBytes && ValidUtf8(name);
 }
 
 inline bool ValidFound(const Found& d) {
@@ -340,6 +363,147 @@ inline bool DecodeInquiry(const std::vector<uint8_t>& reply, Inquiry* out) {
   return true;
 }
 
+// --- RFCOMM (#966) ---
+
+// A UUID in its text order (the GUID's Data1, Data2 and Data3 big-endian).
+using Uuid = std::array<uint8_t, 16>;
+
+struct RfcommConnect {
+  uint64_t address = 0;  // 1..kMaxAddress
+  Uuid uuid{};           // the SDP lookup's service class (channel 0)
+  uint8_t channel = 0;   // 0: by uuid, else the channel itself
+  bool secure = false;   // authentication and encryption
+};
+
+struct RfcommListen {
+  bool secure = false;
+  Uuid uuid{};
+  std::string name;  // UTF-8, may be empty
+};
+
+// Where an RFCOMM connect or listen failed: the Winsock call, for the log. The
+// host's steps cross the wire; the system server's own (reaching the host) do not.
+enum RfcommStep : uint8_t {
+  kStepNone = 0,
+  kStepStartup = 1,   // WSAStartup or ws2_32's functions
+  kStepSocket = 2,    // socket(AF_BTH)
+  kStepSecurity = 3,  // setsockopt SO_BTH_AUTHENTICATE / SO_BTH_ENCRYPT
+  kStepBind = 4,
+  kStepListen = 5,
+  kStepName = 6,      // getsockname (the listener's channel)
+  kStepRegister = 7,  // WSASetService (the SDP record)
+  kStepConnect = 8,   // connect (and its SDP lookup)
+  kStepMaxWire = kStepConnect,
+  kStepHost = 9,      // the system server could not reach the host, or its answer was not valid
+};
+
+inline const char* RfcommStepName(uint8_t step) {
+  switch (step) {
+    case kStepStartup: return "startup";
+    case kStepSocket: return "socket";
+    case kStepSecurity: return "security";
+    case kStepBind: return "bind";
+    case kStepListen: return "listen";
+    case kStepName: return "getsockname";
+    case kStepRegister: return "WSASetService";
+    case kStepConnect: return "connect";
+    case kStepHost: return "media host";
+    default: return "none";
+  }
+}
+
+// S_OK with the socket's channel (a listener's 1..30; a connection's, or 0 when
+// Windows did not tell it), or a failure, the step that failed and no channel.
+struct RfcommAnswer {
+  int32_t hr = 0;
+  uint8_t step = kStepNone;
+  uint8_t channel = 0;
+};
+
+inline bool ValidRfcommAnswer(const RfcommAnswer& a) {
+  // A connection's channel is 0 when Windows did not tell it (one made by UUID).
+  if (a.hr == 0) return a.step == kStepNone && a.channel <= kMaxRfcommChannel;
+  return a.hr < 0 && a.step >= kStepStartup && a.step <= kStepMaxWire && a.channel == 0;
+}
+
+inline void PutUuid(std::vector<uint8_t>* out, const Uuid& uuid) {
+  out->insert(out->end(), uuid.begin(), uuid.end());
+}
+
+inline bool EncodeRfcommConnect(const RfcommConnect& c, std::vector<uint8_t>* out) {
+  out->clear();
+  if (c.address == 0 || c.address > kMaxAddress || c.channel > kMaxRfcommChannel) return false;
+  PutBig32(out, static_cast<uint32_t>(c.address >> 32));
+  PutBig32(out, static_cast<uint32_t>(c.address));
+  PutUuid(out, c.uuid);
+  PutU8(out, c.channel);
+  PutU8(out, c.secure ? 1 : 0);
+  return true;
+}
+inline bool DecodeRfcommConnect(const std::vector<uint8_t>& request, RfcommConnect* out) {
+  if (request.size() != kRfcommConnectBytes) return false;
+  Reader reader(request.data(), request.size());
+  int32_t high = 0, low = 0;
+  std::string uuid;
+  uint8_t secure = 0;
+  RfcommConnect c;
+  if (!reader.GetBig32(&high) || !reader.GetBig32(&low) || !reader.GetBytes(16, &uuid) ||
+      !reader.GetU8(&c.channel) || !reader.GetU8(&secure) || !reader.Done() || secure > 1)
+    return false;
+  c.address = (uint64_t{static_cast<uint32_t>(high)} << 32) | static_cast<uint32_t>(low);
+  std::copy(uuid.begin(), uuid.end(), c.uuid.begin());
+  c.secure = secure != 0;
+  if (c.address == 0 || c.address > kMaxAddress || c.channel > kMaxRfcommChannel) return false;
+  *out = c;
+  return true;
+}
+
+inline bool EncodeRfcommListen(const RfcommListen& l, std::vector<uint8_t>* out) {
+  out->clear();
+  if (l.name.size() > kMaxServiceNameBytes || !ValidUtf8(l.name)) return false;
+  PutU8(out, l.secure ? 1 : 0);
+  PutUuid(out, l.uuid);
+  PutBig16(out, static_cast<uint32_t>(l.name.size()));
+  out->insert(out->end(), l.name.begin(), l.name.end());
+  return true;
+}
+inline bool DecodeRfcommListen(const std::vector<uint8_t>& request, RfcommListen* out) {
+  if (request.size() < kRfcommListenHeaderBytes || request.size() > kMaxRequestPayload)
+    return false;
+  Reader reader(request.data(), request.size());
+  uint8_t secure = 0;
+  uint16_t length = 0;
+  std::string uuid;
+  RfcommListen l;
+  if (!reader.GetU8(&secure) || secure > 1 || !reader.GetBytes(16, &uuid) ||
+      !reader.GetBig16(&length) || length > kMaxServiceNameBytes ||
+      !reader.GetBytes(length, &l.name) || !reader.Done() || !ValidUtf8(l.name))
+    return false;
+  l.secure = secure != 0;
+  std::copy(uuid.begin(), uuid.end(), l.uuid.begin());
+  *out = std::move(l);
+  return true;
+}
+
+inline bool EncodeRfcommAnswer(const RfcommAnswer& a, std::vector<uint8_t>* out) {
+  out->clear();
+  if (!ValidRfcommAnswer(a)) return false;
+  PutBig32(out, static_cast<uint32_t>(a.hr));
+  PutU8(out, a.step);
+  PutU8(out, a.channel);
+  return true;
+}
+inline bool DecodeRfcommAnswer(const std::vector<uint8_t>& reply, RfcommAnswer* out) {
+  if (reply.size() != kRfcommAnswerBytes) return false;
+  Reader reader(reply.data(), reply.size());
+  RfcommAnswer a;
+  if (!reader.GetBig32(&a.hr) || !reader.GetU8(&a.step) || !reader.GetU8(&a.channel) ||
+      !reader.Done() || !ValidRfcommAnswer(a))
+    return false;
+  *out = a;
+  return true;
+}
+
 struct Backend {
   virtual ~Backend() = default;
   virtual State GetState() = 0;
@@ -348,8 +512,10 @@ struct Backend {
   virtual Inquiry Inquire(int seconds) = 0;
 };
 
-// One request: kInvalid for an unknown op or a payload that is not exactly
-// the op's (the host then closes the connection), kFailed when the backend's
+// One request: kInvalid for an unknown op (kRfcommConnect and kRfcommListen
+// are not requests of this kind: the host's loop takes them) or a payload that
+// is not exactly the op's (the host then closes the connection), kFailed when
+// the backend's
 // answer breaks ValidState/ValidSwitch or EncodeInquiry's rules (nothing is
 // sent but the status).
 inline int32_t Dispatch(Backend& backend, uint32_t op, const std::vector<uint8_t>& request,
