@@ -69,6 +69,7 @@ STEP_GROUPS = {
     'App crash diagnosis and best-effort reporting contracts': 'platform',
     'Protected startup timing diagnostics': 'platform',
     'Protected installation fence after a failed stop': 'platform',
+    'Protected command exit code after its pipe closes': 'platform',
 }
 
 # All executable source references were checked before mapping these entry points.
@@ -186,6 +187,7 @@ SCRIPT_GROUPS = {
     'tools/test_portable_shell.py': {'java'},
     'tools/test_preferred_languages.py': {'platform'},
     'tools/test_print_stub_contracts.py': {'java'},
+    'tools/test_protected_peer_exit_code.py': {'platform'},
     'tools/test_pthread_attribute_contracts.py': {'native'},
     'tools/test_pthread_clock_contracts.py': {'native'},
     'tools/test_raw_syscall_contracts.py': {'native'},
