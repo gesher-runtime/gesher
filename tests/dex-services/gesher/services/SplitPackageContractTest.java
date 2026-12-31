@@ -221,7 +221,7 @@ public final class SplitPackageContractTest {
                     "base-required", "core-typed", "base-required-signed", "base-signed", "core-signed",
                     "entry-signed", "entry-revised-signed", "core-typed-signed", "core-major-signed",
                     "foreign-signed", "core-foreign-signer-signed", "core-foreign-abi-signed",
-                    "foreign-incompatible-signed", "core-native"}) {
+                    "foreign-incompatible-signed", "core-native", "core-armeabi"}) {
                 try (java.io.InputStream in = zip.getInputStream(zip.getEntry(name + ".apk"))) {
                     inputs.put(name, in.readAllBytes());
                 }
@@ -311,6 +311,7 @@ public final class SplitPackageContractTest {
             require(expected.getCause() instanceof SecurityException, "External cluster failed for the wrong reason");
         }
         invalidUpdates(data, inputs, good, pm, installer, install);
+        bundleAbiRefusal(data, inputs, good, pm, installer, install);
         for (String extension : new String[]{".xapk", ".apkm", ".APK+"}) {
             File equivalent = cluster(data, "equivalent", extension, good);
             result = (String[]) install.invoke(installer, equivalent.getPath());
@@ -1520,6 +1521,38 @@ public final class SplitPackageContractTest {
             return Arrays.equals(registry, Files.readAllBytes(new File(data, "system/packages.list").toPath()))
                     && Arrays.equals(generations, codeGenerations(data));
         }
+    }
+
+    /**
+     * An XAPK whose native code is only 32-bit ARM is refused as a device refuses it, and the
+     * refusal names the user's file: the base.apk staged from the bundle is not theirs (#979).
+     */
+    private static void bundleAbiRefusal(File data, Map<String, byte[]> inputs, Map<String, byte[]> good,
+            PackageManagerService pm, Object installer, Method install) throws Exception {
+        byte[] registry = Files.readAllBytes(new File(data, "system/packages.list").toPath());
+        ApkPackage before = pm.get(PACKAGE);
+        Map<String, byte[]> files = new LinkedHashMap<>(good);
+        files.put("split_z_core.apk", inputs.get("core-armeabi"));
+        File bundle = cluster(data, "thirty-two-bit", ".xapk", files);
+        try {
+            install.invoke(installer, bundle.getPath());
+            throw new AssertionError("An armeabi-v7a-only XAPK replaced the working install");
+        } catch (InvocationTargetException expected) {
+            Throwable cause = expected.getCause();
+            String message = cause.getMessage();
+            require(cause instanceof IllegalArgumentException && message != null
+                            && message.startsWith("INSTALL_FAILED_NO_MATCHING_ABIS: thirty-two-bit.xapk"
+                                    + " has native code only for armeabi-v7a; "),
+                    "An armeabi-v7a-only XAPK was refused without naming the bundle: " + cause);
+            require(!message.contains("base.apk"),
+                    "The ABI refusal named the staged base.apk instead of the bundle: " + message);
+        }
+        require(pm.get(PACKAGE) == before && Arrays.equals(registry,
+                Files.readAllBytes(new File(data, "system/packages.list").toPath())),
+                "A refused armeabi-v7a-only XAPK changed the published package/registry");
+        File[] generations = new File(data, "app").listFiles();
+        require(generations != null && generations.length == 1,
+                "A refused armeabi-v7a-only XAPK left a partial code generation");
     }
 
     private static void invalidUpdates(File data, Map<String, byte[]> inputs, Map<String, byte[]> good,

@@ -878,9 +878,10 @@ final class Installer {
             if (foreign != null) {
                 // Native code only for ABIs Gesher cannot run (32-bit armeabi-v7a, x86):
                 // refused, as a device refuses it, instead of an app whose libraries
-                // never load (and an update that replaces a working install).
+                // never load (and an update that replaces a working install). The message
+                // names the user's file: a bundle's source is by now its staged base.apk.
                 String message = "INSTALL_FAILED_NO_MATCHING_ABIS: "
-                        + source.getName() + " has native code only for "
+                        + original.getName() + " has native code only for "
                         + String.join(", ", foreign) + "; Gesher runs "
                         + String.join(" and ", NativeLibs.SUPPORTED)
                         + " (use the app's arm64-v8a, x86_64 or universal APK)";
