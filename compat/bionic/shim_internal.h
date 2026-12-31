@@ -217,7 +217,9 @@ void DeliverPendingSignals();
 // handlers ran (kNoHandler, kHandlersRestart: all with SA_RESTART,
 // kHandlersWithoutRestart: one without).
 // InterruptibleAddressWait is WaitOnAddress (true: woken, false: timed out)
-// that also wakes, after running the signals, for such a signal.
+// that also wakes, after running the signals, for such a signal; its form
+// with `handlers` also says which handlers ran then (as DeliverAfterInterrupt),
+// for a caller that fails with EINTR as Linux would (sem_wait).
 ::gesher_futex_interrupt* AttachSignalInterrupt();
 void DetachSignalInterrupt();
 constexpr int kNoHandler = 0, kHandlersRestart = 1, kHandlersWithoutRestart = 2;
@@ -228,6 +230,8 @@ int DeliverAfterInterrupt();
 int BlockingRecordLock(int fd, int command, void* lock);
 bool InterruptibleAddressWait(volatile void* address, const void* compare, size_t size,
                               unsigned long ms);
+bool InterruptibleAddressWait(volatile void* address, const void* compare, size_t size,
+                              unsigned long ms, int* handlers);
 
 // fork for translated arm64 code (process_bionic.cc, ADR 0092). The locks are
 // in gesher-base's fork set (gesher/fork.h); in the child, while they are

@@ -1014,9 +1014,14 @@ see "After that" for what is left._
   code). A thread-directed signal the target does not block also interrupts
   its futex wait (`syscall(SYS_futex, FUTEX_WAIT*)`: the handler runs, then an
   untimed wait restarts under `SA_RESTART`; a timed one, or one whose handler
-  lacks `SA_RESTART`, returns `EINTR`, as Linux's restart rules give) and the
-  shim's pthread waits (a spurious wake after the handler), through
-  `gesher/futex_interrupt.h`. x86-64
+  lacks `SA_RESTART`, returns `EINTR`, as Linux's restart rules give), the
+  shim's pthread waits (a spurious wake after the handler) and its semaphore
+  waits, process-private and shared alike, through
+  `gesher/futex_interrupt.h`. A semaphore wait fails with `EINTR` as bionic's
+  does: `sem_timedwait`, `sem_timedwait_monotonic_np` and `sem_clockwait`
+  after any handler; `sem_wait` after a handler without `SA_RESTART`, in a
+  program that targets API 24 or later (earlier ones keep waiting, as every
+  wait does when no handler ran); an interrupted wait takes no count. x86-64
   code cannot be interrupted, and other blocking calls take the signal only at
   a delivery point. Not done: **synchronous signals from faults** (`SIGSEGV`,
   `SIGBUS`, `SIGFPE`, `SIGILL`, `SIGTRAP`) do not reach the `.so`'s handlers
