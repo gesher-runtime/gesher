@@ -92,6 +92,12 @@ cp "$work/fixtures/core.apk" "$work/fixtures/core-foreign-abi.apk"
 (cd "$work/foreign-abi" && jar -u -M -f "$(native "$work/fixtures/core-foreign-abi.apk")" lib)
 cp "$work/fixtures/foreign.apk" "$work/fixtures/foreign-abi.apk"
 (cd "$work/foreign-abi" && jar -u -M -f "$(native "$work/fixtures/foreign-abi.apk")" lib)
+# A feature split whose only native code is 32-bit ARM, as in a 32-bit-only XAPK (#979):
+# the refusal must name the user's bundle, not the base.apk staged from it.
+mkdir -p "$work/armeabi/lib/armeabi-v7a"
+printf 'armeabi-v7a only fixture\n' > "$work/armeabi/lib/armeabi-v7a/libsplitprobe.so"
+cp "$work/fixtures/core.apk" "$work/fixtures/core-armeabi.apk"
+(cd "$work/armeabi" && jar -u -M -f "$(native "$work/fixtures/core-armeabi.apk")" lib)
 # An x86_64 library in a feature split: the installer extracts it read-only into
 # lib/x86_64 and makes it read-only again at boot when it lost the attribute (#986).
 mkdir -p "$work/native/lib/x86_64"
