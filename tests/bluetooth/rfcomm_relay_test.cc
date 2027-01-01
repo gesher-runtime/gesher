@@ -212,28 +212,35 @@ class Harness {
         in.swap(to_host_);
         cut = cut_;
       }
-      std::lock_guard host_lock(host_mu_);
-      if (!in.empty() &&
-          !parser.Feed(in.data(), in.size(), [this](uint32_t t, const uint8_t* p, size_t n) {
-            return host_.OnFrame(t, p, n);
-          })) {
-        host_failed_.store(true);
-        std::lock_guard lock(mu_);
-        cut_ = true;
-        break;
-      }
-      if (cut) break;
-      host_.Pump(&out);
-      if (!out.empty()) {
-        std::lock_guard lock(mu_);
-        if (cut_) break;
-        to_client_.insert(to_client_.end(), out.begin(), out.end());
-      } else {
-        bool accept;
-        std::vector<uint32_t> r, w;
+      bool accept;
+      std::vector<uint32_t> r, w;
+      {
+        std::lock_guard host_lock(host_mu_);
+        if (!in.empty() &&
+            !parser.Feed(in.data(), in.size(), [this](uint32_t t, const uint8_t* p, size_t n) {
+              return host_.OnFrame(t, p, n);
+            })) {
+          host_failed_.store(true);
+          std::lock_guard lock(mu_);
+          cut_ = true;
+          break;
+        }
+        if (cut) break;
+        host_.Pump(&out);
+        if (!out.empty()) {
+          std::lock_guard lock(mu_);
+          if (cut_) break;
+          to_client_.insert(to_client_.end(), out.begin(), out.end());
+          continue;
+        }
         host_.Interest(&accept, &r, &w);
-        sockets_.Wait(accept, r, w, 1);
       }
+      // Without host_mu_: OnHost gets its turn here. Held across the wait, the
+      // lock was free only for the instant between two turns, and a std::mutex
+      // is not fair: an OnHost woken then could find it taken again turn after
+      // turn, until a draining stream's kDrainMs had passed and it was closed
+      // before the test ever saw it drain.
+      sockets_.Wait(accept, r, w, 1);
     }
     // As RelayRfcomm: the connection ended, and every stream drains.
     {
@@ -241,19 +248,21 @@ class Harness {
       host_.Detach();
     }
     for (;;) {
-      std::lock_guard host_lock(host_mu_);
-      if (host_.streams() == 0 || stop_.load()) break;
-      std::vector<uint8_t> out;
-      const bool moved = host_.Pump(&out);
-      if (!out.empty()) {
-        std::fprintf(stderr, "FAIL: a frame after the connection ended\n");
-        std::exit(1);
-      }
-      if (moved) continue;
       bool accept;
       std::vector<uint32_t> r, w;
-      host_.Interest(&accept, &r, &w);
-      sockets_.Wait(accept, r, w, 1);
+      {
+        std::lock_guard host_lock(host_mu_);
+        if (host_.streams() == 0 || stop_.load()) break;
+        std::vector<uint8_t> out;
+        const bool moved = host_.Pump(&out);
+        if (!out.empty()) {
+          std::fprintf(stderr, "FAIL: a frame after the connection ended\n");
+          std::exit(1);
+        }
+        if (moved) continue;
+        host_.Interest(&accept, &r, &w);
+      }
+      sockets_.Wait(accept, r, w, 1);  // without host_mu_, as above
     }
     host_done_.store(true);
   }
