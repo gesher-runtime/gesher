@@ -80,7 +80,8 @@ struct Launch {
 // Finds `argv[0]` as execvp would (PATH: the calling process's, as the JDK
 // does), with relative paths against `dir`, and fills `launch`. Returns 0, or
 // a Linux errno: ENOENT (not found), EACCES (a directory, or not readable),
-// ENOEXEC (not a format Gesher runs), E2BIG (command line too long).
+// ENOEXEC (not a format Gesher runs), E2BIG (command line too long). In the
+// protected runtime an su name is ENOENT unless FindAllInPath would report it.
 int PrepareLaunch(const std::vector<std::string>& argv, const std::string& dir, Launch* launch);
 
 // The same with `path` as PATH's value (the shell's own PATH variable).

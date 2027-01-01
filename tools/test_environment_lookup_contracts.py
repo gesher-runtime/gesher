@@ -24,6 +24,7 @@ def main():
     parser.add_argument('--negative-control', action='store_true', help='Restore the observed empty-on-error behavior; the same checks must fail')
     parser.add_argument('--negative-role-control', action='store_true', help='Remove the protected system-server discovery guard; the same role checks must fail')
     parser.add_argument('--negative-grant-control', action='store_true', help='Remove the media-grant su discovery guard; the same grant checks must fail')
+    parser.add_argument('--negative-launch-control', action='store_true', help='Remove the media-grant su launch guard; the same launch checks must fail')
     args = parser.parse_args()
     temporary = tempfile.TemporaryDirectory(prefix='gesher-environment-lookup-') if args.output is None else None
     args.output = args.output or Path(temporary.name)
@@ -47,16 +48,28 @@ def main():
         grant_guard = 'gesher::usb_block::Attached()'
         assert source.count(grant_guard) == 1
         source = source.replace(grant_guard, 'true')
+    if args.negative_launch_control:
+        launch_guard = 'if (!SuRouteVisible()) return kENOENT;'
+        assert source.count(launch_guard) == 1
+        source = source.replace(launch_guard, '')
     first = source[source.index('bool IsSlash('):source.index('// What a file is,')]
     selection = source[source.index('bool IsShName('):source.index('\n}  // namespace\n\nstd::wstring Widen(')]
     public = source[source.index('std::wstring LauncherPath('):source.index('\nbool IsToolName(')]
     block = source[source.index('std::wstring EnvironmentBlock('):source.index('\nint ExitStatus(')]
+    tool_name = source[source.index('bool IsToolName('):source.index('\n', source.index('bool IsToolName('))]
+    # toybox which as gesher-exec runs it, verbatim but for its stdout, which
+    # the checks read back, and $PATH, which comes from the PATH fixture.
+    tools = (args.source_root / 'compat/elf/exec/gesher_tools.cc').read_text()
+    which = tools[tools.index('int Which('):tools.index('// --- mount')]
+    assert which.count('std::fflush(stdout);') == 1 and 'EnvOr("PATH", "")' in which
+    which = which.replace('std::fprintf(', 'WhichPrint(').replace('std::fflush(stdout);', '')
     header = args.source_root / 'compat/posix/include/gesher/environment_utf16.h'
     reserved = args.source_root / 'compat/posix/include/gesher/reserved_names.h'
     protected_policy = (args.source_root / 'compat/usb_storage/protected_tool_paths.h').read_text()
     protected_policy = protected_policy[protected_policy.index('namespace gesher::usb_storage {'):]
     preamble = r'''
     #include <algorithm>
+    #include <cstdarg>
     #include <cerrno>
     #include <cstdint>
     #include <cstdio>
@@ -173,6 +186,11 @@ def main():
       media_grant = false; grant_queries = 0;
       probes = 0; errno = 0;
     }
+    static std::string Which(const std::vector<std::string>& args, int* status) {
+      gesher::exec::which_output.clear();
+      *status = gesher::exec::Which(args);
+      return gesher::exec::which_output;
+    }
     int main() {
       namespace ex = gesher::exec;
       files[L".\\victim.exe"] = "MZ";
@@ -255,7 +273,32 @@ def main():
       for (const char* alias : {"/system/bin/su", "/system/xbin/su", "/bin/su"})
         hidden = hidden && ex::FindAllInPath(alias, ".").empty();
       Check("app without media grant discovers no explicit su path", hidden);
+      // Running su without the grant fails as on an unrooted phone: ENOENT
+      // (sh: "su: not found", 127; ProcessBuilder: error=2), not the
+      // authority's EACCES, and a PATH file named su is never probed instead.
+      probes = 0;
+      launch = {}; result = ex::PrepareLaunch({"su", "-c", "id"}, "", &launch);
+      Check("app without media grant cannot run su (ENOENT)", result == ex::kENOENT && launch.kind.empty());
+      launch = {}; result = ex::PrepareLaunchInPath({"su"}, "", ".", &launch);
+      Check("app without media grant gets ENOENT for su in a shell PATH", result == ex::kENOENT && probes == 0);
+      bool refused = true;
+      for (const char* alias : {"/system/bin/su", "/system/xbin/su", "/bin/su"}) {
+        launch = {};
+        refused = refused && ex::PrepareLaunchProgram(alias, {alias}, "", false, &launch) == ex::kENOENT &&
+            launch.kind.empty();
+      }
+      Check("app without media grant cannot run an explicit su path", refused && probes == 0);
+      int which_status = -1;
+      Check("which su without media grant prints nothing and exits 1",
+          Which({"su"}, &which_status).empty() && which_status == 1);
       media_grant = true;
+      launch = {}; result = ex::PrepareLaunch({"su", "-c", "id"}, "", &launch);
+      Check("app with media grant runs su through the authority route",
+          result == 0 && launch.kind == "su" && launch.application == L"C:\\fixture\\gesher-exec.exe");
+      launch = {}; result = ex::PrepareLaunchProgram("/system/xbin/su", {"su"}, "", false, &launch);
+      Check("app with media grant runs an explicit su path", result == 0 && launch.kind == "su");
+      Check("which su with media grant prints the route",
+          Which({"su"}, &which_status) == "/system/bin/su\n" && which_status == 0);
       Check("authenticated app discovers its protected su route",
           ex::FindAllInPath("su", ".") == std::vector<std::string>{"/system/bin/su"});
       Check("authenticated app retains explicit protected su spelling",
@@ -269,12 +312,18 @@ def main():
       protected_uid = 0; protected_gid = 0;
       Check("granted su child still discovers su",
           ex::FindAllInPath("su", ".") == std::vector<std::string>{"/system/bin/su"});
+      launch = {}; result = ex::PrepareLaunch({"su"}, "", &launch);
+      Check("granted su child still runs su", result == 0 && launch.kind == "su");
       media_grant = false;
       Check("UID 0 without a live grant discovers no su", ex::FindAllInPath("su", ".").empty());
+      launch = {}; result = ex::PrepareLaunch({"su"}, "", &launch);
+      Check("UID 0 without a live grant cannot run su (ENOENT)", result == ex::kENOENT);
       media_grant = true;
       protected_system_server = true; protected_uid = 1000; protected_gid = 1000;
       Check("system server cannot discover reserved su through PATH",
           ex::FindAllInPath("su", ".").empty());
+      launch = {}; result = ex::PrepareLaunch({"su"}, "", &launch);
+      Check("system server cannot run su (ENOENT)", result == ex::kENOENT && launch.kind.empty());
       Check("system server cannot discover explicit protected su",
           ex::FindAllInPath("/system/xbin/su", ".").empty());
       protected_system_server = false; protected_uid = 0; protected_gid = 0; media_grant = false;
@@ -295,7 +344,23 @@ def main():
       return failures ? 1 : 0;
     }
     '''
-    generated = preamble + first + selection + '\n}\n' + public + '\n' + block + checks
+    which_host = r'''
+    static std::string which_output;
+    namespace {
+    std::string EnvOr(const char* name, const char* fallback) {
+      return std::strcmp(name, "PATH") == 0 && process_path != nullptr ? process_path : fallback;
+    }
+    __attribute__((format(printf, 2, 3))) void WhichPrint(FILE* stream, const char* format, ...) {
+      char text[512];
+      va_list list;
+      va_start(list, format);
+      std::vsnprintf(text, sizeof(text), format, list);
+      va_end(list);
+      if (stream == stdout) which_output += text;
+    }
+    '''
+    generated = (preamble + first + selection + '\n}\n' + public + '\n' + block + '\n' + tool_name + '\n' +
+                 which_host + which + '\n}\n' + checks)
     (args.output / 'exec_spawn_snapshot.cc').write_text(source)
     (args.output / 'check.cc').write_text(generated)
     command = shlex.split(args.cxx) + ['-std=c++20', '-O1', '-g', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function', str(args.output / 'check.cc'), '-o', str(args.output / 'check')]
@@ -308,6 +373,7 @@ def main():
     if args.negative_control: print('Focused empty-on-error mutation; this is not historical source.')
     if args.negative_role_control: print('Focused system-server guard mutation; this is not Windows execution.')
     if args.negative_grant_control: print('Focused media-grant guard mutation; this is not Windows execution.')
+    if args.negative_launch_control: print('Focused su launch guard mutation; this is not Windows execution.')
     print(run.stdout + run.stderr, end='')
     if temporary is not None: temporary.cleanup()
     return run.returncode

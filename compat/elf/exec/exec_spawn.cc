@@ -465,6 +465,10 @@ int PrepareProgram(const std::string& prog, const std::vector<std::string>& argv
                    int depth, bool search, Launch* launch, const std::string* path_override) {
   if (argv.empty() || prog.empty()) return kENOENT;
   if (IsSuName(prog) && gesher::usb_storage::ProtectedRuntimeEnabled()) {
+    // Without the grant su does not exist, as on an unrooted phone (#1011):
+    // ENOENT, not the authority's refusal, and PATH is not searched in its
+    // place. The authority still checks the grant when it starts a su child.
+    if (!SuRouteVisible()) return kENOENT;
     launch->kind = "su";
     launch->application = LauncherPath();
     launch->command_line.clear();
@@ -601,7 +605,9 @@ std::vector<std::string> FindAllInPath(const std::string& name, const std::strin
     // aliases and admission, and cannot substitute a PATH file when a sealed
     // helper is missing, malformed or denied for the authenticated identity.
     if (IsSuName(name)) {
-      if (SuRouteVisible()) found.push_back(name.find('/') == std::string::npos ? "/system/bin/" + name : name);
+      if (SuRouteVisible()) {
+        found.push_back(name.find('/') == std::string::npos ? "/system/bin/" + name : name);
+      }
       // This reports the protected route's existence only. The authority
       // validates live media consent when it actually launches a su child.
       // Without the grant su stays unreported and PATH is not searched.

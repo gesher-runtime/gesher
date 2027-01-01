@@ -165,10 +165,15 @@ gesher-base's signal mailbox (`compat/bionic/process_bionic.cc`):
   app sees what an unrooted phone shows: `which su` prints nothing and exits 1,
   as root checks such as RootBeer's expect (issue #1011). The grant is read at
   each lookup, so a revoked or expired grant hides `su` at once. Running `su`
-  is unchanged: the authority starts it only under that grant and otherwise
-  refuses it (`EACCES`). Gesher installs no `su` file, so `stat`, `access`
-  and `File.exists` of the `su` paths give `ENOENT`, and `command -v`/`type`
-  search only `$PATH`.
+  follows the same check: without the grant, exec of any `su` alias fails
+  with `ENOENT` and `$PATH` is not searched in its place, so sh prints
+  `su: not found` and exits 127 and `ProcessBuilder` throws `error=2, No
+  such file or directory`, as on an unrooted phone. With the grant it goes to
+  the authority, which checks the grant again before it starts the child.
+  Gesher installs no `su` file, so `stat`, `access` and `File.exists` of the
+  `su` paths give `ENOENT`, and `command -v`/`type` search only `$PATH`. So
+  even for an app with the grant, `command -v su` and `type su` print nothing
+  while `which su` prints the route (existing behavior).
   Bare aliases print `/system/bin/<alias>`; an explicit supported path keeps
   its spelling. A missing or denied sealed helper has no PATH substitute, and
   a hidden `su` is not replaced by a PATH file of that name.
