@@ -11,7 +11,7 @@
 // check names the first call that fails, so a log shows which part of the
 // isolated process's environment TSF is missing. A thread-local hook needs
 // DESKTOP_HOOKCONTROL on the thread's desktop; the isolated app's desktop
-// grant (PrepareRuntimeDesktop) does not include it.
+// grant (PrepareRuntimeDesktop) includes it since issue #915's change.
 //
 // The thread must be in a COM apartment. The check activates TSF on it and
 // deactivates it again, so it is meant for a thread of its own (the WebView

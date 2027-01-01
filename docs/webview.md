@@ -817,14 +817,21 @@ there too (`gesher-ime: TSF attach failed 0x80004005 at <step>`). Unisolated,
 the same app works. Chromium has no switch that creates the bridge without TSF;
 whether a WebView2 feature controls the unchecked call is not known.
 
-The isolated app's desktop handle lacks `DESKTOP_HOOKCONTROL`
-(`PrepareRuntimeDesktop`), and a thread-local window hook needs it. Whether
-TSF fails for that reason is not established yet. To find out, when an
-isolated app creates its first WebView2 environment, a thread of its own
-checks whether it can set a window hook and start TSF as Chromium does
-(`compat/input/text_services_check.h`) and logs the result. Nothing waits for
-that thread, so the WebView's thread is never held up by the check, and the
-line can come after the environment's own:
+Both reporters' logs on 0.4.6 showed why: `window hook denied (error 5), TSF
+failed at CoCreateInstance(CLSID_TF_ThreadMgr) (0x80004005)` and
+`gesher-ime: TSF attach failed 0x80004005`. TSF sets window hooks on its own
+threads, and a window hook needs `DESKTOP_HOOKCONTROL` on the thread's desktop,
+which the isolated app's desktop handle lacked. `PrepareRuntimeDesktop` now
+grants it to the private identity and the runtime capability on the user's
+desktop, with the other rights isolated apps already had (the masks are in
+`compat/usb_storage/runtime_desktop_access.h`).
+
+When an isolated app creates its first WebView2 environment, a thread of its
+own still checks whether it can set a window hook and start TSF as Chromium
+does (`compat/input/text_services_check.h`) and logs the result. Nothing waits
+for that thread, so the WebView's thread is never held up by the check, and
+the line can come after the environment's own. Without the right it reads, for
+example:
 
 ```text
 gesher-webview: text services in this app's container: window hook denied (error 5), TSF failed at ITfThreadMgr::Activate (0x80004005); WebView2 may close on a mouse click (issue #915)
@@ -832,9 +839,122 @@ gesher-webview: text services in this app's container: window hook denied (error
 
 `probes/windows4/text_services_desktop_probe.cc` (the `windows4-probes`
 workflow) repeats the check on a thread that joins its own desktop with only
-the isolated app's access, then with `DESKTOP_HOOKCONTROL` added. Granting that
-right to isolated apps would be a security change (window hooks on the user's
-desktop) and is not made.
+the access isolated apps had before, then with `DESKTOP_HOOKCONTROL` added.
+
+#### What `DESKTOP_HOOKCONTROL` allows, and what qualifies it
+
+The right is not limited to the holder's own threads. With it, an isolated app
+may also ask Windows for low-level keyboard and mouse hooks (`WH_KEYBOARD_LL`,
+`WH_MOUSE_LL`), which see input on the whole desktop, and for hooks on every
+thread of the desktop (`WH_GETMESSAGE`, `WH_KEYBOARD`, `WH_CBT` and the like
+with no thread) or on another process's thread, which Windows serves by
+loading the app's hook DLL into those processes. Without further barriers,
+that would let an isolated app read keystrokes and messages meant for other
+programs. What is expected to stop that is Windows': an isolated app runs in an
+AppContainer at Low integrity, and User Interface Privilege Isolation (UIPI)
+does not let a lower-integrity process hook a higher-integrity one. That does
+not separate isolated apps from each other: all of them run at Low integrity,
+possibly as the same account. Isolated apps' own processes are started with
+extension points disabled (`AuthorityLaunch`), so Windows does not load another
+app's hook DLL into them; their WebView2 child processes are not.
+
+`probes/windows4/hook_isolation_probe.cc` (the `windows4-probes` workflow,
+`windows4_hook_isolation_probe`) is meant to qualify the right on Windows Server
+2022 and 2025. It grants the runtime capability exactly the production station
+and desktop masks on the runner's desktop and makes the probe's folder
+readable by the runtime capability, as the runtime folder is, so every
+isolated app can read its hook DLL (the worst case). Its isolated app is an
+AppContainer process with every capability isolated apps and system_server
+are given. It runs twice: once started with extension points disabled, as
+isolated apps are, and once without, as their WebView2 children run in the
+same AppContainer, so either can be the one asking for hooks. Every check
+below about the isolated app and its hooks applies to both runs, and each run
+asserts its own extension-point state. Each run has three new victims, each
+showing a window: a medium-integrity process, and a second isolated app
+(another AppContainer and package SID, the same capabilities and desktop
+grant) run once with extension points disabled, as isolated apps start, and
+once without, as their WebView2 children run. It asserts:
+
+- the grant decides: with the same grant minus `DESKTOP_HOOKCONTROL`, the
+  isolated app cannot hook even its own thread, and TSF fails at
+  `CoCreateInstance(CLSID_TF_ThreadMgr)` (`0x80004005`), as in the reporters'
+  logs; with the production grant on that same desktop it hooks its own thread
+  and starts TSF, so only `DESKTOP_HOOKCONTROL` differs. These controls run on
+  a desktop the probe makes, first in a window station of its own and
+  otherwise in the runner's window station, whose DACL holds only SYSTEM, the
+  runner's account and the runtime capability's grant, with the runner
+  desktop's integrity label; a station of the probe's own likewise grants the
+  runtime capability only the production station mask, and the isolated app's
+  station access is checked too. They are needed because GitHub's runners' own
+  desktop grants an AppContainer every desktop right through entries of its
+  own, which users' desktops do not (their logs show the hook denied). The
+  control is mandatory wherever the probe can make such a desktop. On a runner
+  where it cannot (GitHub's runners have refused one with
+  `ERROR_NOT_ENOUGH_MEMORY`), the control cannot be reproduced there: the
+  probe reports the desktop creation errors and that the runner's desktop
+  grants `DESKTOP_HOOKCONTROL` through its own DACL, and reports these control
+  checks without asserting them; `windows4_text_services_desktop_probe` shows
+  on that runner that the grant decides (window hook denied, error 5, with an
+  isolated app's desktop access; allowed with `DESKTOP_HOOKCONTROL` added).
+  Every isolation check below, and the production grant's own-thread hook and
+  TSF checks, stay mandatory either way. The control also runs on the runner's
+  desktop; there it is asserted only if that desktop leaves the right to the
+  grant, and otherwise the probe reports the desktop's DACL;
+- with the production grant it hooks its own thread's messages
+  (`WH_GETMESSAGE`) and starts TSF (`CoCreateInstance(CLSID_TF_ThreadMgr)`,
+  `ITfThreadMgr::Activate`, as Chromium does);
+- `WH_JOURNALRECORD` and `WH_JOURNALPLAYBACK` are refused;
+- `WH_KEYBOARD_LL` and `WH_MOUSE_LL` are refused, or see no input at all while
+  each victim in turn is made the foreground window and is sent keystrokes and
+  mouse moves with `SendInput`;
+- `WH_GETMESSAGE`, `WH_KEYBOARD`, `WH_CBT`, `WH_CALLWNDPROC`,
+  `WH_CALLWNDPROCRET`, `WH_MOUSE`, `WH_SHELL`, `WH_DEBUG` and
+  `WH_SYSMSGFILTER`, each both global and on each victim's thread, are refused
+  or never run in a victim: the hook DLL never loads into a victim and none of
+  its hook procedures is called there, while each victim is posted and sent
+  messages, gets that input, creates a child and a top-level window and calls
+  `CallMsgFilter`.
+
+Every one of those triggers must be seen to reach every victim, whether or not
+the hooks were refused; otherwise the probe fails, since it could not tell a
+refused hook from one that had nothing to observe. As positive controls, each
+victim also sets a hook of each of those types on its own thread, with a
+procedure in its own executable, and each must be called: that shows the
+triggers reach a hook of that type in that victim, not only its message
+queue. `WH_SYSMSGFILTER` can only be set globally, so it has no thread-scoped
+control. Its control is a `WH_MSGFILTER` hook, which the same `CallMsgFilter`
+calls run after any `WH_SYSMSGFILTER` hooks. That shows that `CallMsgFilter`
+ran the filter hook chain in the victim, but not that a `WH_SYSMSGFILTER` hook
+specifically would have been called there. For `WH_KEYBOARD_LL` and
+`WH_MOUSE_LL`, delivery is shown by the input reaching each victim's window;
+the probe has no low-level hook of its own to compare with. So a runner without an
+interactive desktop, where `SendInput` and foreground changes do nothing, fails
+the probe. GitHub's hosted Windows runners run jobs in a signed-in user's
+interactive session; the touch injection in [input.md](input.md), which needs
+one, runs on both. The victims report before the isolated app unhooks, and the
+hook DLL records a load in the victim's own memory from `DllMain`, so a load
+that Windows undid again still counts. Where the fixture differs from
+production it is permissive: every process runs as the runner's own account,
+so no account boundary helps.
+
+The probe changes the desktop's, the window station's and its folder's DACLs,
+adds two AppContainer profiles and may create a window station and a desktop
+of its own, which it closes and checks are gone once its controls exit. Before changing anything it
+saves how to undo that beside itself (`windows4_hook_isolation.restore`); it
+undoes it at its end, and `run-standalone.ps1` runs it again with `--restore`
+afterwards, so a run that a timeout killed is undone too. The file records the
+session ID and logon SID it was written in. Its own window station and
+desktop, if a killed run left them (still held by the probe's processes), are
+undone by ending this probe's processes that have windows on them and waiting
+for them to go. Station and desktop
+names mean something only in their own session, so their records from another
+session are skipped, and the probe reports that. If a leftover file from an
+earlier run cannot be undone, the probe fails and stops before changing
+anything, keeping that file for another try.
+
+What it does not cover: input typed into the isolated app's own windows,
+which that app receives anyway; and hooks from processes that are not isolated
+apps.
 
 ## Tests
 

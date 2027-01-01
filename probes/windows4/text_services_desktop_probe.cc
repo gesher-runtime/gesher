@@ -1,12 +1,15 @@
 // Issue #915: Windows' text services (TSF) under an isolated app's desktop
 // access, independent of ART, WebView2 and the protected runtime.
 //
-// An isolated app's desktop handle has only the access PrepareRuntimeDesktop
-// (compat/usb_storage/protected_identity.cc) grants its private identity and
-// runtime capability: read, create window and menu, enumerate and write
-// objects, without DESKTOP_HOOKCONTROL. A fresh thread that joins this
-// fixture's own desktop through a handle opened with just that access has the
-// same desktop rights, without an AppContainer or another Windows account.
+// Before issue #915's change, an isolated app's desktop handle had only the
+// access PrepareRuntimeDesktop (compat/usb_storage/protected_identity.cc)
+// granted its private identity and runtime capability: read, create window
+// and menu, enumerate and write objects, without DESKTOP_HOOKCONTROL. It now
+// grants DESKTOP_HOOKCONTROL as well; this fixture keeps both accesses. A
+// fresh thread that joins this fixture's own desktop through a handle opened
+// with just that access has the same desktop rights, without an AppContainer
+// or another Windows account. What the right allows beyond the holder's own
+// threads is qualified by hook_isolation_probe.cc.
 // The check (text_services_check.h) runs before the thread has a window or a
 // COM apartment, as SetThreadDesktop requires.
 //
