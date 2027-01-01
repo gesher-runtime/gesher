@@ -927,9 +927,11 @@ int DeviceCommand(const std::string& tool, const std::vector<std::string>& args)
 // file if it is one. A bare name exec runs as Gesher's own /system/bin
 // program (sh, the tools here) is /system/bin/<name>, found first, as exec
 // finds it; otherwise $PATH is searched as exec searches it. FindAllInPath
-// also resolves the authenticated protected runtime's su/sealed-tool aliases.
-// Ordinary Android has no supplied su route. Discovery never grants media
-// access; the authority still requires live consent at the actual launch.
+// also resolves the authenticated protected runtime's sealed-tool aliases,
+// and its su aliases only for an app holding the live media grant. Ordinary
+// Android, and an app without that grant, has no su route to report.
+// Discovery never grants media access; the authority still requires live
+// consent at the actual launch.
 
 int Which(const std::vector<std::string>& args) {
   bool all = false, options = true;
