@@ -880,13 +880,26 @@ once without, as their WebView2 children run. It asserts:
   `CoCreateInstance(CLSID_TF_ThreadMgr)` (`0x80004005`), as in the reporters'
   logs; with the production grant on that same desktop it hooks its own thread
   and starts TSF, so only `DESKTOP_HOOKCONTROL` differs. These controls run on
-  a desktop the probe creates in the same window station, whose DACL holds
-  only SYSTEM, the runner's account and the runtime capability's grant, with
-  the runner desktop's integrity label: GitHub's runners' own desktop grants
-  an AppContainer every desktop right through entries of its own, which users'
-  desktops do not (their logs show the hook denied). The control also runs on
-  the runner's desktop; there it is asserted only if that desktop leaves the
-  right to the grant, and otherwise the probe reports the desktop's DACL;
+  a desktop the probe makes, first in a window station of its own and
+  otherwise in the runner's window station, whose DACL holds only SYSTEM, the
+  runner's account and the runtime capability's grant, with the runner
+  desktop's integrity label; a station of the probe's own likewise grants the
+  runtime capability only the production station mask, and the isolated app's
+  station access is checked too. They are needed because GitHub's runners' own
+  desktop grants an AppContainer every desktop right through entries of its
+  own, which users' desktops do not (their logs show the hook denied). The
+  control is mandatory wherever the probe can make such a desktop. On a runner
+  where it cannot (GitHub's runners have refused one with
+  `ERROR_NOT_ENOUGH_MEMORY`), the control cannot be reproduced there: the
+  probe reports the desktop creation errors and that the runner's desktop
+  grants `DESKTOP_HOOKCONTROL` through its own DACL, and reports these control
+  checks without asserting them; `windows4_text_services_desktop_probe` shows
+  on that runner that the grant decides (window hook denied, error 5, with an
+  isolated app's desktop access; allowed with `DESKTOP_HOOKCONTROL` added).
+  Every isolation check below, and the production grant's own-thread hook and
+  TSF checks, stay mandatory either way. The control also runs on the runner's
+  desktop; there it is asserted only if that desktop leaves the right to the
+  grant, and otherwise the probe reports the desktop's DACL;
 - with the production grant it hooks its own thread's messages
   (`WH_GETMESSAGE`) and starts TSF (`CoCreateInstance(CLSID_TF_ThreadMgr)`,
   `ITfThreadMgr::Activate`, as Chromium does);
@@ -925,14 +938,15 @@ production it is permissive: every process runs as the runner's own account,
 so no account boundary helps.
 
 The probe changes the desktop's, the window station's and its folder's DACLs,
-adds two AppContainer profiles and creates a desktop of its own, which it
-closes and checks is gone once its controls exit. Before changing anything it
+adds two AppContainer profiles and may create a window station and a desktop
+of its own, which it closes and checks are gone once its controls exit. Before changing anything it
 saves how to undo that beside itself (`windows4_hook_isolation.restore`); it
 undoes it at its end, and `run-standalone.ps1` runs it again with `--restore`
 afterwards, so a run that a timeout killed is undone too. The file records the
-session ID and logon SID it was written in. Its own desktop, if a killed run
-left it (still held by the probe's processes), is undone by ending this probe's
-processes that have windows on it and waiting for it to go. Station and desktop
+session ID and logon SID it was written in. Its own window station and
+desktop, if a killed run left them (still held by the probe's processes), are
+undone by ending this probe's processes that have windows on them and waiting
+for them to go. Station and desktop
 names mean something only in their own session, so their records from another
 session are skipped, and the probe reports that. If a leftover file from an
 earlier run cannot be undone, the probe fails and stops before changing
