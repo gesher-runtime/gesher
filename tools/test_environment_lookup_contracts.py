@@ -23,6 +23,7 @@ def main():
     parser.add_argument('--cxx', default=os.environ.get('CXX', 'g++'))
     parser.add_argument('--negative-control', action='store_true', help='Restore the observed empty-on-error behavior; the same checks must fail')
     parser.add_argument('--negative-role-control', action='store_true', help='Remove the protected system-server discovery guard; the same role checks must fail')
+    parser.add_argument('--negative-grant-control', action='store_true', help='Remove the media-grant su discovery guard; the same grant checks must fail')
     args = parser.parse_args()
     temporary = tempfile.TemporaryDirectory(prefix='gesher-environment-lookup-') if args.output is None else None
     args.output = args.output or Path(temporary.name)
@@ -42,6 +43,10 @@ def main():
         role_guard = '!gesher::usb_storage::ProtectedRuntimeIsSystemServer()'
         assert source.count(role_guard) == 1
         source = source.replace(role_guard, 'true')
+    if args.negative_grant_control:
+        grant_guard = 'gesher::usb_block::Attached()'
+        assert source.count(grant_guard) == 1
+        source = source.replace(grant_guard, 'true')
     first = source[source.index('bool IsSlash('):source.index('// What a file is,')]
     selection = source[source.index('bool IsShName('):source.index('\n}  // namespace\n\nstd::wstring Widen(')]
     public = source[source.index('std::wstring LauncherPath('):source.index('\nbool IsToolName(')]
@@ -77,6 +82,8 @@ def main():
     static const char* process_comspec = nullptr;
     static const char* process_launcher = nullptr;
     static bool protected_runtime = false, protected_credentials = false, protected_system_server = false;
+    static bool media_grant = false;
+    static int grant_queries;
     static uint32_t protected_uid = UINT32_MAX, protected_gid = UINT32_MAX;
     static int probes;
     static std::map<std::wstring, std::string> files;
@@ -114,6 +121,10 @@ def main():
       *uid = protected_uid; *gid = protected_gid;
       return true;
     }
+    }
+    namespace gesher::usb_block {
+    // The live grant state (usb_block.cc: attached and its revocation event unset).
+    bool Attached() { ++grant_queries; return media_grant; }
     }
     namespace gesher {
     char* GetWindowsEnvironment(const char* name) {
@@ -159,6 +170,7 @@ def main():
       process_path = "."; process_comspec = nullptr; process_launcher = nullptr;
       protected_runtime = false; protected_credentials = false; protected_system_server = false;
       protected_uid = UINT32_MAX; protected_gid = UINT32_MAX;
+      media_grant = false; grant_queries = 0;
       probes = 0; errno = 0;
     }
     int main() {
@@ -235,16 +247,37 @@ def main():
       Check("unauthenticated protected helper discovery cannot use PATH substitute",
           ex::FindAllInPath("mkfs.vfat", ".").empty());
       protected_credentials = true; protected_uid = 10000; protected_gid = 10000;
+      // Issue #1011: an app without the media grant sees an unrooted phone,
+      // and a PATH file named su is not reported in the route's place.
+      Check("app without media grant discovers no su",
+          ex::FindAllInPath("su", ".").empty());
+      bool hidden = true;
+      for (const char* alias : {"/system/bin/su", "/system/xbin/su", "/bin/su"})
+        hidden = hidden && ex::FindAllInPath(alias, ".").empty();
+      Check("app without media grant discovers no explicit su path", hidden);
+      media_grant = true;
       Check("authenticated app discovers its protected su route",
           ex::FindAllInPath("su", ".") == std::vector<std::string>{"/system/bin/su"});
       Check("authenticated app retains explicit protected su spelling",
           ex::FindAllInPath("/system/xbin/su", ".") == std::vector<std::string>{"/system/xbin/su"});
+      grant_queries = 0; media_grant = false;
+      Check("revoked grant hides su on the next lookup",
+          ex::FindAllInPath("su", ".").empty() && grant_queries == 1);
+      media_grant = true;
+      Check("grant is read again on every lookup",
+          ex::FindAllInPath("su", ".") == std::vector<std::string>{"/system/bin/su"} && grant_queries == 2);
+      protected_uid = 0; protected_gid = 0;
+      Check("granted su child still discovers su",
+          ex::FindAllInPath("su", ".") == std::vector<std::string>{"/system/bin/su"});
+      media_grant = false;
+      Check("UID 0 without a live grant discovers no su", ex::FindAllInPath("su", ".").empty());
+      media_grant = true;
       protected_system_server = true; protected_uid = 1000; protected_gid = 1000;
       Check("system server cannot discover reserved su through PATH",
           ex::FindAllInPath("su", ".").empty());
       Check("system server cannot discover explicit protected su",
           ex::FindAllInPath("/system/xbin/su", ".").empty());
-      protected_system_server = false; protected_uid = 0; protected_gid = 0;
+      protected_system_server = false; protected_uid = 0; protected_gid = 0; media_grant = false;
       Check("protected root discovers an admitted sealed helper alias",
           ex::FindAllInPath("mkfs.vfat", ".") == std::vector<std::string>{"/system/bin/mkfs.vfat"});
       files[sealed_tool] = "MZ";
@@ -256,6 +289,8 @@ def main():
       files.erase(L".\\su"); files.erase(L".\\mkfs.vfat");
       Reset();
       Check("role reset restores ordinary discovery", ex::FindAllInPath("su", ".").empty());
+      media_grant = true;
+      Check("ordinary Android ignores a grant for su discovery", ex::FindAllInPath("su", ".").empty());
       std::printf("%d checks; %d failures (source-body host control only)\n", checks, failures);
       return failures ? 1 : 0;
     }
@@ -272,6 +307,7 @@ def main():
     print('compiled source SHA256', hashlib.sha256(source.encode()).hexdigest())
     if args.negative_control: print('Focused empty-on-error mutation; this is not historical source.')
     if args.negative_role_control: print('Focused system-server guard mutation; this is not Windows execution.')
+    if args.negative_grant_control: print('Focused media-grant guard mutation; this is not Windows execution.')
     print(run.stdout + run.stderr, end='')
     if temporary is not None: temporary.cleanup()
     return run.returncode

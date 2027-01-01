@@ -158,10 +158,20 @@ gesher-base's signal mailbox (`compat/bionic/process_bionic.cc`):
   The optional protected runtime supplies a separate `su` route. The authority
   requires a live, explicitly approved media grant before creating its scoped
   UID 0 child; this does not grant host mount or arbitrary Windows privileges.
-  In that runtime, `which` also reports its `su` aliases and the installed
-  filesystem-tool aliases that pass the same ELF admission as execution.
+  In that runtime, `which` also reports the installed filesystem-tool aliases
+  that pass the same ELF admission as execution, and reports its `su` aliases
+  (`su`, `/system/bin/su`, `/system/xbin/su`, `/bin/su`) only to an app
+  process that holds that live media grant, never to system_server. Any other
+  app sees what an unrooted phone shows: `which su` prints nothing and exits 1,
+  as root checks such as RootBeer's expect (issue #1011). The grant is read at
+  each lookup, so a revoked or expired grant hides `su` at once. Running `su`
+  is unchanged: the authority starts it only under that grant and otherwise
+  refuses it (`EACCES`). Gesher installs no `su` file, so `stat`, `access`
+  and `File.exists` of the `su` paths give `ENOENT`, and `command -v`/`type`
+  search only `$PATH`.
   Bare aliases print `/system/bin/<alias>`; an explicit supported path keeps
-  its spelling. A missing or denied sealed helper has no PATH substitute.
+  its spelling. A missing or denied sealed helper has no PATH substitute, and
+  a hidden `su` is not replaced by a PATH file of that name.
   Discovery does not grant or renew media access.
   getprop/setprop use the shared backend in ADR 0060. Structured logcat and
   the pm/am Binder client are prepared; the new property ABI, log capture and
