@@ -3,8 +3,9 @@
 // (compat/devices/brokered_bluetooth_radio_wire.h) on the build host: the
 // host's dispatch and request checks, its refusal to send a malformed
 // answer, the system server's checks of each reply, the switch's outcome,
-// the classic inquiry's bounds, and the RFCOMM connect, listen and answer
-// encodings (#966). Run by tools/test_bluetooth_radio_broker.py.
+// the classic inquiry's bounds, the RFCOMM connect, listen and answer
+// encodings (#966), and the paired devices' bounds and the LE scan's request
+// and answer (#1026). Run by tools/test_bluetooth_radio_broker.py.
 #include "brokered_bluetooth_radio_wire.h"
 
 #include <cstdint>
@@ -31,8 +32,14 @@ struct FakeRadio final : rb::Backend {
   rb::State state;
   rb::Switch answer;
   rb::Inquiry inquiry;
-  int gets = 0, sets = 0, inquiries = 0, last_seconds = 0;
+  rb::BondedList bonded;
+  int gets = 0, sets = 0, inquiries = 0, last_seconds = 0, listings = 0;
   bool last_on = false;
+
+  rb::BondedList Bonded() override {
+    ++listings;
+    return bonded;
+  }
 
   rb::Inquiry Inquire(int seconds) override {
     ++inquiries;
@@ -116,6 +123,40 @@ std::vector<uint8_t> InquiryHead(uint32_t hr, uint32_t count) {
   rb::PutBig32(&out, hr);
   rb::PutBig16(&out, count);
   return out;
+}
+
+rb::Paired Pair(uint64_t address, uint8_t kind, uint8_t type, uint32_t cod, bool connected,
+                std::string name, std::vector<rb::Uuid> uuids = {}) {
+  rb::Paired d;
+  d.address = address;
+  d.kind = kind;
+  d.address_type = type;
+  d.class_of_device = cod;
+  d.connected = connected;
+  d.name = std::move(name);
+  d.uuids = std::move(uuids);
+  return d;
+}
+
+rb::Uuid ShortUuid(uint16_t id) {
+  return {0x00, 0x00, static_cast<uint8_t>(id >> 8), static_cast<uint8_t>(id), 0x00, 0x00, 0x10, 0x00,
+          0x80, 0x00, 0x00, 0x80, 0x5F, 0x9B, 0x34, 0xFB};
+}
+
+// One paired device as the wire lays it out.
+void PutPaired(std::vector<uint8_t>* out, uint64_t address, uint8_t kind, uint8_t type, uint32_t cod,
+               uint8_t flags, const std::string& name, const std::vector<rb::Uuid>& uuids,
+               int uuid_count = -1) {
+  rb::PutBig32(out, static_cast<uint32_t>(address >> 32));
+  rb::PutBig32(out, static_cast<uint32_t>(address));
+  rb::PutU8(out, kind);
+  rb::PutU8(out, type);
+  rb::PutBig32(out, cod);
+  rb::PutU8(out, flags);
+  rb::PutBig16(out, static_cast<uint32_t>(name.size()));
+  out->insert(out->end(), name.begin(), name.end());
+  rb::PutU8(out, static_cast<uint8_t>(uuid_count < 0 ? uuids.size() : static_cast<size_t>(uuid_count)));
+  for (const rb::Uuid& u : uuids) rb::PutUuid(out, u);
 }
 
 constexpr int32_t kNotConnected = static_cast<int32_t>(0x8007048Fu);  // ERROR_DEVICE_NOT_CONNECTED
@@ -689,6 +730,170 @@ int main() {
               std::string(rb::RfcommStepName(rb::kStepHost)) == "media host" &&
               std::string(rb::RfcommStepName(200)) == "none",
           "step names for the log");
+  }
+
+  // --- kBonded: the paired devices, listed in the host (#1026).
+  {
+    constexpr uint64_t kPods = 0x00A1B2C3D4E5ull;
+    constexpr uint64_t kBand = 0x00C0FFEE0001ull;
+    const rb::Uuid a2dp = ShortUuid(0x110B), hfp = ShortUuid(0x111E), spp = ShortUuid(0x1101);
+    rb::BondedList list;
+    radio.bonded.hr = 0;
+    radio.bonded.devices = {Pair(kPods, rb::kKindClassic | rb::kKindLowEnergy, 0, 0x240418, true,
+                                 "AirPods Pro", {a2dp, hfp}),
+                            Pair(kBand, rb::kKindLowEnergy, 1, 0, false, u8"צמיד")};
+    Check(rb::Dispatch(radio, rb::kBonded, {}, &reply) == rb::kOk && radio.listings == 1,
+          "the paired devices are listed in the host");
+    {
+      std::vector<uint8_t> want = InquiryHead(0, 2);
+      PutPaired(&want, kPods, 3, 0, 0x240418, 1, "AirPods Pro", {a2dp, hfp});
+      PutPaired(&want, kBand, 2, 1, 0, 0, u8"צמיד", {});
+      Check(reply == want, "paired devices' wire bytes (big-endian, UTF-8 names, UUIDs in text order)");
+    }
+    Check(rb::DecodeBonded(reply, &list) && list.hr == 0 && list.devices.size() == 2 &&
+              list.devices[0].address == kPods && list.devices[0].kind == 3 &&
+              list.devices[0].address_type == 0 && list.devices[0].class_of_device == 0x240418 &&
+              list.devices[0].connected && list.devices[0].name == "AirPods Pro" &&
+              list.devices[0].uuids == std::vector<rb::Uuid>{a2dp, hfp} &&
+              list.devices[1].kind == rb::kKindLowEnergy && list.devices[1].address_type == 1 &&
+              !list.devices[1].connected && list.devices[1].uuids.empty() &&
+              list.devices[1].name == u8"צמיד",
+          "paired devices decode");
+    radio.bonded.devices.clear();
+    Check(rb::Dispatch(radio, rb::kBonded, {}, &reply) == rb::kOk && reply == InquiryHead(0, 0) &&
+              rb::DecodeBonded(reply, &list) && list.devices.empty(),
+          "none paired: S_OK and no devices");
+    radio.bonded.hr = static_cast<int32_t>(0x80070005u);
+    Check(rb::Dispatch(radio, rb::kBonded, {}, &reply) == rb::kOk && rb::DecodeBonded(reply, &list) &&
+              list.hr == static_cast<int32_t>(0x80070005u) && list.devices.empty(),
+          "a listing that failed crosses with its HRESULT");
+    const int listings = radio.listings;
+    Check(rb::Dispatch(radio, rb::kBonded, {0}, &reply) == rb::kInvalid && reply.empty() &&
+              radio.listings == listings,
+          "a paired devices' request with a payload is rejected before Windows");
+
+    // The host never sends a contradictory list; it leaves out what breaks the bounds.
+    radio.bonded.devices = {Pair(kPods, 1, 0, 0, false, "")};
+    Check(rb::Dispatch(radio, rb::kBonded, {}, &reply) == rb::kFailed && reply.empty(),
+          "a failure with devices is not sent");
+    radio.bonded.hr = 1;
+    radio.bonded.devices.clear();
+    Check(rb::Dispatch(radio, rb::kBonded, {}, &reply) == rb::kFailed, "S_FALSE is not sent");
+    radio.bonded.hr = 0;
+    std::vector<rb::Uuid> many;
+    for (uint16_t i = 0; i < rb::kMaxDeviceUuids + 3; ++i) many.push_back(ShortUuid(static_cast<uint16_t>(0x2000 + i)));
+    radio.bonded.devices = {Pair(0, 1, 0, 0, false, "zero"), Pair(rb::kMaxAddress + 1, 1, 0, 0, false, "wide"),
+                            Pair(kPods, 0, 0, 0, false, "no kind"), Pair(kPods, 4, 0, 0, false, "kind 4"),
+                            Pair(kPods, 2, 2, 0, false, "type 2"),
+                            Pair(kPods, 1, 0, rb::kMaxClassOfDevice + 1, false, "class"),
+                            Pair(kBand, 2, 1, 0, false, std::string("\xC0\xAF", 2), {spp, spp, a2dp}),
+                            Pair(kBand, 1, 0, 0, true, "again"),
+                            Pair(kPods, 1, 0, 0x240404, false, "many", many)};
+    Check(rb::Dispatch(radio, rb::kBonded, {}, &reply) == rb::kOk && rb::DecodeBonded(reply, &list) &&
+              list.devices.size() == 2 && list.devices[0].address == kBand &&
+              list.devices[0].name.empty() &&
+              list.devices[0].uuids == std::vector<rb::Uuid>{spp, a2dp} &&
+              list.devices[1].address == kPods &&
+              list.devices[1].uuids.size() == rb::kMaxDeviceUuids &&
+              list.devices[1].uuids.front() == many.front() &&
+              list.devices[1].uuids.back() == many[rb::kMaxDeviceUuids - 1],
+          "bad addresses, kinds, types and classes left out, a repeat left out, a bad name as "
+          "none, repeated UUIDs and those past 64 left out");
+    radio.bonded.devices.clear();
+    for (uint64_t i = 1; i <= rb::kMaxBondedDevices + 5; ++i)
+      radio.bonded.devices.push_back(Pair(i, 1, 0, 0, false, "d"));
+    Check(rb::Dispatch(radio, rb::kBonded, {}, &reply) == rb::kOk && rb::DecodeBonded(reply, &list) &&
+              list.devices.size() == rb::kMaxBondedDevices,
+          "at most 128 paired devices are sent");
+    radio.bonded.devices.clear();
+    const std::string longest(rb::kMaxNameBytes, 'n');
+    std::vector<rb::Uuid> full(many.begin(), many.begin() + rb::kMaxDeviceUuids);
+    for (uint64_t i = 1; i <= 100; ++i) radio.bonded.devices.push_back(Pair(i, 1, 0, 0, false, longest, full));
+    const size_t device_bytes = rb::kBondedDeviceBytes + rb::kMaxNameBytes + 1 + 16 * rb::kMaxDeviceUuids;
+    Check(rb::Dispatch(radio, rb::kBonded, {}, &reply) == rb::kOk &&
+              reply.size() <= rb::kMaxBondedReplyBytes && rb::DecodeBonded(reply, &list) &&
+              list.devices.size() == (rb::kMaxBondedReplyBytes - rb::kBondedHeaderBytes) / device_bytes &&
+              list.devices.back().name == longest && list.devices.back().uuids == full,
+          "at most 64 KiB are sent, whole devices only");
+
+    // The system server takes only a well-formed list, whole.
+    list = rb::BondedList{};
+    list.hr = 7;
+    const auto refused = [&](const std::vector<uint8_t>& bytes, const char* what) {
+      Check(!rb::DecodeBonded(bytes, &list) && list.hr == 7, what);
+    };
+    const auto one = [&](uint64_t address, uint8_t kind, uint8_t type, uint32_t cod, uint8_t flags,
+                         const std::string& name, const std::vector<rb::Uuid>& uuids, int count = -1) {
+      std::vector<uint8_t> b = InquiryHead(0, 1);
+      PutPaired(&b, address, kind, type, cod, flags, name, uuids, count);
+      return b;
+    };
+    refused({}, "empty list refused");
+    refused({0, 0, 0, 0, 0}, "short header refused");
+    refused(InquiryHead(1, 0), "S_FALSE refused");
+    {
+      std::vector<uint8_t> b = InquiryHead(0x80070005u, 1);
+      PutPaired(&b, kPods, 1, 0, 0, 0, "", {});
+      refused(b, "a failure with devices refused");
+    }
+    refused(InquiryHead(0, rb::kMaxBondedDevices + 1), "129 devices refused");
+    refused(InquiryHead(0, 1), "a count past the bytes refused");
+    refused(one(0, 1, 0, 0, 0, "", {}), "address 0 refused");
+    refused(one(rb::kMaxAddress + 1, 1, 0, 0, 0, "", {}), "a 49-bit address refused");
+    refused(one(kPods, 0, 0, 0, 0, "", {}), "kind 0 refused");
+    refused(one(kPods, 4, 0, 0, 0, "", {}), "kind 4 refused");
+    refused(one(kPods, 2, 2, 0, 0, "", {}), "address type 2 refused");
+    refused(one(kPods, 1, 0, rb::kMaxClassOfDevice + 1, 0, "", {}), "a 25-bit class refused");
+    refused(one(kPods, 1, 0, 0, 2, "", {}), "unknown flags refused");
+    refused(one(kPods, 1, 0, 0, 0, std::string("\xED\xA0\x80", 3), {}), "a name that is not UTF-8 refused");
+    refused(one(kPods, 1, 0, 0, 0, std::string(rb::kMaxNameBytes + 1, 'n'), {}), "a 745-byte name refused");
+    refused(one(kPods, 1, 0, 0, 0, "", {a2dp, a2dp}), "a repeated UUID refused");
+    refused(one(kPods, 1, 0, 0, 0, "", {a2dp}, 2), "a UUID count past the bytes refused");
+    {
+      std::vector<rb::Uuid> over(many.begin(), many.begin() + rb::kMaxDeviceUuids + 1);
+      refused(one(kPods, 1, 0, 0, 0, "", over), "65 UUIDs refused");
+    }
+    {
+      std::vector<uint8_t> b = one(kPods, 1, 0, 0, 0, "x", {});
+      b.push_back(0);
+      refused(b, "bytes after the last device refused");
+    }
+    {
+      std::vector<uint8_t> b = InquiryHead(0, 2);
+      PutPaired(&b, kPods, 1, 0, 0, 0, "a", {});
+      PutPaired(&b, kPods, 2, 0, 0, 0, "b", {});
+      refused(b, "a repeated address refused");
+    }
+    std::vector<uint8_t> big(rb::kMaxBondedReplyBytes + 1, 0);
+    refused(big, "a list past 64 KiB refused");
+  }
+
+  // --- kLeScan: an LE scan's watcher in the host (#1026): request and answer.
+  {
+    std::vector<uint8_t> bytes;
+    bool active = false;
+    rb::EncodeLeScan(true, &bytes);
+    Check(bytes == std::vector<uint8_t>{1} && rb::DecodeLeScan(bytes, &active) && active, "active scan request");
+    rb::EncodeLeScan(false, &bytes);
+    Check(bytes == std::vector<uint8_t>{0} && rb::DecodeLeScan(bytes, &active) && !active, "passive scan request");
+    Check(!rb::DecodeLeScan({}, &active) && !rb::DecodeLeScan({2}, &active) &&
+              !rb::DecodeLeScan({1, 0}, &active),
+          "a scan request other than one byte 0 or 1 is refused");
+    int32_t hr = 7;
+    Check(rb::EncodeLeScanAnswer(0, &bytes) && bytes == Big32(0) && rb::DecodeLeScanAnswer(bytes, &hr) && hr == 0,
+          "a started watcher's answer");
+    Check(rb::EncodeLeScanAnswer(static_cast<int32_t>(0x800710DFu), &bytes) &&
+              rb::DecodeLeScanAnswer(bytes, &hr) && hr == static_cast<int32_t>(0x800710DFu),
+          "a watcher that did not start: its failure crosses");
+    hr = 7;
+    Check(!rb::EncodeLeScanAnswer(1, &bytes) && bytes.empty() && !rb::DecodeLeScanAnswer(Big32(1), &hr) &&
+              !rb::DecodeLeScanAnswer({0, 0, 0}, &hr) && !rb::DecodeLeScanAnswer({0, 0, 0, 0, 0}, &hr) &&
+              hr == 7,
+          "another success code, or an answer of another size, is neither sent nor taken");
+    const int gets = radio.gets, listings = radio.listings;
+    Check(rb::Dispatch(radio, rb::kLeScan, {1}, &reply) == rb::kInvalid && reply.empty() &&
+              radio.gets == gets && radio.listings == listings,
+          "kLeScan is the host loop's, not a request of Dispatch");
   }
 
   std::printf("bluetooth radio broker wire: %d checks passed\n", checks);

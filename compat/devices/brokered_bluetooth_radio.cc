@@ -158,6 +158,22 @@ void RelayRfcomm(HANDLE pipe, rfcomm::HostSockets& sockets, bool listener,
   }
 }
 
+// A request's status and reply, written whole within 10 s: false when the
+// connection closed first (the system server gave up).
+bool WriteAnswer(HANDLE pipe, int32_t status, const std::vector<uint8_t>& reply) {
+  Header header{kMagic, static_cast<uint32_t>(status), static_cast<uint32_t>(reply.size())};
+  std::vector<uint8_t> out(reinterpret_cast<const uint8_t*>(&header),
+                           reinterpret_cast<const uint8_t*>(&header) + sizeof(header));
+  out.insert(out.end(), reply.begin(), reply.end());
+  const ULONGLONG deadline = GetTickCount64() + 10000;
+  for (size_t sent = 0; sent < out.size();) {
+    const size_t before = sent;
+    if (!WriteSome(pipe, out, &sent) || GetTickCount64() >= deadline) return false;
+    if (sent == before) Sleep(1);
+  }
+  return true;
+}
+
 // kRfcommConnect or kRfcommListen: the socket (or listener), its answer, then
 // its relay. A request that is not valid is answered kInvalid, and the
 // connection ends.
@@ -194,28 +210,95 @@ void ServeRfcomm(HANDLE pipe, uint32_t op, const std::vector<uint8_t>& payload,
     status = kFailed;
     reply.clear();
   }
-  Header header{kMagic, static_cast<uint32_t>(status), static_cast<uint32_t>(reply.size())};
-  std::vector<uint8_t> out(reinterpret_cast<const uint8_t*>(&header),
-                           reinterpret_cast<const uint8_t*>(&header) + sizeof(header));
-  out.insert(out.end(), reply.begin(), reply.end());
-  // Any failed write is a closed connection (the system server gave up).
-  const ULONGLONG deadline = GetTickCount64() + 10000;
-  for (size_t sent = 0; sent < out.size();) {
-    const size_t before = sent;
-    if (!WriteSome(pipe, out, &sent) || GetTickCount64() >= deadline) return;
-    if (sent == before) Sleep(1);
-  }
+  if (!WriteAnswer(pipe, status, reply)) return;
   if (status != kOk || answer.hr != 0 || !sockets || !live()) return;
   RelayRfcomm(pipe, *sockets, op == kRfcommListen, live);
 }
 
-// The desktop user's radio, read and switched, and its classic inquiry, with
-// bluetooth_win.cc's own calls.
+// The connection, as the LE scan's relay sees it: open while the system server
+// holds its end, sends nothing and is live (binderd's answer, asked once a second).
+class PipeScanIo final : public le_scan::HostIo {
+ public:
+  PipeScanIo(HANDLE pipe, const std::function<bool()>& live)
+      : pipe_(pipe), live_(live), checked_(GetTickCount64()) {}
+  bool Open() override {
+    DWORD available = 0;
+    if (!PeekNamedPipe(pipe_, nullptr, 0, nullptr, &available, nullptr) || available != 0)
+      return false;
+    const ULONGLONG now = GetTickCount64();
+    if (now - checked_ >= 1000) {
+      if (!live_()) return false;
+      checked_ = now;
+    }
+    return true;
+  }
+  bool Write(const uint8_t* data, size_t size, size_t* moved) override {
+    *moved = 0;
+    const DWORD chunk = static_cast<DWORD>(size < 2048 ? size : 2048);
+    DWORD wrote = 0;
+    // PIPE_NOWAIT: TRUE with nothing written while the buffer is full.
+    if (!WriteFile(pipe_, data, chunk, &wrote, nullptr)) return false;
+    *moved = wrote;
+    return true;
+  }
+  uint64_t NowMs() override { return GetTickCount64(); }
+  void Pause(int ms) override { Sleep(static_cast<DWORD>(ms)); }
+
+ private:
+  const HANDLE pipe_;
+  const std::function<bool()>& live_;
+  ULONGLONG checked_;
+};
+
+// The host's watcher (bluetooth_win.cc's own scan), as the relay reads it.
+class LocalReports final : public le_scan::ReportSource {
+ public:
+  explicit LocalReports(std::shared_ptr<Scan> scan) : scan_(std::move(scan)) {}
+  bool Next(le_scan::Report* out, int timeoutMs) override {
+    Advertisement a;
+    if (!scan_->Next(&a, timeoutMs)) return false;
+    *out = ReportOf(a);
+    return true;
+  }
+  int32_t Error() override { return static_cast<int32_t>(scan_->Error()); }
+
+ private:
+  const std::shared_ptr<Scan> scan_;
+};
+
+// kLeScan (#1026): the watcher, its answer, then its reports until the system
+// server closes the connection (or Windows stops the watcher). A request that
+// is not valid is answered kInvalid, and the connection ends.
+void ServeLeScan(HANDLE pipe, const std::vector<uint8_t>& payload,
+                 const std::function<bool()>& live) {
+  bool active = false;
+  int32_t status = kOk;
+  std::shared_ptr<Scan> scan;
+  std::vector<uint8_t> reply;
+  if (!DecodeLeScan(payload, &active)) {
+    status = kInvalid;
+  } else {
+    HRESULT hr = S_OK;
+    scan = ScanLocal(active, &hr);
+    const int32_t answer = scan ? 0 : static_cast<int32_t>(FAILED(hr) ? hr : E_UNEXPECTED);
+    if (!EncodeLeScanAnswer(answer, &reply)) status = kFailed;
+  }
+  if (WriteAnswer(pipe, status, reply) && status == kOk && scan && live()) {
+    PipeScanIo io(pipe, live);
+    LocalReports reports(scan);
+    le_scan::RelayReports(io, reports);
+  }
+  if (scan) scan->Stop();
+}
+
+// The desktop user's radio, read and switched, its classic inquiry and its
+// paired devices, with bluetooth_win.cc's own calls.
 class WindowsRadio final : public Backend {
  public:
   State GetState() override { return ReadLocalRadio(); }
   Switch SetState(bool on) override { return SwitchLocalRadio(on); }
   Inquiry Inquire(int seconds) override { return InquireLocal(seconds); }
+  BondedList Bonded() override { return ListBondedLocal(); }
 };
 
 }  // namespace
@@ -254,6 +337,11 @@ void ServeBrokeredBluetoothRadio(HANDLE pipe, const std::function<bool()>& live)
     if (request.op_or_status == kRfcommConnect || request.op_or_status == kRfcommListen) {
       // The connection is this socket's from now on, and ends with it.
       ServeRfcomm(pipe, request.op_or_status, payload, live);
+      break;
+    }
+    if (request.op_or_status == kLeScan) {
+      // The connection is this scan's from now on, and ends with it.
+      ServeLeScan(pipe, payload, live);
       break;
     }
     std::vector<uint8_t> reply;
@@ -493,6 +581,18 @@ bool RequestInquiry(int seconds, const std::atomic<bool>* cancel, Inquiry* out, 
   }
 }
 
+bool RequestBonded(BondedList* out, HRESULT* failure) {
+  std::vector<uint8_t> reply;
+  // The host's two DeviceInformation listings (15 s each) and its look at each
+  // device (10 s each); a paired device's lookup is usually at once.
+  if (!Call(kBonded, {}, &reply, 60000, true, failure)) return false;
+  if (!DecodeBonded(reply, out)) {
+    *failure = E_UNEXPECTED;
+    return false;
+  }
+  return true;
+}
+
 bool RequestSwitch(bool on, Switch* out, HRESULT* failure) {
   std::vector<uint8_t> request;
   PutU8(&request, on ? 1 : 0);
@@ -506,6 +606,134 @@ bool RequestSwitch(bool on, Switch* out, HRESULT* failure) {
   return true;
 }
 
+
+// --- LE scans (#1026) -------------------------------------------------------------------------
+
+namespace {
+
+// One mode's scan connection (a host running a watcher): its reader thread
+// hands the host's frames to the Feed, and closes the pipe (which stops the
+// host's watcher and ends the host) once the feed is done: its last scan left,
+// Windows stopped the watcher, the connection broke or a frame broke the protocol.
+class ScanConnection : public std::enable_shared_from_this<ScanConnection> {
+ public:
+  explicit ScanConnection(HANDLE pipe) : pipe_(pipe), feed_(std::make_shared<le_scan::Feed>()) {}
+  ~ScanConnection() {
+    if (pipe_ != INVALID_HANDLE_VALUE) CloseHandle(pipe_);
+  }
+
+  const std::shared_ptr<le_scan::Feed>& feed() const { return feed_; }
+
+  void Start() {
+    std::shared_ptr<ScanConnection> self = shared_from_this();
+    std::thread([self] { self->ReadLoop(); }).detach();
+  }
+
+ private:
+  void ReadLoop() {
+    le_scan::FrameParser parser;
+    std::vector<uint8_t> buffer(64 * 1024);
+    int32_t error = static_cast<int32_t>(HRESULT_FROM_WIN32(ERROR_BROKEN_PIPE));
+    DWORD pause = 1;
+    while (!feed_->Done()) {
+      DWORD available = 0;
+      if (!PeekNamedPipe(pipe_, nullptr, 0, nullptr, &available, nullptr)) break;
+      if (available == 0) {
+        Sleep(pause);
+        pause = (std::min)(pause * 2, DWORD{16});
+        continue;
+      }
+      pause = 1;
+      DWORD got = 0;
+      const DWORD want = available < buffer.size() ? available : static_cast<DWORD>(buffer.size());
+      if (!ReadFile(pipe_, buffer.data(), want, &got, nullptr)) break;
+      const auto frame = [this](uint32_t type, const uint8_t* p, size_t n) {
+        return feed_->OnFrame(type, p, n);
+      };
+      if (got != 0 && !parser.Feed(buffer.data(), got, frame)) {
+        error = static_cast<int32_t>(E_UNEXPECTED);
+        break;
+      }
+    }
+    // Nothing when Windows' kStopped ended the feed first, or no scan is left.
+    feed_->End(error);
+    CloseHandle(pipe_);
+    pipe_ = INVALID_HANDLE_VALUE;
+  }
+
+  HANDLE pipe_;  // the reader's once it runs
+  const std::shared_ptr<le_scan::Feed> feed_;
+};
+
+// A scan of the system server: its tap on its mode's connection.
+class BrokeredScan final : public Scan {
+ public:
+  explicit BrokeredScan(std::shared_ptr<le_scan::Feed::Tap> tap) : tap_(std::move(tap)) {}
+  ~BrokeredScan() override { Stop(); }
+  bool Next(Advertisement* out, int timeoutMs) override {
+    le_scan::Report r;
+    if (!tap_->Next(&r, timeoutMs)) return false;
+    *out = AdvertisementOf(r);
+    return true;
+  }
+  HRESULT Error() override { return static_cast<HRESULT>(tap_->Error()); }
+  void Stop() override { tap_->Stop(); }
+
+ private:
+  const std::shared_ptr<le_scan::Feed::Tap> tap_;
+};
+
+std::mutex g_scan_lock;
+// The passive and the active mode's connection (guarded by g_scan_lock).
+std::shared_ptr<ScanConnection> g_scan_connections[2];
+
+}  // namespace
+
+std::shared_ptr<Scan> StartLeScan(bool active, HRESULT* hr) {
+  std::lock_guard lock(g_scan_lock);
+  std::shared_ptr<ScanConnection>& slot = g_scan_connections[active ? 1 : 0];
+  if (slot) {
+    if (std::shared_ptr<le_scan::Feed::Tap> tap = slot->feed()->Join()) {
+      *hr = S_OK;
+      return std::make_shared<BrokeredScan>(std::move(tap));
+    }
+    slot.reset();  // done: its reader closes it
+  }
+  HANDLE pipe = gesher::binder_endpoint::OpenBluetoothRadioBroker();
+  if (pipe == INVALID_HANDLE_VALUE) {
+    *hr = HRESULT_FROM_WIN32(ERROR_PIPE_NOT_CONNECTED);
+    return nullptr;
+  }
+  DWORD mode = PIPE_READMODE_BYTE | PIPE_NOWAIT;
+  SetNamedPipeHandleState(pipe, &mode, nullptr, nullptr);
+  std::vector<uint8_t> request;
+  EncodeLeScan(active, &request);
+  int32_t status = kFailed, answer = 0;
+  std::vector<uint8_t> reply;
+  // The host's start and its watcher's (Start() answers at once).
+  const Exchange exchange = SendAndReceive(pipe, kLeScan, request, &status, &reply, 20000);
+  const bool valid = exchange == Exchange::kAnswered && status == kOk &&
+                     DecodeLeScanAnswer(reply, &answer);
+  if (!valid || answer < 0) {
+    CloseHandle(pipe);
+    if (valid) {
+      *hr = static_cast<HRESULT>(answer);  // the host's watcher did not start
+    } else if (exchange == Exchange::kTimedOut) {
+      *hr = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+    } else if (exchange == Exchange::kBroken) {
+      *hr = HRESULT_FROM_WIN32(ERROR_BROKEN_PIPE);
+    } else {
+      *hr = E_UNEXPECTED;
+    }
+    return nullptr;
+  }
+  auto connection = std::make_shared<ScanConnection>(pipe);
+  std::shared_ptr<le_scan::Feed::Tap> tap = connection->feed()->Join();  // a new feed takes it
+  connection->Start();
+  slot = connection;
+  *hr = S_OK;
+  return std::make_shared<BrokeredScan>(std::move(tap));
+}
 
 // --- RFCOMM (#966) ----------------------------------------------------------------------------
 

@@ -8,12 +8,19 @@
 // host makes an RFCOMM listener as the desktop user (#966): a well-formed
 // answer (on a PC with a radio, S_OK and a channel), the listener closed by
 // kClose, and the host's end once the connection closes. A third is asked an
-// RFCOMM connect that is not valid, which it must refuse and then end.
+// RFCOMM connect that is not valid, which it must refuse and then end. The
+// first host also lists the paired devices (#1026: a well-formed answer), and
+// a fourth runs an active LE scan's watcher for a second (#1026: a well-formed
+// answer and well-formed report frames, on a PC with a radio, then the host's
+// end once the connection closes).
 #include "../../compat/binder/desktop_media_wire.h"
 #include "../../compat/binder/launch_channel.h"
+#include "../../compat/devices/brokered_bluetooth_le_scan.h"
 #include "../../compat/devices/brokered_bluetooth_radio_wire.h"
 #include "../../compat/devices/brokered_bluetooth_rfcomm.h"
+#include <algorithm>
 #include <atomic>
+#include <memory>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -25,6 +32,7 @@ namespace launch = gesher::binder_launch;
 namespace media = gesher::binder::desktop_media_wire;
 namespace rb = gesher::devices::bluetooth::radio_broker;
 namespace rf = gesher::devices::bluetooth::radio_broker::rfcomm;
+namespace ls = gesher::devices::bluetooth::radio_broker::le_scan;
 using gesher::binder_peer::OwnedHandle;
 
 void Check(bool ok, const char* msg) {
@@ -153,6 +161,12 @@ int wmain(int argc, wchar_t** argv) {
             rb::DecodeInquiry(reply, &inquiry),
         "kInquiry reply well-formed");
 
+  // The paired devices as the desktop user (#1026): a well-formed answer, whatever they are.
+  rb::BondedList bonded;
+  Check(Exchange(data, rb::kBonded, {}, &status, &reply) && status == rb::kOk &&
+            rb::DecodeBonded(reply, &bonded),
+        "kBonded reply well-formed");
+
   Check(Exchange(data, rb::kSetState, {2}, &status, &reply) && status == rb::kInvalid &&
             reply.empty(),
         "invalid switch flag rejected");
@@ -205,13 +219,57 @@ int wmain(int argc, wchar_t** argv) {
     Check(bad.Ended(5000), "helper exits after an invalid connect");
   }
 
+  // An active LE scan's watcher as the desktop user (#1026): its answer, then a
+  // second of its reports, every frame well-formed; closing the connection ends the host.
+  int32_t scan_hr = 0;
+  size_t reports = 0;
+  {
+    Host scanner(argv[1]);
+    std::vector<uint8_t> payload;
+    rb::EncodeLeScan(true, &payload);
+    Check(Exchange(scanner.data.get(), rb::kLeScan, payload, &status, &reply) &&
+              status == rb::kOk && rb::DecodeLeScanAnswer(reply, &scan_hr),
+          "kLeScan answer well-formed");
+    if (scan_hr == 0) {
+      auto feed = std::make_shared<ls::Feed>();
+      auto tap = feed->Join();
+      ls::FrameParser parser;
+      std::vector<uint8_t> buffer(4096);
+      const ULONGLONG until = GetTickCount64() + 1000;
+      bool ok = true;
+      while (ok && GetTickCount64() < until && !feed->Done()) {
+        DWORD available = 0;
+        if (!PeekNamedPipe(scanner.data.get(), nullptr, 0, nullptr, &available, nullptr)) break;
+        if (available == 0) {
+          Sleep(5);
+          continue;
+        }
+        DWORD got = 0;
+        const DWORD want = (std::min)(available, static_cast<DWORD>(buffer.size()));
+        if (!ReadFile(scanner.data.get(), buffer.data(), want, &got, nullptr)) break;
+        ok = parser.Feed(buffer.data(), got, [&feed](uint32_t type, const uint8_t* p, size_t n) {
+          return feed->OnFrame(type, p, n);
+        });
+      }
+      Check(ok, "the host's scan frames are well-formed");
+      ls::Report r;
+      while (tap->Next(&r, 0)) ++reports;
+      scanner.data.reset();
+      Check(scanner.Ended(5000), "a scan's host ends when its connection closes");
+    } else {
+      Check(scanner.Ended(5000), "a host whose watcher did not start ends");
+    }
+  }
+
   std::printf("PASS: gesher-media-host Kind::kBluetoothRadio (present=%d on=%d path=%u "
-              "radio_state=%ld hr=0x%08lX; inquiry hr=0x%08lX found=%zu; invalid_closed=true; "
-              "listen hr=0x%08lX step=%s channel=%u)\n",
+              "radio_state=%ld hr=0x%08lX; inquiry hr=0x%08lX found=%zu; paired hr=0x%08lX "
+              "listed=%zu; invalid_closed=true; listen hr=0x%08lX step=%s channel=%u; "
+              "LE scan hr=0x%08lX reports=%zu)\n",
               state.present ? 1 : 0, state.on ? 1 : 0, static_cast<unsigned>(state.path),
               static_cast<long>(state.radio_state), static_cast<unsigned long>(state.hr),
               static_cast<unsigned long>(inquiry.hr), inquiry.devices.size(),
+              static_cast<unsigned long>(bonded.hr), bonded.devices.size(),
               static_cast<unsigned long>(listen.hr), rb::RfcommStepName(listen.step),
-              static_cast<unsigned>(listen.channel));
+              static_cast<unsigned>(listen.channel), static_cast<unsigned long>(scan_hr), reports);
   return 0;
 }

@@ -515,6 +515,14 @@ public final class BluetoothManagerService extends Binder {
         Map<Long, WindowsBluetooth.Device> old;
         synchronized (mLock) {
             before = mState;
+            // A listing that failed (nothing listed: on the installed device the media host
+            // could not be asked, #1026) says nothing about the pairings: while the radio stays
+            // on, keep those of the last look rather than broadcast BOND_NONE (and
+            // ACL_DISCONNECTED) for each one, then BONDED again at the next look.
+            if (state == BluetoothAdapter.STATE_ON && before == BluetoothAdapter.STATE_ON
+                    && listed[0] < 0) {
+                now = new HashMap<>(mDevices);
+            }
             mState = state;
             mPresent = adapter.present;
             old = mDevices;

@@ -127,6 +127,31 @@ public final class BluetoothPollHost {
                 && s.events.isEmpty() && WindowsBluetooth.reads == 2 && WindowsBluetooth.listings == 1,
                 "steady: one look: " + WindowsBluetooth.reads + " reading(s), " + s.events);
 
+        // A listing that failed (the installed device's media host not reached, #1026) while
+        // the radio stays on: the paired devices of the last look stay, nothing is broadcast;
+        // the next listing that works is compared with them.
+        s = baseline();
+        WindowsBluetooth.script(true, true);
+        WindowsBluetooth.lists(false);
+        WindowsBluetooth.listingHr = 0x800700E9;
+        s.poll();
+        check(s.mState == BluetoothAdapter.STATE_ON && s.mDevices.containsKey(HEADSET)
+                && s.events.isEmpty(), "a failed listing keeps the paired devices: " + s.events);
+        WindowsBluetooth.listingHr = 0;
+        s.poll();
+        check(s.mDevices.isEmpty() && s.events.contains("BOND 25b00a5a5 12>10"),
+                "a listing that works and finds none unpairs: " + s.events);
+        s = baseline();
+        WindowsBluetooth.script(true, true);
+        WindowsBluetooth.lists(true);
+        WindowsBluetooth.listingHr = 0x800700E9;
+        Service first = new Service();
+        WindowsBluetooth.lists(false);
+        first.poll();
+        check(first.mState == BluetoothAdapter.STATE_ON && first.mDevices.isEmpty(),
+                "a first look whose listing failed knows no paired devices");
+        WindowsBluetooth.listingHr = 0;
+
         // Off: no list, one reading.
         s = baseline();
         WindowsBluetooth.script(false);
@@ -135,7 +160,7 @@ public final class BluetoothPollHost {
                 && WindowsBluetooth.listings == 0, "off: one reading, no list");
         System.out.println("BluetoothPollHost passed: " + checks
                 + " checks (the first look's paired devices and HRESULT; a switch under the list:"
-                + " no BOND_NONE, bounded looks)");
+                + " no BOND_NONE, bounded looks; a failed listing keeps the paired devices)");
     }
 }
 class BluetoothAdapter {

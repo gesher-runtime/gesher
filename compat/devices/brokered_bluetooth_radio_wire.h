@@ -8,10 +8,14 @@
 // desktop-user media host (Kind kBluetoothRadio) and relays this protocol
 // between it and the system server. Only the radio's on/off state, its
 // switch, a classic inquiry's result (BluetoothApis' BluetoothFindFirstDevice
-// lists no radio, and so no device, from the AppContainer: #951) and RFCOMM
-// sockets cross it (Winsock refuses AF_BTH sockets there with WSAEACCES:
-// #966): a connection that asks kRfcommConnect or kRfcommListen becomes that
-// socket's (or listener's) relay (brokered_bluetooth_rfcomm.h).
+// lists no radio, and so no device, from the AppContainer: #951), RFCOMM
+// sockets (Winsock refuses AF_BTH sockets there with WSAEACCES: #966), the
+// paired devices and LE scans (#1026: the system server's
+// BluetoothLEAdvertisementWatcher aborts at its start there, and its
+// DeviceInformation listing of the paired devices found none) cross it: a
+// connection that asks kRfcommConnect or kRfcommListen becomes that socket's
+// (or listener's) relay (brokered_bluetooth_rfcomm.h), one that asks kLeScan
+// that scan's reports' (brokered_bluetooth_le_scan.h).
 // BluetoothManagerService and BluetoothRequests keep every Android permission
 // check and the user's consent.
 //
@@ -48,6 +52,15 @@ enum Op : uint32_t {
   kRfcommConnect = 4,
   // -> {secure:u8, uuid:16, name_bytes:u16, name (UTF-8)}; <- RfcommAnswer
   kRfcommListen = 5,
+  // The paired devices (#1026), on the kept connection:
+  // -> empty; <- {hr:i32, count:u16, count x {address:u64, kind:u8 (1 classic, 2 LE,
+  //    3 both), address_type:u8 (0 public, 1 random), class:u32, flags:u8 (1 connected),
+  //    name_bytes:u16, name (UTF-8), uuid_count:u8, uuid_count x uuid:16}}
+  kBonded = 6,
+  // An LE scan (#1026), on a connection (a host) of its own, which then carries
+  // the scan's reports (brokered_bluetooth_le_scan.h):
+  // -> {active:u8 (0|1)}; <- {hr:i32 (S_OK: the watcher runs, else its failure)}
+  kLeScan = 7,
 };
 
 inline constexpr int32_t kOk = 0, kFailed = 1, kInvalid = 2;
@@ -74,7 +87,17 @@ inline constexpr uint32_t kInquiryDeviceBytes = 8 + 4 + 1 + 2;  // before its na
 inline constexpr uint32_t kMaxInquiryReplyBytes = 64 * 1024;
 inline constexpr uint64_t kMaxAddress = 0xFFFFFFFFFFFFull;      // 48 bits, never 0
 inline constexpr uint32_t kMaxClassOfDevice = 0xFFFFFF;          // 24 bits
+// The paired devices: at most this many, each with at most this many SDP service
+// classes, names as an inquiry's, and at most 64 KiB in all; the host leaves out
+// the devices past either bound.
+inline constexpr uint32_t kMaxBondedDevices = 128;
+inline constexpr uint32_t kMaxDeviceUuids = 64;
+inline constexpr uint32_t kBondedHeaderBytes = 4 + 2;
+inline constexpr uint32_t kBondedDeviceBytes = 8 + 1 + 1 + 4 + 1 + 2;  // before its name
+inline constexpr uint32_t kMaxBondedReplyBytes = 64 * 1024;
+inline constexpr uint32_t kLeScanAnswerBytes = 4;
 inline constexpr uint32_t kMaxReplyPayload = kMaxInquiryReplyBytes;
+static_assert(kMaxBondedReplyBytes <= kMaxReplyPayload);
 inline constexpr size_t kHeaderBytes = 3 * sizeof(uint32_t);
 
 struct Header {
@@ -504,20 +527,172 @@ inline bool DecodeRfcommAnswer(const std::vector<uint8_t>& reply, RfcommAnswer* 
   return true;
 }
 
+// --- the paired devices and LE scans (#1026) ---
+
+// Bit flags of Paired::kind (bluetooth.h's kClassic and kLowEnergy).
+inline constexpr uint8_t kKindClassic = 1, kKindLowEnergy = 2;
+
+// One device Windows lists as paired (bluetooth.h's Device, always bonded).
+struct Paired {
+  uint64_t address = 0;           // 1..kMaxAddress
+  uint8_t kind = 0;               // kKindClassic | kKindLowEnergy, never 0
+  uint8_t address_type = 0;       // 0 public, 1 random (LE)
+  uint32_t class_of_device = 0;   // 24 bits
+  bool connected = false;
+  std::string name;               // UTF-8, may be empty
+  std::vector<Uuid> uuids;        // the SDP service classes, no repeats
+};
+
+// Windows' listing of the paired devices: a failure (< 0: nothing could be
+// listed, then no devices) or S_OK with what it listed.
+struct BondedList {
+  int32_t hr = 0;
+  std::vector<Paired> devices;
+};
+
+inline bool ValidPaired(const Paired& d) {
+  if (d.address == 0 || d.address > kMaxAddress || d.kind == 0 ||
+      d.kind > (kKindClassic | kKindLowEnergy) || d.address_type > 1 ||
+      d.class_of_device > kMaxClassOfDevice || !ValidName(d.name) ||
+      d.uuids.size() > kMaxDeviceUuids)
+    return false;
+  for (size_t i = 0; i < d.uuids.size(); ++i) {
+    for (size_t k = 0; k < i; ++k) {
+      if (d.uuids[i] == d.uuids[k]) return false;
+    }
+  }
+  return true;
+}
+
+// The host's paired devices, as sent: false (nothing to send) for a success
+// code other than S_OK or a failure that lists devices. A device whose address,
+// kind, address type or class breaks ValidPaired, and a repeat of an address,
+// is left out; a name that is not valid UTF-8 or too long goes as none; a
+// repeated service class, and those past kMaxDeviceUuids, are left out; the
+// devices past kMaxBondedDevices or kMaxBondedReplyBytes are left out.
+inline bool EncodeBonded(const BondedList& list, std::vector<uint8_t>* out) {
+  out->clear();
+  if (list.hr > 0 || (list.hr < 0 && !list.devices.empty())) return false;
+  std::vector<uint8_t> body;
+  std::vector<uint64_t> seen;
+  uint32_t count = 0;
+  for (const Paired& d : list.devices) {
+    if (count == kMaxBondedDevices) break;
+    Paired sent = d;
+    if (!ValidName(sent.name)) sent.name.clear();
+    sent.uuids.clear();
+    for (const Uuid& u : d.uuids) {
+      if (sent.uuids.size() == kMaxDeviceUuids) break;
+      if (std::find(sent.uuids.begin(), sent.uuids.end(), u) == sent.uuids.end())
+        sent.uuids.push_back(u);
+    }
+    if (!ValidPaired(sent)) continue;
+    if (std::find(seen.begin(), seen.end(), sent.address) != seen.end()) continue;
+    const size_t bytes = kBondedDeviceBytes + sent.name.size() + 1 + 16 * sent.uuids.size();
+    if (kBondedHeaderBytes + body.size() + bytes > kMaxBondedReplyBytes) break;
+    seen.push_back(sent.address);
+    PutBig32(&body, static_cast<uint32_t>(sent.address >> 32));
+    PutBig32(&body, static_cast<uint32_t>(sent.address));
+    PutU8(&body, sent.kind);
+    PutU8(&body, sent.address_type);
+    PutBig32(&body, sent.class_of_device);
+    PutU8(&body, sent.connected ? 1 : 0);
+    PutBig16(&body, static_cast<uint32_t>(sent.name.size()));
+    body.insert(body.end(), sent.name.begin(), sent.name.end());
+    PutU8(&body, static_cast<uint8_t>(sent.uuids.size()));
+    for (const Uuid& u : sent.uuids) PutUuid(&body, u);
+    ++count;
+  }
+  PutBig32(out, static_cast<uint32_t>(list.hr));
+  PutBig16(out, count);
+  out->insert(out->end(), body.begin(), body.end());
+  return true;
+}
+
+// The system server's check of the host's paired devices: every bound and rule
+// of EncodeBonded, with nothing left out or repaired; any break refuses it all.
+inline bool DecodeBonded(const std::vector<uint8_t>& reply, BondedList* out) {
+  if (reply.size() < kBondedHeaderBytes || reply.size() > kMaxBondedReplyBytes) return false;
+  Reader reader(reply.data(), reply.size());
+  BondedList list;
+  uint16_t count = 0;
+  if (!reader.GetBig32(&list.hr) || !reader.GetBig16(&count) || list.hr > 0 ||
+      count > kMaxBondedDevices || (list.hr < 0 && count != 0))
+    return false;
+  for (uint32_t i = 0; i < count; ++i) {
+    int32_t high = 0, low = 0, cod = 0;
+    uint8_t flags = 0, uuids = 0;
+    uint16_t length = 0;
+    Paired d;
+    if (!reader.GetBig32(&high) || !reader.GetBig32(&low) || !reader.GetU8(&d.kind) ||
+        !reader.GetU8(&d.address_type) || !reader.GetBig32(&cod) || !reader.GetU8(&flags) ||
+        flags > 1 || !reader.GetBig16(&length) || length > kMaxNameBytes ||
+        !reader.GetBytes(length, &d.name) || !reader.GetU8(&uuids) || uuids > kMaxDeviceUuids)
+      return false;
+    for (uint32_t k = 0; k < uuids; ++k) {
+      std::string raw;
+      if (!reader.GetBytes(16, &raw)) return false;
+      Uuid u{};
+      std::copy(raw.begin(), raw.end(), u.begin());
+      d.uuids.push_back(u);
+    }
+    d.address = (uint64_t{static_cast<uint32_t>(high)} << 32) | static_cast<uint32_t>(low);
+    d.class_of_device = static_cast<uint32_t>(cod);
+    d.connected = flags != 0;
+    if (!ValidPaired(d)) return false;
+    for (const Paired& have : list.devices) {
+      if (have.address == d.address) return false;
+    }
+    list.devices.push_back(std::move(d));
+  }
+  if (!reader.Done()) return false;
+  *out = std::move(list);
+  return true;
+}
+
+// kLeScan's request and answer.
+inline void EncodeLeScan(bool active, std::vector<uint8_t>* out) {
+  out->clear();
+  PutU8(out, active ? 1 : 0);
+}
+inline bool DecodeLeScan(const std::vector<uint8_t>& request, bool* active) {
+  Reader reader(request.data(), request.size());
+  uint8_t value = 0;
+  if (!reader.GetU8(&value) || value > 1 || !reader.Done()) return false;
+  *active = value != 0;
+  return true;
+}
+// S_OK (the watcher runs) or its failure; never another success code.
+inline bool EncodeLeScanAnswer(int32_t hr, std::vector<uint8_t>* out) {
+  out->clear();
+  if (hr > 0) return false;
+  PutBig32(out, static_cast<uint32_t>(hr));
+  return true;
+}
+inline bool DecodeLeScanAnswer(const std::vector<uint8_t>& reply, int32_t* hr) {
+  if (reply.size() != kLeScanAnswerBytes) return false;
+  Reader reader(reply.data(), reply.size());
+  int32_t value = 0;
+  if (!reader.GetBig32(&value) || !reader.Done() || value > 0) return false;
+  *hr = value;
+  return true;
+}
+
 struct Backend {
   virtual ~Backend() = default;
   virtual State GetState() = 0;
   virtual Switch SetState(bool on) = 0;
   // A classic inquiry of about `seconds` (1..kMaxInquirySeconds).
   virtual Inquiry Inquire(int seconds) = 0;
+  // Windows' paired devices, classic and LE.
+  virtual BondedList Bonded() = 0;
 };
 
-// One request: kInvalid for an unknown op (kRfcommConnect and kRfcommListen
-// are not requests of this kind: the host's loop takes them) or a payload that
-// is not exactly the op's (the host then closes the connection), kFailed when
-// the backend's
-// answer breaks ValidState/ValidSwitch or EncodeInquiry's rules (nothing is
-// sent but the status).
+// One request: kInvalid for an unknown op (kRfcommConnect, kRfcommListen and
+// kLeScan are not requests of this kind: the host's loop takes them) or a
+// payload that is not exactly the op's (the host then closes the connection),
+// kFailed when the backend's answer breaks ValidState/ValidSwitch or
+// EncodeInquiry's or EncodeBonded's rules (nothing is sent but the status).
 inline int32_t Dispatch(Backend& backend, uint32_t op, const std::vector<uint8_t>& request,
                         std::vector<uint8_t>* reply) {
   reply->clear();
@@ -537,6 +712,10 @@ inline int32_t Dispatch(Backend& backend, uint32_t op, const std::vector<uint8_t
       if (!reader.GetU8(&seconds) || seconds < 1 || seconds > kMaxInquirySeconds || !reader.Done())
         return kInvalid;
       return EncodeInquiry(backend.Inquire(seconds), reply) ? kOk : kFailed;
+    }
+    case kBonded: {
+      if (!reader.Done()) return kInvalid;
+      return EncodeBonded(backend.Bonded(), reply) ? kOk : kFailed;
     }
     default:
       return kInvalid;

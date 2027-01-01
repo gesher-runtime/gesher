@@ -47,6 +47,15 @@ rb::Inquiry InquireLocal(int) {
   i.hr = E_NOTIMPL;
   return i;
 }
+rb::BondedList ListBondedLocal() {
+  rb::BondedList l;
+  l.hr = E_NOTIMPL;
+  return l;
+}
+std::shared_ptr<Scan> ScanLocal(bool, HRESULT* hr) {
+  *hr = E_NOTIMPL;
+  return nullptr;
+}
 
 namespace {
 
