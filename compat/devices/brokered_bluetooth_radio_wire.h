@@ -52,15 +52,24 @@ enum Op : uint32_t {
   kRfcommConnect = 4,
   // -> {secure:u8, uuid:16, name_bytes:u16, name (UTF-8)}; <- RfcommAnswer
   kRfcommListen = 5,
-  // The paired devices (#1026), on the kept connection:
+  // The paired devices (#1026), on the listing's kept connection (not the state's):
   // -> empty; <- {hr:i32, count:u16, count x {address:u64, kind:u8 (1 classic, 2 LE,
   //    3 both), address_type:u8 (0 public, 1 random), class:u32, flags:u8 (1 connected),
-  //    name_bytes:u16, name (UTF-8), uuid_count:u8, uuid_count x uuid:16}}
+  //    name_bytes:u16, name (UTF-8), uuid_count:u16, uuid_count x uuid:16}}
   kBonded = 6,
   // An LE scan (#1026), on a connection (a host) of its own, which then carries
   // the scan's reports (brokered_bluetooth_le_scan.h):
   // -> {active:u8 (0|1)}; <- {hr:i32 (S_OK: the watcher runs, else its failure)}
   kLeScan = 7,
+  // A wait for a change Windows announces to the host (#1026: the radio's state, a
+  // listed paired device's connection), on the listing's connection:
+  // -> {timeout_ms:u32 (1..kMaxChangeWaitMs)}; <- {changed:u8 (0|1)}, at the change,
+  // at the time-out, or at once after kWaitCancel. Only kWaitCancel may follow it
+  // before its answer.
+  kWaitChange = 8,
+  // -> empty, with no answer of its own: ends the wait now (its answer still comes).
+  // One that crosses the wait's answer arrives with no wait to end, and is dropped.
+  kWaitCancel = 9,
 };
 
 inline constexpr int32_t kOk = 0, kFailed = 1, kInvalid = 2;
@@ -87,17 +96,25 @@ inline constexpr uint32_t kInquiryDeviceBytes = 8 + 4 + 1 + 2;  // before its na
 inline constexpr uint32_t kMaxInquiryReplyBytes = 64 * 1024;
 inline constexpr uint64_t kMaxAddress = 0xFFFFFFFFFFFFull;      // 48 bits, never 0
 inline constexpr uint32_t kMaxClassOfDevice = 0xFFFFFF;          // 24 bits
-// The paired devices: at most this many, each with at most this many SDP service
-// classes, names as an inquiry's, and at most 64 KiB in all; the host leaves out
-// the devices past either bound.
-inline constexpr uint32_t kMaxBondedDevices = 128;
-inline constexpr uint32_t kMaxDeviceUuids = 64;
+// The paired devices: at most this many (BluetoothManagerService's
+// MAX_BONDED_DEVICES), each with at most this many SDP service classes (its
+// MAX_DEVICE_UUIDS), names as an inquiry's, and at most 256 KiB in all. A listing
+// that a bound would cut is sent as the failure kListingCut, with no devices (a
+// part of the list read as all of it would unpair the rest); service classes past
+// kMaxDeviceUuids are left out, as BluetoothManagerService's answer to apps does.
+inline constexpr uint32_t kMaxBondedDevices = 1024;
+inline constexpr uint32_t kMaxDeviceUuids = 256;
 inline constexpr uint32_t kBondedHeaderBytes = 4 + 2;
 inline constexpr uint32_t kBondedDeviceBytes = 8 + 1 + 1 + 4 + 1 + 2;  // before its name
-inline constexpr uint32_t kMaxBondedReplyBytes = 64 * 1024;
+inline constexpr uint32_t kMaxBondedReplyBytes = 256 * 1024;
+inline constexpr int32_t kListingCut = static_cast<int32_t>(0x800700EAu);  // ERROR_MORE_DATA
 inline constexpr uint32_t kLeScanAnswerBytes = 4;
-inline constexpr uint32_t kMaxReplyPayload = kMaxInquiryReplyBytes;
-static_assert(kMaxBondedReplyBytes <= kMaxReplyPayload);
+// A wait for a change: at most this long (the watch polls every 10 s).
+inline constexpr uint32_t kMaxChangeWaitMs = 15000;
+inline constexpr uint32_t kWaitChangeBytes = 4;
+inline constexpr uint32_t kWaitChangeAnswerBytes = 1;
+inline constexpr uint32_t kMaxReplyPayload = kMaxBondedReplyBytes;
+static_assert(kMaxInquiryReplyBytes <= kMaxReplyPayload);
 inline constexpr size_t kHeaderBytes = 3 * sizeof(uint32_t);
 
 struct Header {
@@ -568,16 +585,22 @@ inline bool ValidPaired(const Paired& d) {
 // code other than S_OK or a failure that lists devices. A device whose address,
 // kind, address type or class breaks ValidPaired, and a repeat of an address,
 // is left out; a name that is not valid UTF-8 or too long goes as none; a
-// repeated service class, and those past kMaxDeviceUuids, are left out; the
-// devices past kMaxBondedDevices or kMaxBondedReplyBytes are left out.
+// repeated service class, and those past kMaxDeviceUuids, are left out. A
+// listing with more devices than kMaxBondedDevices or kMaxBondedReplyBytes hold
+// goes as the failure kListingCut, with none.
 inline bool EncodeBonded(const BondedList& list, std::vector<uint8_t>* out) {
   out->clear();
   if (list.hr > 0 || (list.hr < 0 && !list.devices.empty())) return false;
   std::vector<uint8_t> body;
   std::vector<uint64_t> seen;
   uint32_t count = 0;
+  const auto cut = [out] {
+    out->clear();
+    PutBig32(out, static_cast<uint32_t>(kListingCut));
+    PutBig16(out, 0);
+    return true;
+  };
   for (const Paired& d : list.devices) {
-    if (count == kMaxBondedDevices) break;
     Paired sent = d;
     if (!ValidName(sent.name)) sent.name.clear();
     sent.uuids.clear();
@@ -588,8 +611,10 @@ inline bool EncodeBonded(const BondedList& list, std::vector<uint8_t>* out) {
     }
     if (!ValidPaired(sent)) continue;
     if (std::find(seen.begin(), seen.end(), sent.address) != seen.end()) continue;
-    const size_t bytes = kBondedDeviceBytes + sent.name.size() + 1 + 16 * sent.uuids.size();
-    if (kBondedHeaderBytes + body.size() + bytes > kMaxBondedReplyBytes) break;
+    const size_t bytes = kBondedDeviceBytes + sent.name.size() + 2 + 16 * sent.uuids.size();
+    if (count == kMaxBondedDevices ||
+        kBondedHeaderBytes + body.size() + bytes > kMaxBondedReplyBytes)
+      return cut();
     seen.push_back(sent.address);
     PutBig32(&body, static_cast<uint32_t>(sent.address >> 32));
     PutBig32(&body, static_cast<uint32_t>(sent.address));
@@ -599,7 +624,7 @@ inline bool EncodeBonded(const BondedList& list, std::vector<uint8_t>* out) {
     PutU8(&body, sent.connected ? 1 : 0);
     PutBig16(&body, static_cast<uint32_t>(sent.name.size()));
     body.insert(body.end(), sent.name.begin(), sent.name.end());
-    PutU8(&body, static_cast<uint8_t>(sent.uuids.size()));
+    PutBig16(&body, static_cast<uint32_t>(sent.uuids.size()));
     for (const Uuid& u : sent.uuids) PutUuid(&body, u);
     ++count;
   }
@@ -621,13 +646,13 @@ inline bool DecodeBonded(const std::vector<uint8_t>& reply, BondedList* out) {
     return false;
   for (uint32_t i = 0; i < count; ++i) {
     int32_t high = 0, low = 0, cod = 0;
-    uint8_t flags = 0, uuids = 0;
-    uint16_t length = 0;
+    uint8_t flags = 0;
+    uint16_t length = 0, uuids = 0;
     Paired d;
     if (!reader.GetBig32(&high) || !reader.GetBig32(&low) || !reader.GetU8(&d.kind) ||
         !reader.GetU8(&d.address_type) || !reader.GetBig32(&cod) || !reader.GetU8(&flags) ||
         flags > 1 || !reader.GetBig16(&length) || length > kMaxNameBytes ||
-        !reader.GetBytes(length, &d.name) || !reader.GetU8(&uuids) || uuids > kMaxDeviceUuids)
+        !reader.GetBytes(length, &d.name) || !reader.GetBig16(&uuids) || uuids > kMaxDeviceUuids)
       return false;
     for (uint32_t k = 0; k < uuids; ++k) {
       std::string raw;
@@ -678,6 +703,30 @@ inline bool DecodeLeScanAnswer(const std::vector<uint8_t>& reply, int32_t* hr) {
   return true;
 }
 
+// kWaitChange's request and answer.
+inline void EncodeWaitChange(uint32_t timeout_ms, std::vector<uint8_t>* out) {
+  out->clear();
+  PutBig32(out, (std::max)(1u, (std::min)(timeout_ms, kMaxChangeWaitMs)));
+}
+inline bool DecodeWaitChange(const std::vector<uint8_t>& request, uint32_t* timeout_ms) {
+  Reader reader(request.data(), request.size());
+  int32_t value = 0;
+  if (!reader.GetBig32(&value) || !reader.Done()) return false;
+  const uint32_t ms = static_cast<uint32_t>(value);
+  if (ms == 0 || ms > kMaxChangeWaitMs) return false;
+  *timeout_ms = ms;
+  return true;
+}
+inline void EncodeWaitChangeAnswer(bool changed, std::vector<uint8_t>* out) {
+  out->clear();
+  PutU8(out, changed ? 1 : 0);
+}
+inline bool DecodeWaitChangeAnswer(const std::vector<uint8_t>& reply, bool* changed) {
+  if (reply.size() != kWaitChangeAnswerBytes || reply[0] > 1) return false;
+  *changed = reply[0] != 0;
+  return true;
+}
+
 struct Backend {
   virtual ~Backend() = default;
   virtual State GetState() = 0;
@@ -688,8 +737,9 @@ struct Backend {
   virtual BondedList Bonded() = 0;
 };
 
-// One request: kInvalid for an unknown op (kRfcommConnect, kRfcommListen and
-// kLeScan are not requests of this kind: the host's loop takes them) or a
+// One request: kInvalid for an unknown op (kRfcommConnect, kRfcommListen,
+// kLeScan, kWaitChange and kWaitCancel are not requests of this kind: the
+// host's loop takes them) or a
 // payload that is not exactly the op's (the host then closes the connection),
 // kFailed when the backend's answer breaks ValidState/ValidSwitch or
 // EncodeInquiry's or EncodeBonded's rules (nothing is sent but the status).

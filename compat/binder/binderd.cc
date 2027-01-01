@@ -3229,7 +3229,8 @@ void ServeWifi(HANDLE pipe, In in) {
 // switches the radio, runs inquiries, lists the paired devices, makes RFCOMM
 // sockets and runs LE scans' watchers (brokered_bluetooth_radio_wire.h,
 // brokered_bluetooth_rfcomm.h, brokered_bluetooth_le_scan.h) and binderd
-// hands it this connection (one host per connection: an inquiry, an RFCOMM
+// hands it this connection (one host per connection: the radio's state, the
+// paired devices' listing and its wait for a change, an inquiry, an RFCOMM
 // socket, a listener and a scanning mode each have a connection of their own).
 // BluetoothManagerService and BluetoothRequests keep every Android check and
 // the user's consent.

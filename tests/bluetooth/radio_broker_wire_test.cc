@@ -155,7 +155,7 @@ void PutPaired(std::vector<uint8_t>* out, uint64_t address, uint8_t kind, uint8_
   rb::PutU8(out, flags);
   rb::PutBig16(out, static_cast<uint32_t>(name.size()));
   out->insert(out->end(), name.begin(), name.end());
-  rb::PutU8(out, static_cast<uint8_t>(uuid_count < 0 ? uuids.size() : static_cast<size_t>(uuid_count)));
+  rb::PutBig16(out, static_cast<uint32_t>(uuid_count < 0 ? uuids.size() : static_cast<size_t>(uuid_count)));
   for (const rb::Uuid& u : uuids) rb::PutUuid(out, u);
 }
 
@@ -798,23 +798,42 @@ int main() {
               list.devices[1].uuids.front() == many.front() &&
               list.devices[1].uuids.back() == many[rb::kMaxDeviceUuids - 1],
           "bad addresses, kinds, types and classes left out, a repeat left out, a bad name as "
-          "none, repeated UUIDs and those past 64 left out");
+          "none, repeated UUIDs and those past 256 left out");
+    Check(rb::kMaxBondedDevices == 1024 && rb::kMaxDeviceUuids == 256,
+          "the paired devices' bounds are BluetoothManagerService's (MAX_BONDED_DEVICES 1024, "
+          "MAX_DEVICE_UUIDS 256)");
+    // A listing a bound would cut is no listing: a part of it read as all of it would
+    // unpair the rest (#1026).
+    const auto cut = [&](const char* what) {
+      Check(rb::Dispatch(radio, rb::kBonded, {}, &reply) == rb::kOk && reply == InquiryHead(0x800700EAu, 0) &&
+                rb::DecodeBonded(reply, &list) && list.hr == rb::kListingCut && list.devices.empty(),
+            what);
+    };
     radio.bonded.devices.clear();
-    for (uint64_t i = 1; i <= rb::kMaxBondedDevices + 5; ++i)
+    for (uint64_t i = 1; i <= rb::kMaxBondedDevices; ++i)
       radio.bonded.devices.push_back(Pair(i, 1, 0, 0, false, "d"));
     Check(rb::Dispatch(radio, rb::kBonded, {}, &reply) == rb::kOk && rb::DecodeBonded(reply, &list) &&
-              list.devices.size() == rb::kMaxBondedDevices,
-          "at most 128 paired devices are sent");
+              list.hr == 0 && list.devices.size() == rb::kMaxBondedDevices,
+          "1024 paired devices are sent whole");
+    radio.bonded.devices.push_back(Pair(rb::kMaxBondedDevices + 1, 1, 0, 0, false, "d"));
+    cut("1025 paired devices go as ERROR_MORE_DATA with none, never as the first 1024");
+    radio.bonded.devices.back() = Pair(1, 1, 0, 0, false, "again");
+    Check(rb::Dispatch(radio, rb::kBonded, {}, &reply) == rb::kOk && rb::DecodeBonded(reply, &list) &&
+              list.hr == 0 && list.devices.size() == rb::kMaxBondedDevices,
+          "a repeat past 1024 is left out, not counted as a cut");
     radio.bonded.devices.clear();
     const std::string longest(rb::kMaxNameBytes, 'n');
     std::vector<rb::Uuid> full(many.begin(), many.begin() + rb::kMaxDeviceUuids);
-    for (uint64_t i = 1; i <= 100; ++i) radio.bonded.devices.push_back(Pair(i, 1, 0, 0, false, longest, full));
-    const size_t device_bytes = rb::kBondedDeviceBytes + rb::kMaxNameBytes + 1 + 16 * rb::kMaxDeviceUuids;
+    const size_t device_bytes = rb::kBondedDeviceBytes + rb::kMaxNameBytes + 2 + 16 * rb::kMaxDeviceUuids;
+    const size_t fit = (rb::kMaxBondedReplyBytes - rb::kBondedHeaderBytes) / device_bytes;
+    for (uint64_t i = 1; i <= fit; ++i) radio.bonded.devices.push_back(Pair(i, 1, 0, 0, false, longest, full));
     Check(rb::Dispatch(radio, rb::kBonded, {}, &reply) == rb::kOk &&
               reply.size() <= rb::kMaxBondedReplyBytes && rb::DecodeBonded(reply, &list) &&
-              list.devices.size() == (rb::kMaxBondedReplyBytes - rb::kBondedHeaderBytes) / device_bytes &&
+              list.hr == 0 && list.devices.size() == fit &&
               list.devices.back().name == longest && list.devices.back().uuids == full,
-          "at most 64 KiB are sent, whole devices only");
+          "the largest devices that fit 256 KiB are sent whole");
+    radio.bonded.devices.push_back(Pair(fit + 1, 1, 0, 0, false, longest, full));
+    cut("a listing past 256 KiB goes as ERROR_MORE_DATA with none, never cut");
 
     // The system server takes only a well-formed list, whole.
     list = rb::BondedList{};
@@ -836,7 +855,19 @@ int main() {
       PutPaired(&b, kPods, 1, 0, 0, 0, "", {});
       refused(b, "a failure with devices refused");
     }
-    refused(InquiryHead(0, rb::kMaxBondedDevices + 1), "129 devices refused");
+    refused(InquiryHead(0, rb::kMaxBondedDevices + 1), "1025 devices refused");
+    {
+      // 1025 well-formed devices, each within every other bound: the count alone refuses it.
+      std::vector<uint8_t> b = InquiryHead(0, rb::kMaxBondedDevices + 1);
+      for (uint64_t i = 1; i <= rb::kMaxBondedDevices + 1; ++i) PutPaired(&b, i, 1, 0, 0, 0, "", {});
+      refused(b, "1025 well-formed devices refused whole");
+      std::vector<uint8_t> ok = InquiryHead(0, rb::kMaxBondedDevices);
+      for (uint64_t i = 1; i <= rb::kMaxBondedDevices; ++i) PutPaired(&ok, i, 1, 0, 0, 0, "", {});
+      Check(rb::DecodeBonded(ok, &list) && list.devices.size() == rb::kMaxBondedDevices,
+            "1024 well-formed devices taken");
+      list = rb::BondedList{};
+      list.hr = 7;
+    }
     refused(InquiryHead(0, 1), "a count past the bytes refused");
     refused(one(0, 1, 0, 0, 0, "", {}), "address 0 refused");
     refused(one(rb::kMaxAddress + 1, 1, 0, 0, 0, "", {}), "a 49-bit address refused");
@@ -851,7 +882,7 @@ int main() {
     refused(one(kPods, 1, 0, 0, 0, "", {a2dp}, 2), "a UUID count past the bytes refused");
     {
       std::vector<rb::Uuid> over(many.begin(), many.begin() + rb::kMaxDeviceUuids + 1);
-      refused(one(kPods, 1, 0, 0, 0, "", over), "65 UUIDs refused");
+      refused(one(kPods, 1, 0, 0, 0, "", over), "257 UUIDs refused");
     }
     {
       std::vector<uint8_t> b = one(kPods, 1, 0, 0, 0, "x", {});
@@ -865,7 +896,40 @@ int main() {
       refused(b, "a repeated address refused");
     }
     std::vector<uint8_t> big(rb::kMaxBondedReplyBytes + 1, 0);
-    refused(big, "a list past 64 KiB refused");
+    refused(big, "a list past 256 KiB refused");
+  }
+
+  // --- kWaitChange / kWaitCancel: a wait for a change Windows announces (#1026).
+  {
+    std::vector<uint8_t> bytes;
+    uint32_t ms = 0;
+    rb::EncodeWaitChange(10000, &bytes);
+    Check(bytes == Big32(10000) && rb::DecodeWaitChange(bytes, &ms) && ms == 10000, "a 10 s wait's request");
+    rb::EncodeWaitChange(0, &bytes);
+    Check(rb::DecodeWaitChange(bytes, &ms) && ms == 1, "a wait of 0 is sent as 1 ms");
+    rb::EncodeWaitChange(rb::kMaxChangeWaitMs + 1, &bytes);
+    Check(rb::DecodeWaitChange(bytes, &ms) && ms == rb::kMaxChangeWaitMs, "a longer wait is sent as 15 s");
+    ms = 7;
+    Check(!rb::DecodeWaitChange(Big32(0), &ms) && !rb::DecodeWaitChange(Big32(rb::kMaxChangeWaitMs + 1), &ms) &&
+              !rb::DecodeWaitChange({0, 0, 1}, &ms) && !rb::DecodeWaitChange({0, 0, 0, 1, 0}, &ms) &&
+              !rb::DecodeWaitChange(Big32(0xFFFFFFFFu), &ms) && ms == 7,
+          "a wait of 0, past 15 s or of another size is refused");
+    bool changed = false;
+    rb::EncodeWaitChangeAnswer(true, &bytes);
+    Check(bytes == std::vector<uint8_t>{1} && rb::DecodeWaitChangeAnswer(bytes, &changed) && changed,
+          "a change's answer");
+    rb::EncodeWaitChangeAnswer(false, &bytes);
+    Check(bytes == std::vector<uint8_t>{0} && rb::DecodeWaitChangeAnswer(bytes, &changed) && !changed,
+          "a time-out's answer");
+    changed = true;
+    Check(!rb::DecodeWaitChangeAnswer({}, &changed) && !rb::DecodeWaitChangeAnswer({2}, &changed) &&
+              !rb::DecodeWaitChangeAnswer({0, 0}, &changed) && changed,
+          "an answer other than one byte 0 or 1 is refused");
+    const int gets = radio.gets, listings = radio.listings;
+    Check(rb::Dispatch(radio, rb::kWaitChange, Big32(1000), &reply) == rb::kInvalid && reply.empty() &&
+              rb::Dispatch(radio, rb::kWaitCancel, {}, &reply) == rb::kInvalid && reply.empty() &&
+              radio.gets == gets && radio.listings == listings,
+          "kWaitChange and kWaitCancel are the host loop's, not requests of Dispatch");
   }
 
   // --- kLeScan: an LE scan's watcher in the host (#1026): request and answer.

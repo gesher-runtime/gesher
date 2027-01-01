@@ -11,9 +11,13 @@
 // The system server keeps one such connection for each scanning mode (active,
 // passive) and hands its reports to every scan of that mode that runs
 // (Feed's taps), as each would have had from a watcher of its own; the
-// connection closes when the last of them stops, and ends them all when Windows
-// stops its watcher or the connection breaks. Each tap holds at most
-// kQueueReports reports, the oldest dropped, as the backend's own scans.
+// connection closes kLingerMs after the last of them stops (a scan that starts
+// meanwhile joins it, so that scans that cycle keep one host), and ends them all
+// when Windows stops its watcher or the connection breaks. Each tap holds at
+// most kQueueReports reports, the oldest dropped, as the backend's own scans.
+// The reports reach the system server's BluetoothBroker, and from it the apps'
+// processes, whose BluetoothLeScanner applies each scan's filters (the host and
+// the system server filter nothing).
 //
 // Frames (brokered_bluetooth_radio_wire.h's Header: {magic, type, bytes}, then
 // a big-endian payload), only from the host:
@@ -35,6 +39,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <iterator>
 #include <memory>
 #include <mutex>
@@ -63,6 +68,9 @@ inline constexpr size_t kQueueReports = 2048;
 inline constexpr int kWaitMs = 50;
 inline constexpr size_t kBatchBytes = 32 * 1024;
 inline constexpr uint64_t kStallMs = 10000;
+// How long the system server keeps a mode's connection (and its host's watcher)
+// after its last scan stopped.
+inline constexpr uint64_t kLingerMs = 5000;
 
 inline constexpr uint8_t kConnectable = 1, kScanResponse = 2, kLegacy = 4;
 
@@ -240,9 +248,15 @@ inline void RelayReports(HostIo& io, ReportSource& scan) {
 
 // --- the system server ------------------------------------------------------------------
 
-// One connection's reports, shared by the scans of its mode.
+// One connection's reports, shared by the scans of its mode. With a clock and
+// linger_ms, the connection outlives its last scan by linger_ms (Done() then
+// says so), and a scan that joins meanwhile takes it up again; without them the
+// last scan's stop lets it go at once.
 class Feed : public std::enable_shared_from_this<Feed> {
  public:
+  explicit Feed(std::function<uint64_t()> now = nullptr, uint64_t linger_ms = 0)
+      : now_(std::move(now)), linger_ms_(now_ ? linger_ms : 0) {}
+
   // One scan's view of the feed.
   class Tap {
    public:
@@ -277,6 +291,7 @@ class Feed : public std::enable_shared_from_this<Feed> {
     if (ended_ || released_) return nullptr;
     auto tap = std::make_shared<Tap>(shared_from_this());
     taps_.push_back(tap.get());
+    idle_since_ = 0;
     return tap;
   }
 
@@ -309,9 +324,11 @@ class Feed : public std::enable_shared_from_this<Feed> {
   }
 
   // Whether the connection has nothing left to carry: Windows stopped the
-  // watcher, the connection ended, or the last scan left.
+  // watcher, the connection ended, or the last scan left (linger_ms ago).
   bool Done() {
     std::lock_guard<std::mutex> lock(mu_);
+    if (!ended_ && !released_ && idle_since_ != 0 && now_() - idle_since_ >= linger_ms_)
+      released_ = true;
     return ended_ || released_;
   }
 
@@ -326,7 +343,13 @@ class Feed : public std::enable_shared_from_this<Feed> {
     auto it = std::find(taps_.begin(), taps_.end(), tap);
     if (it != taps_.end()) taps_.erase(it);
     tap->queue_.Close();
-    if (taps_.empty()) released_ = true;
+    if (!taps_.empty() || ended_ || released_) return;
+    if (linger_ms_ == 0) {
+      released_ = true;
+    } else {
+      const uint64_t now = now_();
+      idle_since_ = now == 0 ? 1 : now;
+    }
   }
 
   void EndLocked(int32_t error) {
@@ -338,10 +361,13 @@ class Feed : public std::enable_shared_from_this<Feed> {
     taps_.clear();
   }
 
+  const std::function<uint64_t()> now_;
+  const uint64_t linger_ms_;
   std::mutex mu_;
-  std::vector<Tap*> taps_;  // guarded by mu_
-  bool ended_ = false;      // guarded by mu_
-  bool released_ = false;   // guarded by mu_
+  std::vector<Tap*> taps_;    // guarded by mu_
+  bool ended_ = false;        // guarded by mu_
+  bool released_ = false;     // guarded by mu_
+  uint64_t idle_since_ = 0;   // guarded by mu_: when the last scan left (0: a scan runs)
 };
 
 }  // namespace gesher::devices::bluetooth::radio_broker::le_scan

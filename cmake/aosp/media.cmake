@@ -76,7 +76,8 @@ target_link_libraries(gesher_wifi_broker PUBLIC iphlpapi mincore)
 # kBluetoothRadio): the radio's state and switch, classic inquiries, the paired
 # devices, RFCOMM sockets and LE scans, with the Windows backend's own calls
 # (bluetooth_win.cc's ReadLocalRadio, SwitchLocalRadio, InquireLocal,
-# ListBondedLocal, ConnectLocalRfcomm, ListenLocalRfcomm and ScanLocal). The backend's
+# ListBondedLocal, WaitLocalChange, ConnectLocalRfcomm, ListenLocalRfcomm and
+# ScanLocal). The backend's
 # other files come along for its helpers; Windows' Bluetooth DLLs and combase
 # are still found at run time, never imported. The flags are the bluetooth
 # track's (framework_runtime's warning set).

@@ -141,15 +141,75 @@ public final class BluetoothPollHost {
         s.poll();
         check(s.mDevices.isEmpty() && s.events.contains("BOND 25b00a5a5 12>10"),
                 "a listing that works and finds none unpairs: " + s.events);
-        s = baseline();
-        WindowsBluetooth.script(true, true);
-        WindowsBluetooth.lists(true);
+        // A first look whose listing failed (#1026) knows no paired devices, and is no baseline:
+        // the first listing that works is, with no BOND_STATE_CHANGED or ACL_CONNECTED for the
+        // devices that were paired (and connected) all along.
+        WindowsBluetooth.script(true);
+        WindowsBluetooth.lists(false);
         WindowsBluetooth.listingHr = 0x800700E9;
         Service first = new Service();
+        first.poll();
+        check(first.mState == BluetoothAdapter.STATE_ON && first.mDevices.isEmpty()
+                && first.events.isEmpty(), "a first look whose listing failed knows no paired devices");
+        first.poll();
+        check(first.mDevices.isEmpty() && first.events.isEmpty(), "nor does a second that failed");
+        WindowsBluetooth.listingHr = 0;
+        WindowsBluetooth.lists(true);
+        SystemServer.lines.clear();
+        first.poll();
+        check(first.mDevices.containsKey(HEADSET) && first.events.isEmpty(),
+                "the first listing that works is the baseline: no BOND or ACL for the headset: "
+                + first.events);
+        check(SystemServer.lines.equals(List.of(
+                "bluetooth: 1 paired device(s) (HRESULT 0x00000000), after a listing that failed")),
+                "and it is logged: " + SystemServer.lines);
         WindowsBluetooth.lists(false);
         first.poll();
-        check(first.mState == BluetoothAdapter.STATE_ON && first.mDevices.isEmpty(),
-                "a first look whose listing failed knows no paired devices");
+        check(first.mDevices.isEmpty() && first.events.contains("BOND 25b00a5a5 12>10")
+                && first.events.contains("ACL 25b00a5a5 false"),
+                "from then on an unpairing is broadcast: " + first.events);
+        // A device createBond() was pairing meanwhile still gets its BONDED.
+        WindowsBluetooth.lists(false);
+        WindowsBluetooth.listingHr = 0x800700E9;
+        Service pairing = new Service();
+        pairing.poll();
+        pairing.mPairing.add(HEADSET);
+        WindowsBluetooth.listingHr = 0;
+        WindowsBluetooth.lists(true);
+        pairing.poll();
+        check(pairing.events.equals(List.of("BOND 25b00a5a5 11>12")),
+                "a pairing under an unknown baseline still ends BONDED: " + pairing.events);
+        // The radio comes on and that look's listing fails: no look with the radio on to keep
+        // from, so the next listing that works is the baseline (no BOND_STATE_CHANGED for the
+        // devices paired all along; their connections, made since the radio came on, are).
+        s = baseline();
+        WindowsBluetooth.script(false);
+        s.poll();
+        s.events.clear();
+        WindowsBluetooth.script(true);
+        WindowsBluetooth.lists(false);
+        WindowsBluetooth.listingHr = 0x800700E9;
+        s.poll();
+        check(s.mState == BluetoothAdapter.STATE_ON && s.mDevices.isEmpty()
+                && !s.events.toString().contains("BOND") && !s.events.toString().contains("ACL"),
+                "back on with a listing that failed: on, nothing known, nothing but the state: " + s.events);
+        s.events.clear();
+        WindowsBluetooth.listingHr = 0;
+        WindowsBluetooth.lists(true);
+        s.poll();
+        check(s.mDevices.containsKey(HEADSET) && s.events.equals(List.of("ACL 25b00a5a5 true")),
+                "the next listing that works: no BONDED, the connection: " + s.events);
+        // A switch off that Windows refused (TURNING_OFF, then on again) with a listing that
+        // fails keeps the paired devices of the last look, which had the radio on.
+        s = baseline();
+        s.mState = BluetoothAdapter.STATE_TURNING_OFF;
+        WindowsBluetooth.script(true);
+        WindowsBluetooth.lists(false);
+        WindowsBluetooth.listingHr = 0x800700E9;
+        s.poll();
+        check(s.mState == BluetoothAdapter.STATE_ON && s.mDevices.containsKey(HEADSET)
+                && !s.events.toString().contains("BOND") && !s.events.toString().contains("ACL"),
+                "a refused switch off with a failed listing keeps the paired devices: " + s.events);
         WindowsBluetooth.listingHr = 0;
 
         // Off: no list, one reading.
@@ -160,7 +220,8 @@ public final class BluetoothPollHost {
                 && WindowsBluetooth.listings == 0, "off: one reading, no list");
         System.out.println("BluetoothPollHost passed: " + checks
                 + " checks (the first look's paired devices and HRESULT; a switch under the list:"
-                + " no BOND_NONE, bounded looks; a failed listing keeps the paired devices)");
+                + " no BOND_NONE, bounded looks; a failed listing keeps the paired devices, and"
+                + " with none to keep the first that works is the baseline)");
     }
 }
 class BluetoothAdapter {

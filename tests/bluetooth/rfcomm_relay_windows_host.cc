@@ -13,10 +13,18 @@
 //                        them before its socket was shut down and closed (kSinkOk), or not
 //                        (kSinkShort)
 //   listen "relay test": channel 7, two connections (0xA1, 0xA2) that greet ("hello N") and echo
+// and, for the paired devices and LE scans (#1026):
+//   kBonded: two devices (0xA1 classic, connected; 0xB2 LE); kWaitChange: a wait of
+//   kChangeAfterMs' length hears a change after 50 ms, any other waits for its end or
+//   the system server's kWaitCancel; kLeScan: a watcher (active or passive) whose
+//   reports, one every 10 ms, carry their count as the address, the active bit in
+//   their flags' connectable bit, until the connection closes.
 #include "../../compat/devices/brokered_bluetooth_radio.h"
 
+#include <atomic>
 #include <cstring>
 #include <map>
+#include <thread>
 #include <string>
 #include <vector>
 
@@ -49,12 +57,71 @@ rb::Inquiry InquireLocal(int) {
 }
 rb::BondedList ListBondedLocal() {
   rb::BondedList l;
-  l.hr = E_NOTIMPL;
+  rb::Paired headset;
+  headset.address = 0xA1;
+  headset.kind = rb::kKindClassic;
+  headset.connected = true;
+  headset.name = "headset";
+  headset.uuids = {kSpp};
+  rb::Paired band;
+  band.address = 0xB2;
+  band.kind = rb::kKindLowEnergy;
+  band.address_type = 1;
+  band.name = "band";
+  l.devices = {headset, band};
   return l;
 }
-std::shared_ptr<Scan> ScanLocal(bool, HRESULT* hr) {
-  *hr = E_NOTIMPL;
-  return nullptr;
+
+constexpr int kChangeAfterMs = 777;
+
+bool WaitLocalChange(int timeoutMs, const std::function<bool()>& stop) {
+  const ULONGLONG start = GetTickCount64();
+  for (;;) {
+    const ULONGLONG waited = GetTickCount64() - start;
+    if (timeoutMs == kChangeAfterMs && waited >= 50) return true;
+    if (waited >= static_cast<ULONGLONG>(timeoutMs) || stop()) return false;
+    Sleep(10);
+  }
+}
+
+namespace {
+
+// A watcher's reports from a thread of its own, as Windows' come.
+class ScriptedScan final : public Scan {
+ public:
+  explicit ScriptedScan(bool active) : active_(active) {
+    thread_ = std::thread([this] {
+      for (uint64_t n = 1; !stop_.load(); ++n) {
+        Advertisement a;
+        a.address = n;
+        a.connectable = active_;
+        a.data = {0x02, 0x01, 0x06};
+        queue_.Push(a);
+        Sleep(10);
+      }
+    });
+  }
+  ~ScriptedScan() override { Stop(); }
+  bool Next(Advertisement* out, int timeoutMs) override { return queue_.Pop(out, timeoutMs); }
+  HRESULT Error() override { return S_OK; }
+  void Stop() override {
+    stop_.store(true);
+    if (thread_.joinable()) thread_.join();
+    queue_.Close();
+  }
+
+ private:
+  const bool active_;
+  Queue<Advertisement> queue_{2048};
+  std::atomic<bool> stop_{false};
+  std::thread thread_;
+};
+
+}  // namespace
+
+std::shared_ptr<Scan> ScanLocal(bool active, HRESULT* hr) {
+  *hr = S_OK;
+  return std::make_shared<ScriptedScan>(active);
 }
 
 namespace {

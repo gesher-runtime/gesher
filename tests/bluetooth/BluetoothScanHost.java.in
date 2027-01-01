@@ -210,7 +210,49 @@ public final class BluetoothScanHost {
         check(detached.errors == 1 && detached.lastError == ScanCallback.SCAN_FAILED_INTERNAL_ERROR,
                 "a live watcher failure still reaches its detached service registration");
         reset();
+        // The radio turned off under the scan (#1026): Windows stops the watcher with
+        // BluetoothError.RadioNotAvailable before the installed device's apps read the radio
+        // off (the system server's look is up to a poll old); the scans end silently, as
+        // Android's do when the radio turns off. Any other stop still fails them.
         field(BluetoothLeScanner.class, "sThread").set(null, Thread.currentThread());
+        Callback radioGone = start(ScanSettings.CALLBACK_TYPE_ALL_MATCHES, 0);
+        Method ended = BluetoothLeScanner.class.getDeclaredMethod("failAll", int.class, boolean.class);
+        ended.setAccessible(true);
+        check(BluetoothHost.radioOn && field(BluetoothLeScanner.class, "RADIO_NOT_AVAILABLE").getInt(null)
+                == 0x80040201, "RadioNotAvailable is BluetoothError 1 as the backend's HRESULT");
+        ended.invoke(null, ScanCallback.SCAN_FAILED_INTERNAL_ERROR, true);
+        Handler.drain();
+        check(radioGone.errors == 0 && client(radioGone) == null
+                && field(BluetoothLeScanner.class, "sThread").get(null) == null,
+                "a watcher stopped by the radio going off ends its scans silently, the radio still read on");
+        reset();
+        field(BluetoothLeScanner.class, "sThread").set(null, Thread.currentThread());
+        Callback otherStop = start(ScanSettings.CALLBACK_TYPE_ALL_MATCHES, 0);
+        ended.invoke(null, ScanCallback.SCAN_FAILED_INTERNAL_ERROR, false);
+        Handler.drain();
+        check(otherStop.errors == 1 && otherStop.lastError == ScanCallback.SCAN_FAILED_INTERNAL_ERROR,
+                "another stop of the watcher with the radio on still fails the scan");
+        reset();
+        field(BluetoothLeScanner.class, "sThread").set(null, Thread.currentThread());
+    }
+    /** The real watch thread over a watcher that Windows stops with {@code hr}, the radio read on. */
+    private static void hubEnds(int hr, int errors, String name) throws Exception {
+        reset();
+        field(BluetoothLeScanner.class, "sThread").set(null, null);
+        WindowsBluetooth.scanEnd = hr;
+        WindowsBluetooth.hub = null;
+        WindowsBluetooth.stops = 0;
+        Callback c = start(ScanSettings.CALLBACK_TYPE_ALL_MATCHES, 0);
+        for (int i = 0; i < 500 && WindowsBluetooth.hub == null; i++) Thread.sleep(10);
+        Thread hub = WindowsBluetooth.hub;
+        if (hub != null) hub.join(5000);
+        Handler.drain();
+        check(hub != null && !hub.isAlive() && WindowsBluetooth.stops == 1 && c.errors == errors
+                && (errors == 0 || c.lastError == ScanCallback.SCAN_FAILED_INTERNAL_ERROR)
+                && client(c) == null && field(BluetoothLeScanner.class, "sThread").get(null) == null,
+                name + ": " + c.errors + " error(s)");
+        WindowsBluetooth.scanEnd = 0;
+        reset();
     }
     private static void unsupported(ScanSettings settings, String name) throws Exception {
         Callback callback = new Callback();
@@ -349,6 +391,8 @@ public final class BluetoothScanHost {
         scanner.cleanup();
         Handler.drain();
         check(cleaned.reports == 0 && client(cleaned) == null, "cleanup removes accepted scans and queued results");
+        hubEnds(0x80040201, 0, "the watch thread's watcher stopped by the radio going off: silent");
+        hubEnds(0x80040204, 1, "the watch thread's watcher stopped for another reason: one failure");
         System.out.println("BluetoothScanHost: " + checks + " checks, " + failures + " failures");
         if (failures != 0) throw new AssertionError("scan contracts failed");
     }
@@ -419,9 +463,25 @@ class BluetoothHost {
 class WindowsBluetooth {
     static String address(long address) { return Long.toHexString(address); }
     static String hresult(int value) { return Integer.toHexString(value); }
-    static long nativeScanStart(boolean active, int[] result) { throw new AssertionError("unexpected native start"); }
-    static byte[] nativeScanNext(long scan, int timeout, long[] meta) { throw new AssertionError("unexpected native next"); }
-    static void nativeScanStop(long scan) { throw new AssertionError("unexpected native stop"); }
+    // hubEnds' watcher: it reports nothing and Windows stops it with scanEnd (0: no native
+    // scan is expected).
+    static volatile int scanEnd;
+    static volatile Thread hub;
+    static volatile int stops;
+    static long nativeScanStart(boolean active, int[] result) {
+        if (scanEnd == 0) throw new AssertionError("unexpected native start");
+        hub = Thread.currentThread();
+        return 1;
+    }
+    static byte[] nativeScanNext(long scan, int timeout, long[] meta) {
+        if (scanEnd == 0) throw new AssertionError("unexpected native next");
+        meta[5] = scanEnd;
+        return null;
+    }
+    static void nativeScanStop(long scan) {
+        if (scanEnd == 0) throw new AssertionError("unexpected native stop");
+        stops++;
+    }
 }
 class ScanRecord {
     static ScanRecord parseFromBytes(byte[] bytes) { return new ScanRecord(); }

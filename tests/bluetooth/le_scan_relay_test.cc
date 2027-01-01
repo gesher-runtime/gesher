@@ -3,13 +3,15 @@
 // compat/devices/brokered_bluetooth_le_scan.h) on the build host: the report
 // and stop frames and their bounds, the system server's frame parser and Feed
 // (every scan of a mode gets every report, the last scan's stop lets the
-// connection go, Windows' stop or a broken connection ends them all, each
-// scan's bound), and the host's RelayReports over a scripted watcher and a
-// connection that takes a few bytes at a time, stalls, closes or breaks; then
-// both halves joined over an in-memory pipe of PIPE_NOWAIT's 4 KiB. Run by
+// connection go at once or after its linger, Windows' stop or a broken
+// connection ends them all, a second stop is refused, each scan's bound), and
+// the host's RelayReports over a scripted watcher and a connection that takes
+// a few bytes at a time, stalls, closes or breaks; then both halves joined over
+// an in-memory pipe of PIPE_NOWAIT's 4 KiB (also with a linger). Run by
 // tools/test_bluetooth_radio_broker.py.
 #include "brokered_bluetooth_le_scan.h"
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -264,6 +266,18 @@ int main() {
     auto ended = std::make_shared<ls::Feed>();
     auto t = ended->Join();
     Check(!Deliver(server, *ended, after) && t->Error() == kRadioOff, "nothing may follow Windows' stop");
+    // A second kStopped after the first is refused too, and changes no scan's error.
+    ls::FrameParser twice;
+    std::vector<uint8_t> stops;
+    ls::AppendStopped(&stops, kRadioOff);
+    ls::AppendStopped(&stops, kBrokenPipe);
+    auto f3 = std::make_shared<ls::Feed>();
+    auto t3 = f3->Join();
+    Check(!Deliver(twice, *f3, stops) && t3->Error() == kRadioOff && f3->Done() && !f3->Join(),
+          "a second kStopped ends the connection; the scans keep the first stop's error");
+    const uint8_t again[4] = {0x80, 0x07, 0x00, 0x6D};
+    Check(!f3->OnFrame(ls::kStopped, again, 4) && t3->Error() == kRadioOff,
+          "a kStopped on its own after the end is refused");
     ls::FrameParser malformed;
     std::vector<uint8_t> frame;
     ls::AppendHeader(&frame, ls::kReport, ls::kReportHeaderBytes - 1);
@@ -301,6 +315,46 @@ int main() {
           "the last scan's stop lets the connection go; no scan joins it after");
     feed->End(kBrokenPipe);
     Check(a->Error() == 0, "the connection's close after the last stop ends no scan");
+
+    // With a linger: the connection outlives its last scan by kLingerMs, and a scan
+    // that starts meanwhile takes it up again (scans that cycle keep one host).
+    uint64_t clock = 5000;
+    auto lingering = std::make_shared<ls::Feed>([&clock] { return clock; }, ls::kLingerMs);
+    auto l1 = lingering->Join();
+    l1->Stop();
+    Check(!lingering->Done() && lingering->taps() == 0, "the last scan's stop keeps the connection for a while");
+    bytes.clear();
+    ls::AppendReport(&bytes, Make(7, 2));
+    ls::FrameParser pl;
+    Check(Deliver(pl, *lingering, bytes), "a report with no scan is dropped, not an error");
+    clock += ls::kLingerMs - 1;
+    auto l2 = lingering->Join();
+    Check(l2 && !lingering->Done() && !l2->Next(&r, 0), "a scan that starts within 5 s joins it, with no old report");
+    bytes.clear();
+    ls::AppendReport(&bytes, Make(8, 2));
+    Check(Deliver(pl, *lingering, bytes) && l2->Next(&r, 0) && r.address == 8, "and gets the reports from then on");
+    l2.reset();
+    clock += ls::kLingerMs - 1;
+    Check(!lingering->Done(), "the linger starts again at the new last stop");
+    clock += 1;
+    Check(lingering->Done() && !lingering->Join(), "5 s after the last stop the connection goes; no scan joins it");
+    lingering->End(kBrokenPipe);
+    auto racing = std::make_shared<ls::Feed>([&clock] { return clock; }, ls::kLingerMs);
+    auto l3 = racing->Join();
+    l3->Stop();
+    racing->End(kBrokenPipe);
+    Check(racing->Done() && !racing->Join() && l3->Error() == 0,
+          "a connection that breaks while it lingers ends no scan and takes no new one");
+    auto zero = std::make_shared<ls::Feed>([&clock] { return clock; }, 0);
+    zero->Join()->Stop();
+    Check(zero->Done(), "a linger of 0 lets the connection go at once");
+    auto stopping = std::make_shared<ls::Feed>([&clock] { return clock; }, ls::kLingerMs);
+    auto l4 = stopping->Join();
+    bytes.clear();
+    ls::AppendStopped(&bytes, kRadioOff);
+    ls::FrameParser ps;
+    Check(Deliver(ps, *stopping, bytes) && stopping->Done() && l4->Error() == kRadioOff && !stopping->Join(),
+          "Windows' stop ends a feed with a linger at once");
 
     // Windows stops the watcher: every scan ends with its error, after its reports.
     auto stopped = std::make_shared<ls::Feed>();
@@ -516,6 +570,57 @@ int main() {
     host2.join();
     reader2.join();
     Check(first && ended && c->Error() == kRadioOff, "Windows' stop reaches the waiting scan with its error");
+
+    // A linger (200 ms here), with threads: a scan that starts again while the
+    // connection lingers takes it up; after the last stop the reader lets it go.
+    Pipe pipe3;
+    LiveSource watcher3;
+    const auto steady = [] {
+      return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::steady_clock::now().time_since_epoch()).count());
+    };
+    auto feed3 = std::make_shared<ls::Feed>(steady, 200);
+    auto first3 = feed3->Join();
+    std::thread host3([&] {
+      PipeIo io(pipe3);
+      ls::RelayReports(io, watcher3);
+      std::lock_guard<std::mutex> lock(pipe3.mu);
+      pipe3.host_closed = true;
+    });
+    std::atomic<uint64_t> released_at{0};
+    std::thread reader3([&] {
+      ls::FrameParser parser;
+      while (!feed3->Done()) {
+        std::vector<uint8_t> chunk;
+        {
+          std::lock_guard<std::mutex> lock(pipe3.mu);
+          chunk.assign(pipe3.bytes.begin(), pipe3.bytes.end());
+          pipe3.bytes.clear();
+        }
+        if (!chunk.empty() && !Deliver(parser, *feed3, chunk)) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+      released_at.store(steady());
+      feed3->End(kBrokenPipe);
+      std::lock_guard<std::mutex> lock(pipe3.mu);
+      pipe3.server_closed = true;
+    });
+    watcher3.queue.Push(Make(1, 3));
+    const bool took = first3->Next(&r, 5000) && r.address == 1;
+    first3->Stop();
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    auto second3 = feed3->Join();
+    watcher3.queue.Push(Make(2, 3));
+    const bool rejoined = second3 && second3->Next(&r, 5000) && r.address == 2;
+    const uint64_t stopped_at = steady();
+    second3->Stop();
+    reader3.join();
+    host3.join();
+    Check(took && rejoined && second3->Error() == 0,
+          "a scan that starts again within the linger shares the running host");
+    Check(released_at.load() >= stopped_at + 200 && released_at.load() < stopped_at + 5000 &&
+              pipe3.server_closed && pipe3.host_closed && !feed3->Join(),
+          "the linger's end closes the connection, which ends the host's relay");
   }
 
   std::printf("bluetooth LE scan relay: %d checks passed\n", checks);

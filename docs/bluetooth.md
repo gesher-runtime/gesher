@@ -100,27 +100,48 @@ Design: [0085](decisions/0085-bluetooth-host-radio.md). Tests:
   them (a listing that failed read as S_OK with none, so the log could not tell which).
   Both now run in the media host, as discovery does, and apps still get no Windows
   Bluetooth permission of their own.
-  - *Paired devices*: `kBonded` on the kept connection (as a state query: sent again once,
-    on a new connection, when the kept one turned out dead; an answer within 60 s). The
+  - *Paired devices*: `kBonded` on a kept connection of its own, not the radio state's,
+    so that a listing (up to 60 s) never holds up a state query or a switch (sent again
+    once, on a new connection, when the kept one turned out dead, as a state query). The
     host runs the backend's own listing (`ListBondedLocal`: classic and LE selectors,
     merged by address, with the SDP service classes of classic records) and answers
     `{HRESULT, count, count x {address, kind (classic, LE or both), address type, class
-    of device, connected, UTF-8 name, count x service class UUID}}`: at most 128 devices,
-    64 service classes each, names of at most 744 bytes and 64 KiB in all. The host
-    leaves out what breaks them (an address of 0 or past 48 bits, a kind or address type
-    or class out of range, a repeated address or service class, those past either bound;
-    a name that is not UTF-8 goes as none), and never sends a success code other than
-    S_OK, or a failure with devices; the system server refuses a reply that breaks any
-    rule, whole. The listing's HRESULT is a failure only when neither listing could be
-    made (both `FindAllAsync` calls failed), then with no devices; before, a failed
-    listing read as S_OK with none. A host that cannot be asked is the listing's failure
-    (its HRESULT as for an inquiry). The watch keeps the paired devices of its last look
-    while a listing fails with the radio still on, so that a host that could not be
-    reached once broadcasts no BOND_NONE or ACL_DISCONNECTED (on any device). The system
-    server does not watch the host's devices' `ConnectionStatusChanged`, so a device's
-    connection or disconnection reaches apps (ACL and profile broadcasts, the A2DP and
-    headset proxies) at the watch's next poll, within 10 s; a pairing made through
-    `createBond()` still makes the watch look at once.
+    of device, connected, UTF-8 name, count x service class UUID}}`: at most 1024 devices
+    and 256 service classes each (`BluetoothManagerService`'s `MAX_BONDED_DEVICES` and
+    `MAX_DEVICE_UUIDS`), names of at most 744 bytes, and 256 KiB in all. The host leaves
+    out what it cannot send (an address of 0 or past 48 bits, a kind or address type or
+    class out of range, a repeated address or service class, service classes past 256,
+    as the service's answer to apps does; a name that is not UTF-8 goes as none), and
+    never sends a success code other than S_OK, or a failure with devices; a listing
+    that the count or the size would cut goes as `HRESULT_FROM_WIN32(ERROR_MORE_DATA)`
+    with none, never as a part of it. The system server refuses a reply that breaks any
+    rule, whole. A host that cannot be asked is the listing's failure (its HRESULT as for
+    an inquiry).
+  - *A listing that fails*, everywhere (the developer device and portable runs too):
+    the backend's listing is a failure, with no devices, when either of its two
+    listings could not be made (the selector's statics, the selector or `FindAllAsync`
+    failed); before, it read as S_OK with what the other found, or with none. A device
+    that is listed but cannot be opened is still left out, as before. The watch then
+    keeps the paired devices of its last look while the radio stays on (no BOND_NONE or
+    ACL_DISCONNECTED for a listing that could not be made, then BONDED again); when there
+    is no such look (the watch's first, or the one that saw the radio come on), the
+    paired devices are unknown until a listing works, and that listing is the baseline,
+    as a first look is: no BOND_STATE_CHANGED for the devices paired all along (only for
+    one that `createBond()` was pairing), and after a failed first look no ACL_CONNECTED
+    either. Apps get no paired devices while they are unknown.
+  - *Connections and the radio, promptly*: the system server's AppContainer does not
+    list the paired devices, and does not read the radio, so it hears neither's changes.
+    The host that lists them (the listing's connection) watches their
+    `ConnectionStatusChanged`, as the backend's own listing does, and the radio's
+    `StateChanged`, and the watch's wait between looks is the host's: `kWaitChange`
+    (`{timeout ms}` -> `{changed}`, at most 15 s) answers at a change, at the time-out,
+    or at once after the system server's `kWaitCancel`, which it sends when a listing is
+    asked meanwhile or the system server itself signals a change (a pairing made through
+    `createBond()`); a cancel that crosses the wait's answer is dropped, and any other
+    frame during a wait ends the connection. So a device's connection or disconnection
+    (ACL, the A2DP and headset proxies' CONNECTION_STATE_CHANGED) and a switch made in
+    Windows Settings reach apps as on the developer device. A host that cannot be asked
+    leaves the system server's own wait: the watch still looks every 10 s.
   - *LE scans*: `kLeScan` (`{active}` -> `{HRESULT}`) on a connection, and so a host
     process, of its own, which runs the backend's own watcher (`ScanLocal`, the same
     `BluetoothLEAdvertisementWatcher` and report rebuilding as elsewhere) and, after
@@ -128,23 +149,36 @@ Design: [0085](decisions/0085-bluetooth-host-radio.md). Tests:
     report `{address, address type, RSSI, TX power, connectable/scan response/legacy,
     AD structures of at most 1650 bytes}` (the host leaves out a larger one, as
     `BluetoothBroker` does), and Windows' stop of the watcher (its `BluetoothError` as
-    the backend's scans report it) as the last frame. The system server keeps one such
-    connection for each mode (active, passive; apps' scans are all active) and hands each
-    report to every scan of that mode in the system server, as each would have had from
-    a watcher of its own; each scan holds at most 2048 reports, the oldest dropped, as
-    before. The connection closes, which stops the host's watcher, when the last of its
-    scans stops; the next scan opens a new one. Windows' stop ends every scan of the
-    connection with Windows' error; a connection that breaks ends them with
+    the backend's scans report it) as the last frame; a second stop, or anything after
+    it, ends the connection. The system server keeps one such connection for each mode
+    (active, passive; apps' scans are all active) and hands each report to every scan of
+    that mode in the system server, as each would have had from a watcher of its own;
+    each scan holds at most 2048 reports, the oldest dropped, as before. The connection
+    closes, which stops the host's watcher, 5 s after the last of its scans stops, and a
+    scan of that mode that starts meanwhile takes it up again (apps' scans cycle, and the
+    app-side scanner stops its native scan whenever its last scan stops); the next scan
+    after that opens a new one. Windows' stop ends every scan of the connection with
+    Windows' error; a connection that breaks ends them with
     `HRESULT_FROM_WIN32(ERROR_BROKEN_PIPE)` (`E_UNEXPECTED` for a frame that breaks the
-    protocol). A scan's start waits for the host's answer (up to 20 s); one that cannot
-    be asked is the start's failure (as for an inquiry). The host writes its reports as
-    the pipe takes them, at most 32 KiB at a time; its watcher's queue (2048, the oldest
-    dropped) holds them meanwhile, and the host ends the scan when the system server takes
-    nothing for 10 s, when it sends anything, or when `binderd` answers that it is no
-    longer live. `BluetoothBroker` and `BluetoothLeScanner` keep every Android check and
-    filter (BLUETOOTH_SCAN, the location rule, offload settings, software filters): the
-    host runs the watcher the system server ran, and the system server gives its apps no
-    more than before. Costs: at most two host processes for all LE scans (one per mode).
+    protocol). A scan's start waits for the host's answer (up to 20 s), holding only its
+    own mode's lock; one that cannot be asked is the start's failure (as for an
+    inquiry). The host writes its reports as the pipe takes them, at most 32 KiB at a
+    time; its watcher's queue (2048, the oldest dropped) holds them meanwhile, and the
+    host ends the scan when the system server takes nothing for 10 s, when it sends
+    anything, or when `binderd` answers that it is no longer live. Neither the host nor
+    the system server filters: the reports reach `BluetoothBroker` and from it the apps'
+    processes, whose `BluetoothLeScanner` applies each scan's filters, as before; the
+    system server keeps every Android check (BLUETOOTH_SCAN, the location rule, offload
+    settings). When the radio goes off under a scan, Windows stops the watcher with
+    `BluetoothError.RadioNotAvailable` (`HRESULT 0x80040201`), and the app-side scanner
+    ends its scans silently, as Android does, although the installed device's apps may
+    still read the radio on (the system server's look): other stops still fail them with
+    `SCAN_FAILED_INTERNAL_ERROR`.
+  - *Costs*: two host processes kept while the watch runs (the radio state's and the
+    listing's), and for LE scans one host per mode while any scan of that mode runs and
+    for 5 s after, so at most two, plus, for a moment, one that is closing while a new
+    one for the same mode starts (after the linger, or after Windows stopped the last
+    watcher). The host's watcher scans those 5 s more.
 - **RFCOMM on the installed device** (#966): Winsock refuses AF_BTH sockets in the
   system server's AppContainer, even with the `bluetooth` capability: every
   `listenUsingRfcommWithServiceRecord` failed with HRESULT 0x8007271D (WSAEACCES), and a
@@ -234,7 +268,8 @@ Design: [0085](decisions/0085-bluetooth-host-radio.md). Tests:
   it at once. `enable()`/`disable()` and `ACTION_REQUEST_ENABLE` already go
   through the system server (its consent and the host), and an app never switches the
   radio itself there. A change made in Windows Settings reaches apps when the watch next
-  looks (within its 10 s poll unless Windows signals it). The developer device, portable
+  looks (at once when Windows signals it, as the media host hears it, else within its
+  10 s poll). The developer device, portable
   runs and the test radio are unchanged: there apps read Windows themselves.
 - **Apps' Bluetooth operations on the installed device**: the adapter's name and LE
   features, LE scans (`BluetoothLeScanner`), GATT (`BluetoothGatt`) and RFCOMM sockets
@@ -371,7 +406,9 @@ Design: [0085](decisions/0085-bluetooth-host-radio.md). Tests:
   HRESULT the same way (`…; N paired device(s) (HRESULT 0x…)`, with the radio on).
 - **LE scan**: one active BluetoothLEAdvertisementWatcher per process for all scans (on
   the installed device the system server's run in the media host, one for all scans of a
-  mode, above).
+  mode, above). A watcher that Windows stops because the radio went off
+  (RadioNotAvailable) ends the scans silently, as Android's do at radio off; other
+  stops fail them with SCAN_FAILED_INTERNAL_ERROR.
   Reports are rebuilt as AD structures from the advertisement's data sections and parsed
   by AOSP's ScanRecord; a scan response is merged with the advertisement it follows.
   Software filters, immediate ALL_MATCHES, PendingIntent scans and legacy `startLeScan`
@@ -417,10 +454,9 @@ Design: [0085](decisions/0085-bluetooth-host-radio.md). Tests:
 - **Profiles**: `getProfileProxy` gives BluetoothA2dp and BluetoothHeadset proxies listing
   the paired devices Windows has connected that offer an A2DP sink / hands-free service.
 - **Broadcasts** (BluetoothManagerService, from the first app call on): the watch looks at
-  Windows when Windows announces a change (Radio.StateChanged where the process reads the
-  radio itself, not the installed device's system server; the paired devices'
-  ConnectionStatusChanged, again not the installed device's system server, whose paired
-  devices the media host lists; a pairing made here) and at least every 10 s (pairings made in
+  Windows when Windows announces a change (Radio.StateChanged, the paired devices'
+  ConnectionStatusChanged, a pairing made here; on the installed device the first two as
+  the media host hears them, above) and at least every 10 s (pairings made in
   Settings):
   ACTION_STATE_CHANGED (TURNING_ON/ON, TURNING_OFF/OFF), ACL_CONNECTED/DISCONNECTED,
   BOND_STATE_CHANGED (pairings made or removed while the radio is on), the A2DP and
@@ -521,20 +557,24 @@ application class.
   protocol's dispatch, request, reply and reader-bound checks, the switch's outcome, and
   the inquiry's: its seconds, the host's dropping of what breaks the bounds, and the
   system server's refusal of malformed, contradictory or oversized replies, on the build
-  host; the paired devices' the same way, and the LE scan's request and answer (#1026);
+  host; the paired devices' the same way (1024 devices whole, a listing that either bound
+  would cut sent as `ERROR_MORE_DATA` with none, 1025 devices refused), the wait for a
+  change's request and answer, and the LE scan's request and answer (#1026);
   `--sanitize` under AddressSanitizer and UBSan), run by
   framework.yml; the same tool runs `tests/bluetooth/le_scan_relay_test.cc` (#1026): the
   report and stop frames and their bounds, the system server's parser and feed (every
-  scan of a mode gets every report, the last scan's stop lets the connection go, Windows'
-  stop or a broken connection ends every scan, each scan's bound of 2048) and the host's
+  scan of a mode gets every report, the last scan's stop lets the connection go at once or
+  after its linger, a scan that starts meanwhile takes it up, Windows' stop or a broken
+  connection ends every scan, a second stop is refused, each scan's bound of 2048) and the host's
   relay over a scripted watcher and a connection that takes a few bytes at a time, stalls,
   closes or breaks, then both halves joined over an in-memory 4 KiB pipe with threads
   (also under ThreadSanitizer by hand); `tools/test_bluetooth_watch_contracts.py` (ci.yml) runs discovery and
   the watch's look, copied unchanged, over a scripted Windows and checks that their log
   lines carry the inquiry's and the listing's HRESULT;
   `tests/bluetooth/radio_broker_windows_test.cc` runs the production host's state query,
-  a one-second inquiry, the paired devices' listing, a one-second active LE scan (its
-  answer and well-formed frames) and its refusal of an invalid switch on Windows, without
+  a one-second inquiry, the paired devices' listing, a wait for a change ended by its
+  time-out and by `kWaitCancel`, a one-second active LE scan (its answer and well-formed
+  frames) and its refusal of an invalid switch on Windows, without
   switching the radio, but only by hand: its target
   `bluetooth_radio_broker_windows_test` is EXCLUDE_FROM_ALL, and CI neither builds nor
   runs it;
@@ -554,7 +594,13 @@ application class.
   scripted sockets (`rfcomm_relay_windows_host.cc`), a host process per connection over
   real Windows pipes, without a radio, including a 200 KiB printer job and a 100-byte one
   written and closed at once through a slow socket, which the host must deliver whole
-  before it shuts the socket down; `radio_broker_windows_test.cc` also makes a real
+  before it shuts the socket down; then, over the same scripted host (#1026), the
+  paired devices' listing and the wait for a change on the listing's own connection (a
+  change ends it, a listing asked meanwhile or the caller's cancel ends it at once and
+  the connection stays in step, a state query never waits behind it, the host drops a
+  cancel that crossed its answer and ends on any other frame during a wait), and LE
+  scans' connections (one host per mode, taken up again by a scan that starts within
+  5 s of the last stop, closed after); `radio_broker_windows_test.cc` also makes a real
   listener in the production host, closes it and listens again on its UUID, and checks
   that an invalid connect is refused. Both targets are EXCLUDE_FROM_ALL and run by hand
   (they ran under Wine, where Winsock has no AF_BTH: the listen answers its `socket`
@@ -570,7 +616,9 @@ application class.
   device (#951) is not verified, nor that the media host's watcher and listing give the
   installed device's apps their LE reports and paired devices (#1026).
   `tools/test_bluetooth_watch_contracts.py` also checks that a failed listing keeps the
-  paired devices of the last look with the radio on.
+  paired devices of the last look with the radio on, and that with no such look the
+  first listing that works is the baseline; `tools/test_bluetooth_scan_contracts.py`
+  that a watcher stopped by the radio going off ends its scans silently.
 - Built and run by ci.yml's tests: BluetoothHostTest (61-bluetooth.ps1), which also
   checks `gesher.bluetooth`'s `STATE` and `BONDED` answers that the installed device's
   apps use (`BONDED` before the watch's first look, and as each OFF/ON broadcast is

@@ -9,7 +9,8 @@
 // answer (on a PC with a radio, S_OK and a channel), the listener closed by
 // kClose, and the host's end once the connection closes. A third is asked an
 // RFCOMM connect that is not valid, which it must refuse and then end. The
-// first host also lists the paired devices (#1026: a well-formed answer), and
+// first host also lists the paired devices and waits for a change, ended by its
+// time-out and by kWaitCancel (#1026: well-formed answers), and
 // a fourth runs an active LE scan's watcher for a second (#1026: a well-formed
 // answer and well-formed report frames, on a PC with a radio, then the host's
 // end once the connection closes).
@@ -166,6 +167,32 @@ int wmain(int argc, wchar_t** argv) {
   Check(Exchange(data, rb::kBonded, {}, &status, &reply) && status == rb::kOk &&
             rb::DecodeBonded(reply, &bonded),
         "kBonded reply well-formed");
+  // A wait for a change (#1026): a well-formed answer at its end, whatever Windows
+  // announced meanwhile, and at once after kWaitCancel.
+  std::vector<uint8_t> wait;
+  bool changed = false;
+  rb::EncodeWaitChange(300, &wait);
+  Check(Exchange(data, rb::kWaitChange, wait, &status, &reply) && status == rb::kOk &&
+            rb::DecodeWaitChangeAnswer(reply, &changed),
+        "kWaitChange answer well-formed");
+  {
+    rb::EncodeWaitChange(10000, &wait);
+    rb::Header hdr{rb::kMagic, rb::kWaitChange, static_cast<uint32_t>(wait.size())};
+    rb::Header cancel{rb::kMagic, rb::kWaitCancel, 0};
+    const ULONGLONG started = GetTickCount64();
+    const ULONGLONG deadline = started + 15000;
+    Check(launch::Transfer(data, &hdr, sizeof(hdr), true, deadline) &&
+              launch::Transfer(data, wait.data(), static_cast<DWORD>(wait.size()), true, deadline) &&
+              launch::Transfer(data, &cancel, sizeof(cancel), true, deadline),
+          "a wait and its cancel sent");
+    rb::Header ans{};
+    std::vector<uint8_t> answer(1);
+    Check(launch::Transfer(data, &ans, sizeof(ans), false, deadline) && ans.magic == rb::kMagic &&
+              ans.op_or_status == rb::kOk && ans.bytes == 1 &&
+              launch::Transfer(data, answer.data(), 1, false, deadline) &&
+              rb::DecodeWaitChangeAnswer(answer, &changed) && GetTickCount64() - started < 5000,
+          "kWaitCancel ends the host's wait at once, with its answer");
+  }
 
   Check(Exchange(data, rb::kSetState, {2}, &status, &reply) && status == rb::kInvalid &&
             reply.empty(),
