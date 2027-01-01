@@ -333,6 +333,12 @@ int main() {
     bytes.clear();
     ls::AppendReport(&bytes, Make(8, 2));
     Check(Deliver(pl, *lingering, bytes) && l2->Next(&r, 0) && r.address == 8, "and gets the reports from then on");
+    clock += 2;  // past 5 s after the first stop, with the joined scan still running
+    bytes.clear();
+    ls::AppendReport(&bytes, Make(9, 2));
+    Check(!lingering->Done() && lingering->taps() == 1 && l2->Error() == 0 && Deliver(pl, *lingering, bytes) &&
+              l2->Next(&r, 0) && r.address == 9,
+          "a scan that joined keeps the connection past the first stop's linger, and its reports");
     l2.reset();
     clock += ls::kLingerMs - 1;
     Check(!lingering->Done(), "the linger starts again at the new last stop");

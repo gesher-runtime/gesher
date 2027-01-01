@@ -19,8 +19,8 @@
 // sockets and LE scans (compat/devices/brokered_bluetooth_radio_wire.h,
 // brokered_bluetooth_rfcomm.h, brokered_bluetooth_le_scan.h): its AppContainer
 // has no radio control, BluetoothApis lists no radio there, Winsock refuses it
-// AF_BTH sockets, and an LE advertisement watcher stops as it starts there. Android's Bluetooth checks and the user's
-// consent stay in the system server.
+// AF_BTH sockets, and an LE advertisement watcher stops as it starts there.
+// Android's Bluetooth checks and the user's consent stay in the system server.
 #include "desktop_media_wire.h"
 #include "../windows/brokered_clipboard.h"
 #include "../net/brokered_wifi.h"
