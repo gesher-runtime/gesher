@@ -12,6 +12,7 @@
 #include <gesher/environment.h>
 #include <gesher/storage_policy.h>
 #include <gesher/environment_utf16.h>
+#include <gesher/usb_block.h>
 
 #include "../../usb_storage/protected_runtime_client.h"
 #include "../../usb_storage/protected_tool_paths.h"
@@ -103,6 +104,18 @@ bool IsShName(const std::string& name) {
 bool IsSuName(const std::string& name) {
   return name == "su" || name == "/system/bin/su" || name == "/system/xbin/su" ||
          name == "/bin/su";
+}
+
+// Whether discovery may report the protected su route to this process: an
+// authenticated app process (never system_server) whose package holds the
+// authority's live media grant, the grant the authority requires before it
+// starts a su child. Any other app sees what an unrooted phone shows (issue
+// #1011): root checks treat a reported su as a rooted device. Read on every
+// lookup, never cached, so a revoked or expired grant hides su at once.
+bool SuRouteVisible() {
+  uint32_t uid = UINT32_MAX, gid = UINT32_MAX;
+  return gesher::usb_storage::ProtectedRuntimeCredentials(&uid, &gid) &&
+         !gesher::usb_storage::ProtectedRuntimeIsSystemServer() && gesher::usb_block::Attached();
 }
 
 // The tool name of a bare name or a /system/bin path, or "".
@@ -452,6 +465,10 @@ int PrepareProgram(const std::string& prog, const std::vector<std::string>& argv
                    int depth, bool search, Launch* launch, const std::string* path_override) {
   if (argv.empty() || prog.empty()) return kENOENT;
   if (IsSuName(prog) && gesher::usb_storage::ProtectedRuntimeEnabled()) {
+    // Without the grant su does not exist, as on an unrooted phone (#1011):
+    // ENOENT, not the authority's refusal, and PATH is not searched in its
+    // place. The authority still checks the grant when it starts a su child.
+    if (!SuRouteVisible()) return kENOENT;
     launch->kind = "su";
     launch->application = LauncherPath();
     launch->command_line.clear();
@@ -588,13 +605,12 @@ std::vector<std::string> FindAllInPath(const std::string& name, const std::strin
     // aliases and admission, and cannot substitute a PATH file when a sealed
     // helper is missing, malformed or denied for the authenticated identity.
     if (IsSuName(name)) {
-      uint32_t uid = UINT32_MAX, gid = UINT32_MAX;
-      if (gesher::usb_storage::ProtectedRuntimeCredentials(&uid, &gid) &&
-          !gesher::usb_storage::ProtectedRuntimeIsSystemServer()) {
+      if (SuRouteVisible()) {
         found.push_back(name.find('/') == std::string::npos ? "/system/bin/" + name : name);
       }
       // This reports the protected route's existence only. The authority
       // validates live media consent when it actually launches a su child.
+      // Without the grant su stays unreported and PATH is not searched.
       return found;
     }
     if (!FilesystemTool(name).empty()) {
