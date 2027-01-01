@@ -852,43 +852,64 @@ loading the app's hook DLL into those processes. Without further barriers,
 that would let an isolated app read keystrokes and messages meant for other
 programs. What is expected to stop that is Windows': an isolated app runs in an
 AppContainer at Low integrity, and User Interface Privilege Isolation (UIPI)
-does not let a lower-integrity process hook a higher-integrity one. The guest processes of
-other isolated apps, also at Low integrity, are started with extension points
-disabled (`AuthorityLaunch`), so Windows does not load another app's hook DLL
-into them.
+does not let a lower-integrity process hook a higher-integrity one. That does
+not separate isolated apps from each other: all of them run at Low integrity,
+possibly as the same account. Isolated apps' own processes are started with
+extension points disabled (`AuthorityLaunch`), so Windows does not load another
+app's hook DLL into them; their WebView2 child processes are not.
 
 `probes/windows4/hook_isolation_probe.cc` (the `windows4-probes` workflow,
-`windows4_hook_isolation_probe`) qualifies the right on Windows Server 2022
-and 2025. It grants the runtime capability exactly the production station and
-desktop masks on the runner's interactive desktop and starts an AppContainer
-process with every capability an isolated app can have. It asserts:
+`windows4_hook_isolation_probe`) is meant to qualify the right on Windows Server
+2022 and 2025. It grants the runtime capability exactly the production station
+and desktop masks on the runner's desktop and makes the probe's folder
+readable by the runtime capability, as the runtime folder is, so every
+isolated app can read its hook DLL (the worst case). Its isolated app is an
+AppContainer process with every capability isolated apps and system_server
+are given, started with extension points disabled as isolated apps are. Its
+victims each show a window: a medium-integrity process, and a second isolated
+app (another AppContainer and package SID, the same capabilities and desktop
+grant) run once with extension points disabled, as isolated apps start, and
+once without, as their WebView2 children run. It asserts:
 
 - the grant decides: with the same grant minus `DESKTOP_HOOKCONTROL`, the
-  isolated process cannot hook even its own thread;
+  isolated app cannot hook even its own thread, and TSF fails at
+  `CoCreateInstance(CLSID_TF_ThreadMgr)`, as in the reporters' logs;
 - with the production grant it hooks its own thread's messages
   (`WH_GETMESSAGE`) and starts TSF (`CoCreateInstance(CLSID_TF_ThreadMgr)`,
   `ITfThreadMgr::Activate`, as Chromium does);
-- every hook beyond its own threads is refused or observes nothing:
-  `WH_KEYBOARD_LL`, `WH_MOUSE_LL`, and `WH_GETMESSAGE`, `WH_KEYBOARD` and
-  `WH_CBT` both global and on the thread of a medium-integrity target
-  process. While those hooks are set, the fixture posts messages to the
-  target's window, has it create a window, and sends it keystrokes and mouse
-  moves with `SendInput`. The low-level hooks must see none of that input,
-  and the hook DLL must never be loaded into the target.
+- `WH_JOURNALRECORD` and `WH_JOURNALPLAYBACK` are refused;
+- `WH_KEYBOARD_LL` and `WH_MOUSE_LL` are refused, or see no input at all while
+  each victim in turn is made the foreground window and is sent keystrokes and
+  mouse moves with `SendInput`;
+- `WH_GETMESSAGE`, `WH_KEYBOARD`, `WH_CBT`, `WH_CALLWNDPROC`,
+  `WH_CALLWNDPROCRET`, `WH_MOUSE`, `WH_SHELL`, `WH_DEBUG` and
+  `WH_SYSMSGFILTER`, each both global and on each victim's thread, are refused
+  or never run in a victim: the hook DLL never loads into a victim and none of
+  its hook procedures is called there, while each victim is posted and sent
+  messages, gets that input, creates a child and a top-level window, calls
+  `CallMsgFilter` and runs a hook of its own.
 
-Each of those triggers is checked to have reached the target, so a hook that
-was set and saw nothing was exercised; a runner without an interactive input
-desktop fails the probe rather than passing it. The fixture is permissive
-where it differs from production: its AppContainer runs as the runner's own
-account (the target's account, so no account boundary helps), and the target
-can read the hook DLL. The probe restores the desktop's and station's DACLs.
+Every one of those triggers must be seen to reach every victim, whether or not
+the hooks were refused; otherwise the probe fails, since it could not tell a
+refused hook from one that had nothing to observe. So a runner without an
+interactive desktop, where `SendInput` and foreground changes do nothing, fails
+the probe. GitHub's hosted Windows runners run jobs in a signed-in user's
+interactive session; the touch injection in [input.md](input.md), which needs
+one, runs on both. The victims report before the isolated app unhooks, and the
+hook DLL records a load in the victim's own memory from `DllMain`, so a load
+that Windows undid again still counts. Where the fixture differs from
+production it is permissive: every process runs as the runner's own account,
+so no account boundary helps.
 
-What it does not cover: processes at Low integrity that do not disable
-extension points, such as another isolated app's WebView2 child processes,
-which a global hook could reach if their token can read the hook DLL; what the
-low-level hooks see of input meant for other Low integrity windows (the probe's
-target is at medium integrity); and input typed into the isolated app's own
-windows, which that app receives anyway.
+The probe changes the desktop's, the window station's and its folder's DACLs
+and adds two AppContainer profiles. Before changing anything it saves how to
+undo that beside itself (`windows4_hook_isolation.restore`); it undoes it at
+its end, and `run-standalone.ps1` runs it again with `--restore` afterwards,
+so a run that a timeout killed is undone too.
+
+What it does not cover: input typed into the isolated app's own windows,
+which that app receives anyway; and hooks from processes that are not isolated
+apps.
 
 ## Tests
 

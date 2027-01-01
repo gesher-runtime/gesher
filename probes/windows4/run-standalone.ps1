@@ -5,8 +5,9 @@ Write-Host 'PASS Windows4 host helper: ImeInput C# compiles; real layout recover
 [void][IO.Directory]::CreateDirectory([IO.Path]::GetFullPath($Logs))
 Write-Host "INFO Windows4 standalone native fixtures: source $env:GITHUB_SHA"
 Write-Host 'INFO COM window fixture uses the actual production HWND/COM/CV queue; real base/eventfd and Android integration remain full-CI-only.'
-function Read-Probe([string] $Name) {
+function Read-Probe([string] $Name, [int] $Timeout = 45000, [string] $Arguments = '', [string] $Log = $Name) {
   $start = [Diagnostics.ProcessStartInfo]::new([IO.Path]::GetFullPath("$Directory/$Name.exe"))
+  $start.Arguments = $Arguments
   $start.UseShellExecute = $false
   $start.CreateNoWindow = $true
   $start.RedirectStandardOutput = $true
@@ -14,25 +15,40 @@ function Read-Probe([string] $Name) {
   $process = [Diagnostics.Process]::Start($start)
   $stdout = $process.StandardOutput.ReadToEndAsync()
   $stderr = $process.StandardError.ReadToEndAsync()
-  $timedOut = -not $process.WaitForExit(45000)
+  $timedOut = -not $process.WaitForExit($Timeout)
   if ($timedOut) { $process.Kill($true); $process.WaitForExit() }
   $drained = $stdout.Wait(10000) -and $stderr.Wait(10000)
   $text = if ($drained) { $stdout.Result + $stderr.Result } else { 'Output pipe did not close' }
-  [IO.File]::WriteAllText([IO.Path]::GetFullPath("$Logs/$Name.log"), $text)
+  [IO.File]::WriteAllText([IO.Path]::GetFullPath("$Logs/$Log.log"), $text)
   Write-Host $text
   $result = [pscustomobject]@{ Text = $text; ExitCode = $process.ExitCode; TimedOut = $timedOut; Drained = $drained }
   $process.Dispose()
   return $result
 }
 $failures = 0
-foreach ($probe in @('windows4_text_store_probe', 'windows4_ime_tsf_probe', 'windows4_text_services_desktop_probe',
-                     'windows4_input_pane_probe', 'windows4_initial_size_probe', 'windows4_hook_isolation_probe')) {
-  $result = Read-Probe $probe
-  if ($result.TimedOut -or -not $result.Drained -or $result.ExitCode -ne 0 -or $result.Text -match '(?m)^FAIL' -or
-      $result.Text -notmatch '(?m)^0 windows4 .* check\(s\) failed\s*$') {
-    Write-Host "FAIL Windows4 standalone: $probe exit $($result.ExitCode), timeout $($result.TimedOut), drained $($result.Drained)"
+# The hook isolation probe starts five processes and exercises three windows.
+$timeouts = @{ 'windows4_hook_isolation_probe' = 150000 }
+try {
+  foreach ($probe in @('windows4_text_store_probe', 'windows4_ime_tsf_probe', 'windows4_text_services_desktop_probe',
+                       'windows4_input_pane_probe', 'windows4_initial_size_probe', 'windows4_hook_isolation_probe')) {
+    $timeout = if ($timeouts.ContainsKey($probe)) { $timeouts[$probe] } else { 45000 }
+    $result = Read-Probe $probe $timeout
+    if ($result.TimedOut -or -not $result.Drained -or $result.ExitCode -ne 0 -or $result.Text -match '(?m)^FAIL' -or
+        $result.Text -notmatch '(?m)^0 windows4 .* check\(s\) failed\s*$') {
+      Write-Host "FAIL Windows4 standalone: $probe exit $($result.ExitCode), timeout $($result.TimedOut), drained $($result.Drained)"
+      $failures++
+    } else { Write-Host "PASS Windows4 standalone: $probe" }
+  }
+} finally {
+  # The hook isolation probe changes the desktop's, the window station's and
+  # its folder's DACLs and adds AppContainer profiles, after saving how to undo
+  # that beside itself. If a timeout or an error stopped it before it undid
+  # them, --restore does now.
+  $restore = Read-Probe 'windows4_hook_isolation_probe' 30000 '--restore' 'windows4_hook_isolation_restore'
+  if ($restore.TimedOut -or -not $restore.Drained -or $restore.ExitCode -ne 0) {
+    Write-Host "FAIL Windows4 standalone: windows4_hook_isolation_probe --restore exit $($restore.ExitCode), timeout $($restore.TimedOut)"
     $failures++
-  } else { Write-Host "PASS Windows4 standalone: $probe" }
+  } else { Write-Host 'PASS Windows4 standalone: the hook isolation probe left no desktop, folder or profile changes' }
 }
 Write-Host 'INFO NEGATIVE COUNTERFACTUALS: deliberately changed source copies must fail exactly their declared regression assertions. Raw negative FAIL lines remain visible.'
 $manifest = Get-Content -Raw -LiteralPath "$Directory/counterfactuals.json" | ConvertFrom-Json
