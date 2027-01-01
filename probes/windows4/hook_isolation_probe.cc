@@ -24,7 +24,16 @@
 //
 // - the grant decides: with the same grant minus DESKTOP_HOOKCONTROL, the
 //   isolated app cannot hook even its own thread, and TSF fails at
-//   CoCreateInstance(CLSID_TF_ThreadMgr), as in the reporters' logs;
+//   CoCreateInstance(CLSID_TF_ThreadMgr) (0x80004005), as in the reporters'
+//   logs; with the production grant on that same desktop it hooks its own
+//   thread and starts TSF. These controls run on a desktop the fixture
+//   creates in the same window station, whose DACL holds only SYSTEM, the
+//   fixture's account and the runtime capability's grant, with the runner
+//   desktop's integrity label: the runner's own desktop may grant an
+//   AppContainer every right through entries of its own (GitHub's runners
+//   do), while users' desktops do not. The control also runs on the runner's
+//   desktop, asserted there only if that desktop does not grant the right by
+//   itself, and reported either way;
 // - with the production grant it hooks its own thread's messages and starts
 //   TSF (CoCreateInstance(CLSID_TF_ThreadMgr), ITfThreadMgr::Activate);
 // - WH_JOURNALRECORD and WH_JOURNALPLAYBACK are refused;
@@ -48,11 +57,13 @@
 // the hooker unhooks, and the DLL records its loads in the victim's own memory
 // (hook_isolation_dll.cc), so a load that Windows undid again is still seen.
 //
-// The fixture changes the station's and desktop's DACLs and the probe folder's
-// and adds two AppContainer profiles. It saves how to undo all of that to
-// windows4_hook_isolation.restore beside the probe before changing anything,
-// undoes it at its end, and `--restore` (run-standalone.ps1 runs it after the
-// probe, also when a timeout killed it) and the next run undo a killed run's.
+// The fixture changes the station's and desktop's DACLs and the probe folder's,
+// adds two AppContainer profiles and creates a desktop of its own, which it
+// closes and checks is gone once its controls exit. It saves how to undo all
+// of that to windows4_hook_isolation.restore beside the probe before changing
+// anything, undoes it at its end, and `--restore` (run-standalone.ps1 runs it
+// after the probe, also when a timeout killed it) and the next run undo a
+// killed run's.
 // The file records the session and logon SID it was written in; station and
 // desktop records from another session are skipped and reported. If a
 // leftover file cannot be undone, the run stops before changing anything.
@@ -61,6 +72,7 @@
 #include <objbase.h>
 #include <sddl.h>
 #include <winternl.h>
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -773,11 +785,8 @@ HRESULT DeleteProfile(const std::wstring& name) {
   return remove ? remove(name.c_str()) : E_NOTIMPL;
 }
 
-// This process's session ID and logon SID, as a restore file's session record
-// holds them (tab-separated).
-std::string SessionFields() {
-  DWORD session = 0;
-  const bool known = ProcessIdToSessionId(GetCurrentProcessId(), &session) != FALSE;
+// This process's logon SID as text, or "none".
+std::string LogonSidText() {
   std::string logon = "none";
   HANDLE token = nullptr;
   if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
@@ -795,17 +804,141 @@ std::string SessionFields() {
     }
     CloseHandle(token);
   }
-  return (known ? std::to_string(session) : std::string("unknown")) + "\t" + logon;
+  return logon;
+}
+
+// This process's user SID as text, or "none".
+std::string UserSidText() {
+  std::string user = "none";
+  HANDLE token = nullptr;
+  if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+    alignas(8) BYTE buffer[128];
+    DWORD size = 0;
+    if (GetTokenInformation(token, TokenUser, buffer, sizeof(buffer), &size)) {
+      user = SidText(reinterpret_cast<TOKEN_USER*>(buffer)->User.Sid);
+    }
+    CloseHandle(token);
+  }
+  return user;
+}
+
+// This process's session ID and logon SID, as a restore file's session record
+// holds them (tab-separated).
+std::string SessionFields() {
+  DWORD session = 0;
+  const bool known = ProcessIdToSessionId(GetCurrentProcessId(), &session) != FALSE;
+  return (known ? std::to_string(session) : std::string("unknown")) + "\t" + LogonSidText();
+}
+
+// The integrity label of a window station or desktop as SDDL ("S:(ML;;...)"),
+// or empty if it has none.
+std::string LabelSddl(HANDLE object) {
+  SECURITY_INFORMATION information = LABEL_SECURITY_INFORMATION;
+  DWORD size = 0;
+  GetUserObjectSecurity(object, &information, nullptr, 0, &size);
+  std::vector<BYTE> bytes(size);
+  LPWSTR text = nullptr;
+  if (!size || !GetUserObjectSecurity(object, &information, bytes.data(), size, &size) ||
+      !ConvertSecurityDescriptorToStringSecurityDescriptorW(bytes.data(), SDDL_REVISION_1, LABEL_SECURITY_INFORMATION,
+                                                            &text, nullptr)) {
+    return std::string();
+  }
+  std::string result = Utf8(text);
+  LocalFree(text);
+  return result;
+}
+
+// --- The fixture's own desktop -------------------------------------------------
+
+struct DesktopSearch {
+  const wchar_t* name;
+  bool found;
+};
+
+BOOL CALLBACK FindDesktop(LPWSTR desktop, LPARAM data) {
+  auto* search = reinterpret_cast<DesktopSearch*>(data);
+  if (CompareStringOrdinal(desktop, -1, search->name, -1, TRUE) == CSTR_EQUAL) {
+    search->found = true;
+    return FALSE;
+  }
+  return TRUE;
+}
+
+// Whether `name` is still one of `station_name`'s desktops: 1 if it is, 0 if
+// not, -1 if the station's desktops cannot be listed.
+int DesktopListed(const std::wstring& station_name, const std::wstring& name) {
+  HWINSTA station = OpenWindowStationW(station_name.c_str(), FALSE, WINSTA_ENUMDESKTOPS);
+  if (station == nullptr) return -1;
+  DesktopSearch search{name.c_str(), false};
+  const BOOL listed = EnumDesktopsW(station, FindDesktop, reinterpret_cast<LPARAM>(&search));
+  CloseWindowStation(station);
+  if (search.found) return 1;
+  return listed ? 0 : -1;
+}
+
+BOOL CALLBACK CollectProcess(HWND window, LPARAM data) {
+  DWORD process = 0;
+  GetWindowThreadProcessId(window, &process);
+  auto* processes = reinterpret_cast<std::vector<DWORD>*>(data);
+  if (process != 0 && std::find(processes->begin(), processes->end(), process) == processes->end()) {
+    processes->push_back(process);
+  }
+  return TRUE;
+}
+
+// Ends this probe's own processes (a killed run's isolated apps) that still
+// have windows on `name`, a desktop of this process's window station, so that
+// the desktop can go. Other programs' processes are left alone.
+void EndProbeProcessesOn(const std::wstring& name) {
+  HDESK desktop = OpenDesktopW(name.c_str(), 0, FALSE, DESKTOP_READOBJECTS | DESKTOP_ENUMERATE);
+  if (desktop == nullptr) return;
+  std::vector<DWORD> processes;
+  EnumDesktopWindows(desktop, CollectProcess, reinterpret_cast<LPARAM>(&processes));
+  CloseDesktop(desktop);
+  wchar_t own[MAX_PATH];
+  const DWORD own_size = GetModuleFileNameW(nullptr, own, MAX_PATH);
+  if (!own_size || own_size >= MAX_PATH) return;
+  for (DWORD id : processes) {
+    if (id == GetCurrentProcessId()) continue;
+    HANDLE process = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, id);
+    if (process == nullptr) continue;
+    wchar_t image[MAX_PATH];
+    DWORD image_size = MAX_PATH;
+    if (QueryFullProcessImageNameW(process, 0, image, &image_size) &&
+        CompareStringOrdinal(image, static_cast<int>(image_size), own, static_cast<int>(own_size), TRUE) ==
+            CSTR_EQUAL) {
+      std::printf("INFO  windows4 hook isolation: ending process %lu, still on the fixture's desktop %ls\n", id,
+                  name.c_str());
+      TerminateProcess(process, 125);
+      WaitForSingleObject(process, 5000);
+    }
+    CloseHandle(process);
+  }
+}
+
+// Waits up to 5 seconds for the fixture's desktop `name` to go once nothing
+// holds it, ending this probe's processes still on it. True once it is gone.
+bool DesktopGone(const std::wstring& station_name, const std::wstring& name) {
+  const bool own_station = ObjectName(GetProcessWindowStation()) == station_name;
+  for (int attempt = 0; attempt < 50; ++attempt) {
+    const int listed = DesktopListed(station_name, name);
+    if (listed == 0) return true;
+    if (listed < 0) return false;
+    if (own_station && attempt % 10 == 0) EndProbeProcessesOn(name);
+    Sleep(100);
+  }
+  return false;
 }
 
 // How to undo the fixture's changes, one tab-separated record per line:
 //   session <ID> <logon SID>     (first: where the station and desktop are)
 //   station <name> <DACL SDDL>   desktop <name> <DACL SDDL>
+//   private <station> <desktop>  (the fixture's own desktop: must be gone)
 //   profile <name>               revoke <SID> <path>
 // Written before each change is made, so a killed run leaves a complete file.
 // Station and desktop names are only meaningful in their own session, so
-// their records are undone only in the session and logon session that wrote
-// them, and skipped, with a report, anywhere else.
+// their records (private ones too) are undone only in the session and logon
+// session that wrote them, and skipped, with a report, anywhere else.
 struct UndoFile {
   std::wstring path;
   std::string records;
@@ -870,7 +1003,8 @@ bool Undo(const std::wstring& path, bool* found) {
     bool done = false;
     if (parts.size() == 3 && parts[0] == "session") {
       done = true;
-    } else if (parts.size() == 3 && (parts[0] == "station" || parts[0] == "desktop") && !same_session) {
+    } else if (parts.size() == 3 && (parts[0] == "station" || parts[0] == "desktop" || parts[0] == "private") &&
+               !same_session) {
       std::printf("INFO  windows4 hook isolation: skipped, from another session: %s %s\n", parts[0].c_str(),
                   parts[1].c_str());
       done = true;
@@ -882,6 +1016,8 @@ bool Undo(const std::wstring& path, bool* found) {
       HDESK desktop = OpenDesktopW(Wide(parts[1]).c_str(), 0, FALSE, WRITE_DAC);
       done = desktop && SetDaclSddl(desktop, parts[2]);
       if (desktop) CloseDesktop(desktop);
+    } else if (parts.size() == 3 && parts[0] == "private") {
+      done = DesktopGone(Wide(parts[1]), Wide(parts[2]));
     } else if (parts.size() == 2 && parts[0] == "profile") {
       const HRESULT removed = DeleteProfile(Wide(parts[1]));
       done = SUCCEEDED(removed) || removed == HRESULT_FROM_WIN32(ERROR_NOT_FOUND) ||
@@ -1070,19 +1206,142 @@ int Fixture() {
   for (PSID sid : capability_sids) enabled.push_back({sid, SE_GROUP_ENABLED});
   SECURITY_CAPABILITIES capabilities{package, enabled.data(), static_cast<DWORD>(enabled.size()), 0};
   SECURITY_CAPABILITIES second_capabilities{second_package, enabled.data(), static_cast<DWORD>(enabled.size()), 0};
+  // Whether an isolated app's TSF fails as in the reporters' logs.
+  const auto tsf_fails_as_reported = [](const std::string& text) {
+    return Word(text, "ISOLATED-TSF", "step") == "CoCreateInstance(CLSID_TF_ThreadMgr)" &&
+        Field(text, "ISOLATED-TSF", "result") == static_cast<long long>(static_cast<unsigned long>(E_FAIL));
+  };
+  const auto control_command = L"\"" + executable + L"\" --isolated control 0 0";
+
+  // The control on the runner's desktop. Its DACL may grant an AppContainer
+  // DESKTOP_HOOKCONTROL through entries of its own, independently of the
+  // fixture's grant (GitHub's runners' does); users' desktops do not, since
+  // their logs show the hook denied. So the control is asserted here only if
+  // the desktop leaves the right to the grant, and on the fixture's own
+  // desktop below in any case.
   Child control;
   const bool control_ran = control_granted &&
-      Launch(nullptr, &capabilities, true, executable, L"\"" + executable + L"\" --isolated control 0 0", desktop,
-             {}, &control) &&
+      Launch(nullptr, &capabilities, true, executable, control_command, desktop, {}, &control) &&
       Finish(control, kWait);
-  Echo("control (no DESKTOP_HOOKCONTROL)", control);
+  Echo("control on the runner's desktop (no DESKTOP_HOOKCONTROL)", control);
   Check(control_ran && Field(control.text, "ISOLATED-TOKEN", "appcontainer") == 1 &&
-            Field(control.text, "ISOLATED-TOKEN", "mitigated") == 1 &&
-            Field(control.text, "ISOLATED-OWN-HOOK", "installed") == 0 &&
-            Field(control.text, "ISOLATED-OWN-HOOK", "error") == ERROR_ACCESS_DENIED,
+            Field(control.text, "ISOLATED-TOKEN", "mitigated") == 1,
+        "the control runs as an isolated app (AppContainer, extension points disabled) on the runner's desktop");
+  const long long runner_access = Field(control.text, "ISOLATED-TOKEN", "desktop_access", 0);
+  if ((runner_access & DESKTOP_HOOKCONTROL) != 0) {
+    std::printf("INFO  windows4 hook isolation: the runner's desktop itself grants the control's AppContainer 0x%llx, "
+                "DESKTOP_HOOKCONTROL included, though the fixture's grant leaves it out: an entry of the desktop's own "
+                "DACL (%s before the fixture's grant) grants it independently, as users' desktops do not. The "
+                "control on the fixture's own desktop decides.\n",
+                runner_access, desktop_sddl.c_str());
+    std::fflush(stdout);
+  } else {
+    Check(control_ran && Field(control.text, "ISOLATED-OWN-HOOK", "installed") == 0 &&
+              Field(control.text, "ISOLATED-OWN-HOOK", "error") == ERROR_ACCESS_DENIED,
+          "on the runner's desktop too, without DESKTOP_HOOKCONTROL in the grant the isolated app cannot hook its own "
+          "thread");
+    Check(tsf_fails_as_reported(control.text),
+          "on the runner's desktop too, without DESKTOP_HOOKCONTROL TSF fails at "
+          "CoCreateInstance(CLSID_TF_ThreadMgr) (0x80004005)");
+  }
+
+  // The control on a desktop of the fixture's own in the same window station.
+  // Its DACL holds only SYSTEM, the fixture's account (so the fixture and the
+  // AppContainer's account check pass, as on the interactive desktop) and the
+  // runtime capability with the production mask minus DESKTOP_HOOKCONTROL; the
+  // AppContainer's own check can then pass only through that grant. It
+  // carries the runner desktop's integrity label, so that Low-integrity
+  // processes may use it as they use that desktop.
+  const std::wstring private_name = L"GesherHookControl." + stamp;
+  const std::wstring private_desktop = station_name + L"\\" + private_name;
+  const std::string user_sid = UserSidText(), logon_sid = LogonSidText();
+  const std::string runtime_sid = runtime_capability ? SidText(runtime_capability) : std::string("none");
+  const auto private_dacl = [&](ACCESS_MASK runtime) {
+    constexpr const char* kAll = "0xf01ff";  // STANDARD_RIGHTS_REQUIRED and every desktop right
+    char mask[16];
+    std::snprintf(mask, sizeof(mask), "0x%lx", static_cast<unsigned long>(runtime));
+    std::string dacl = std::string("D:P(A;;") + kAll + ";;;SY)";
+    for (const std::string& sid : {user_sid, logon_sid}) {
+      if (sid != "none") dacl += std::string("(A;;") + kAll + ";;;" + sid + ")";
+    }
+    return dacl + "(A;;" + mask + ";;;" + runtime_sid + ")";
+  };
+  const std::string label = desktop_object ? LabelSddl(desktop_object) : std::string();
+  const std::string control_dacl =
+      private_dacl(gesher::usb_storage::kRuntimeDesktopAccess & ~DESKTOP_HOOKCONTROL);
+  HDESK private_object = nullptr;
+  if (control_granted && runtime_capability &&
+      undo.Add("private\t" + Utf8(station_name) + "\t" + Utf8(private_name))) {
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    if (ConvertStringSecurityDescriptorToSecurityDescriptorW(Wide(control_dacl + label).c_str(), SDDL_REVISION_1,
+                                                             &descriptor, nullptr)) {
+      SECURITY_ATTRIBUTES attributes{sizeof(attributes), descriptor, FALSE};
+      private_object = CreateDesktopW(private_name.c_str(), nullptr, nullptr, 0,
+                                      READ_CONTROL | WRITE_DAC | DESKTOP_READOBJECTS | DESKTOP_ENUMERATE,
+                                      &attributes);
+      if (private_object == nullptr) {
+        std::printf("INFO  windows4 hook isolation: CreateDesktop failed: %lu\n", GetLastError());
+      }
+      LocalFree(descriptor);
+    } else {
+      std::printf("INFO  windows4 hook isolation: the fixture's desktop's security descriptor is invalid: %lu\n",
+                  GetLastError());
+    }
+  }
+  const bool private_created = private_object != nullptr;
+  std::printf("INFO  windows4 hook isolation: the fixture's own desktop %ls: %s%s (label from the runner's desktop: "
+              "%s)\n",
+              private_desktop.c_str(), private_created ? DaclSddl(private_object).c_str() : "not created, meant ",
+              private_created ? "" : control_dacl.c_str(), label.empty() ? "none" : label.c_str());
+  std::fflush(stdout);
+  Check(private_created,
+        "the fixture creates a desktop of its own in its window station, whose DACL grants the runtime capability "
+        "only the production desktop mask without DESKTOP_HOOKCONTROL");
+
+  Child private_control;
+  const bool private_control_ran = private_created &&
+      Launch(nullptr, &capabilities, true, executable, control_command, private_desktop, {}, &private_control) &&
+      Finish(private_control, kWait);
+  Echo("control on the fixture's own desktop (no DESKTOP_HOOKCONTROL)", private_control);
+  const long long private_access = Field(private_control.text, "ISOLATED-TOKEN", "desktop_access", 0);
+  std::printf("INFO  windows4 hook isolation: the control's desktop access on the fixture's own desktop 0x%llx "
+              "(granted 0x%lx)\n",
+              private_access,
+              static_cast<unsigned long>(gesher::usb_storage::kRuntimeDesktopAccess & ~DESKTOP_HOOKCONTROL));
+  Check(private_control_ran && Field(private_control.text, "ISOLATED-TOKEN", "appcontainer") == 1 &&
+            Field(private_control.text, "ISOLATED-TOKEN", "mitigated") == 1 && private_access != 0 &&
+            (private_access & DESKTOP_HOOKCONTROL) == 0 &&
+            Field(private_control.text, "ISOLATED-OWN-HOOK", "installed") == 0 &&
+            Field(private_control.text, "ISOLATED-OWN-HOOK", "error") == ERROR_ACCESS_DENIED,
         "without DESKTOP_HOOKCONTROL in the grant, the isolated app cannot hook its own thread (the grant decides)");
-  Check(Word(control.text, "ISOLATED-TSF", "step") == "CoCreateInstance(CLSID_TF_ThreadMgr)",
-        "without DESKTOP_HOOKCONTROL, TSF fails at CoCreateInstance(CLSID_TF_ThreadMgr), as in the reporters' logs");
+  Check(private_control_ran && tsf_fails_as_reported(private_control.text),
+        "without DESKTOP_HOOKCONTROL, TSF fails at CoCreateInstance(CLSID_TF_ThreadMgr) (0x80004005), as in the "
+        "reporters' logs");
+
+  // The positive control: the same desktop with the production mask, so that
+  // only DESKTOP_HOOKCONTROL differs from the control.
+  const bool private_granted =
+      private_created && SetDaclSddl(private_object, private_dacl(gesher::usb_storage::kRuntimeDesktopAccess));
+  Child private_granted_run;
+  const bool private_granted_ran = private_granted &&
+      Launch(nullptr, &capabilities, true, executable, control_command, private_desktop, {}, &private_granted_run) &&
+      Finish(private_granted_run, kWait);
+  Echo("the production grant on the fixture's own desktop", private_granted_run);
+  const std::string& granted_text = private_granted_run.text;
+  Check(private_granted_ran && Field(granted_text, "ISOLATED-TOKEN", "appcontainer") == 1 &&
+            (Field(granted_text, "ISOLATED-TOKEN", "desktop_access", 0) & DESKTOP_HOOKCONTROL) != 0 &&
+            Field(granted_text, "ISOLATED-OWN-HOOK", "installed") == 1 &&
+            Field(granted_text, "ISOLATED-OWN-HOOK", "observed") > 0 &&
+            Field(granted_text, "ISOLATED-TSF", "ready") == 1 && Field(granted_text, "ISOLATED-TSF", "hook") == 0,
+        "with the production grant on that same desktop, the isolated app hooks its own thread and starts TSF "
+        "(only DESKTOP_HOOKCONTROL differs from the control)");
+
+  if (private_object != nullptr) CloseDesktop(private_object);
+  private_object = nullptr;
+  if (private_created) {
+    Check(DesktopGone(station_name, private_name),
+          "the fixture's own desktop is gone once the fixture closes it and its isolated apps exit");
+  }
 
   // The production grant.
   const bool granted = control_granted &&

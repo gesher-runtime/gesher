@@ -27,8 +27,9 @@ function Read-Probe([string] $Name, [int] $Timeout = 45000, [string] $Arguments 
 }
 $failures = 0
 # The hook isolation probe runs its isolated app twice (with and without
-# extension points disabled), each time against three new victims; its own
-# waits add up to about 6 minutes if every process hangs.
+# extension points disabled), each time against three new victims, after
+# three short controls; its own waits add up to about 6 minutes if every
+# process hangs.
 $timeouts = @{ 'windows4_hook_isolation_probe' = 360000 }
 try {
   foreach ($probe in @('windows4_text_store_probe', 'windows4_ime_tsf_probe', 'windows4_text_services_desktop_probe',
@@ -43,9 +44,9 @@ try {
   }
 } finally {
   # The hook isolation probe changes the desktop's, the window station's and
-  # its folder's DACLs and adds AppContainer profiles, after saving how to undo
-  # that beside itself. If a timeout or an error stopped it before it undid
-  # them, --restore does now.
+  # its folder's DACLs, adds AppContainer profiles and creates a desktop of
+  # its own, after saving how to undo that beside itself. If a timeout or an
+  # error stopped it before it undid them, --restore does now.
   $restore = Read-Probe 'windows4_hook_isolation_probe' 30000 '--restore' 'windows4_hook_isolation_restore'
   if ($restore.TimedOut -or -not $restore.Drained -or $restore.ExitCode -ne 0) {
     Write-Host "FAIL Windows4 standalone: windows4_hook_isolation_probe --restore exit $($restore.ExitCode), timeout $($restore.TimedOut)"

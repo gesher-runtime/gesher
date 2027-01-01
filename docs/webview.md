@@ -877,7 +877,16 @@ once without, as their WebView2 children run. It asserts:
 
 - the grant decides: with the same grant minus `DESKTOP_HOOKCONTROL`, the
   isolated app cannot hook even its own thread, and TSF fails at
-  `CoCreateInstance(CLSID_TF_ThreadMgr)`, as in the reporters' logs;
+  `CoCreateInstance(CLSID_TF_ThreadMgr)` (`0x80004005`), as in the reporters'
+  logs; with the production grant on that same desktop it hooks its own thread
+  and starts TSF, so only `DESKTOP_HOOKCONTROL` differs. These controls run on
+  a desktop the probe creates in the same window station, whose DACL holds
+  only SYSTEM, the runner's account and the runtime capability's grant, with
+  the runner desktop's integrity label: GitHub's runners' own desktop grants
+  an AppContainer every desktop right through entries of its own, which users'
+  desktops do not (their logs show the hook denied). The control also runs on
+  the runner's desktop; there it is asserted only if that desktop leaves the
+  right to the grant, and otherwise the probe reports the desktop's DACL;
 - with the production grant it hooks its own thread's messages
   (`WH_GETMESSAGE`) and starts TSF (`CoCreateInstance(CLSID_TF_ThreadMgr)`,
   `ITfThreadMgr::Activate`, as Chromium does);
@@ -915,16 +924,19 @@ that Windows undid again still counts. Where the fixture differs from
 production it is permissive: every process runs as the runner's own account,
 so no account boundary helps.
 
-The probe changes the desktop's, the window station's and its folder's DACLs
-and adds two AppContainer profiles. Before changing anything it saves how to
-undo that beside itself (`windows4_hook_isolation.restore`); it undoes it at
-its end, and `run-standalone.ps1` runs it again with `--restore` afterwards,
-so a run that a timeout killed is undone too. The file records the session ID
-and logon SID it was written in. Station and desktop names mean something only
-in their own session, so their records from another session are skipped, and
-the probe reports that. If a leftover file from an earlier run cannot be
-undone, the probe fails and stops before changing anything, keeping that file
-for another try.
+The probe changes the desktop's, the window station's and its folder's DACLs,
+adds two AppContainer profiles and creates a desktop of its own, which it
+closes and checks is gone once its controls exit. Before changing anything it
+saves how to undo that beside itself (`windows4_hook_isolation.restore`); it
+undoes it at its end, and `run-standalone.ps1` runs it again with `--restore`
+afterwards, so a run that a timeout killed is undone too. The file records the
+session ID and logon SID it was written in. Its own desktop, if a killed run
+left it (still held by the probe's processes), is undone by ending this probe's
+processes that have windows on it and waiting for it to go. Station and desktop
+names mean something only in their own session, so their records from another
+session are skipped, and the probe reports that. If a leftover file from an
+earlier run cannot be undone, the probe fails and stops before changing
+anything, keeping that file for another try.
 
 What it does not cover: input typed into the isolated app's own windows,
 which that app receives anyway; and hooks from processes that are not isolated
