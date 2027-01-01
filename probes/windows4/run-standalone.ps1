@@ -44,8 +44,9 @@ try {
   }
 } finally {
   # The hook isolation probe changes the desktop's, the window station's and
-  # its folder's DACLs, adds AppContainer profiles and creates a desktop of
-  # its own, after saving how to undo that beside itself. If a timeout or an
+  # its folder's DACLs, adds AppContainer profiles and creates a private
+  # window station and a desktop of its own (in that station, or otherwise in
+  # the runner's), after saving how to undo that beside itself. If a timeout or an
   # error stopped it before it undid them, --restore does now.
   $restore = Read-Probe 'windows4_hook_isolation_probe' 30000 '--restore' 'windows4_hook_isolation_restore'
   if ($restore.TimedOut -or -not $restore.Drained -or $restore.ExitCode -ne 0) {

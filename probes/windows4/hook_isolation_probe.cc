@@ -27,18 +27,19 @@
 //   CoCreateInstance(CLSID_TF_ThreadMgr) (0x80004005), as in the reporters'
 //   logs; with the production grant on that same desktop it hooks its own
 //   thread and starts TSF. These controls run on a desktop the fixture
-//   makes, first in a window station of its own and otherwise in its own
-//   window station, whose DACL holds only SYSTEM, the fixture's account and
-//   the runtime capability's grant, with the runner desktop's integrity
-//   label (a station of the fixture's own likewise grants the runtime
-//   capability only the production station mask, which is checked too): the
-//   runner's own desktop may grant an AppContainer every right through
-//   entries of its own (GitHub's runners do), while users' desktops do not.
-//   The control is asserted wherever the fixture can make such a desktop. On
-//   a runner where it cannot, the control cannot be reproduced there: the
-//   probe reports why, reports these control checks without asserting them,
-//   and windows4_text_services_desktop_probe shows on that runner that the
-//   grant decides. The control also runs on the runner's desktop, asserted
+//   makes, first in a window station of its own and otherwise in the
+//   runner's window station, whose DACL holds only SYSTEM, the fixture's
+//   account and the runtime capability's grant, with the runner desktop's
+//   integrity label (a station of the fixture's own likewise grants the
+//   runtime capability only the production station mask, which is checked
+//   too): the runner's own desktop may grant an AppContainer every right
+//   through entries of its own (GitHub's runners do), while users' desktops
+//   do not. The control is asserted unless every CreateDesktopEx attempt, in
+//   both stations, failed with ERROR_NOT_ENOUGH_MEMORY: then the control
+//   cannot be reproduced there, the probe reports why, reports these control
+//   checks without asserting them, and windows4_text_services_desktop_probe
+//   shows on that runner that the grant decides. Any other failure to make
+//   the desktop fails. The control also runs on the runner's desktop, asserted
 //   there only if that desktop does not grant the right by itself, and
 //   reported either way;
 // - with the production grant it hooks its own thread's messages and starts
@@ -703,7 +704,9 @@ bool SetDaclSddl(HANDLE object, const std::string& sddl) {
   }
   SECURITY_INFORMATION information = DACL_SECURITY_INFORMATION;
   const bool set = SetUserObjectSecurity(object, &information, descriptor) != FALSE;
+  const DWORD error = set ? ERROR_SUCCESS : GetLastError();
   LocalFree(descriptor);
+  if (!set) SetLastError(error);
   return set;
 }
 
@@ -1317,12 +1320,14 @@ int Fixture() {
   // processes may use it as they use that desktop. The fixture first makes
   // it in a window station of its own, whose DACL likewise grants the runtime
   // capability only the production station mask (with the runner station's
-  // label), and otherwise in its own window station. Where neither yields a
-  // desktop (GitHub's runners have refused one in WinSta0 with
-  // ERROR_NOT_ENOUGH_MEMORY at every heap size tried), the control cannot be
-  // reproduced there: it is reported, not asserted, and
+  // label), and otherwise in the runner's window station. Only where every
+  // CreateDesktopEx attempt in both failed with ERROR_NOT_ENOUGH_MEMORY
+  // (GitHub's runners have refused one so at every heap size tried) is the
+  // control reported, not asserted: it cannot be reproduced there, and
   // windows4_text_services_desktop_probe shows on that runner that the grant
-  // decides. Where a desktop is made, the control is asserted.
+  // decides. Any other failure on the way (a security descriptor, the
+  // station, switching to it, saving how to undo) is a fixture fault and
+  // fails. Where a desktop is made, the control is asserted.
   const std::wstring private_name = L"GesherHookControl." + stamp;
   const std::wstring own_station_name = L"GesherHookStation." + stamp;
   const std::string user_sid = UserSidText(), logon_sid = LogonSidText();
@@ -1349,7 +1354,13 @@ int Fixture() {
       private_dacl(gesher::usb_storage::kRuntimeDesktopAccess & ~DESKTOP_HOOKCONTROL);
   const std::string own_station_dacl = own_dacl(kAllStation, gesher::usb_storage::kRuntimeStationAccess);
   std::string desktop_errors;  // why no desktop was made, for the report
+  std::string desktop_faults;  // failures other than ERROR_NOT_ENOUGH_MEMORY: these fail
+  const auto desktop_fault = [&](const std::string& text) {
+    desktop_errors += "; " + text;
+    desktop_faults += "; " + text;
+  };
   bool desktop_attempted = false;
+  bool runner_station_tried = false;  // whether a desktop was tried in the runner's window station
   // Makes the control's desktop in the process's current window station,
   // `where`. CreateDesktopW gives a new desktop the station's default heap
   // (SharedSection's, 20 MB on an interactive station by default), which
@@ -1363,7 +1374,7 @@ int Fixture() {
       const DWORD error = GetLastError();
       std::printf("INFO  windows4 hook isolation: the fixture's desktop's security descriptor is invalid: %lu\n",
                   static_cast<unsigned long>(error));
-      desktop_errors += "; " + Utf8(where) + ": invalid security descriptor, error " + std::to_string(error);
+      desktop_fault(Utf8(where) + ": invalid desktop security descriptor, error " + std::to_string(error));
       return nullptr;
     }
     SECURITY_ATTRIBUTES attributes{sizeof(attributes), descriptor, FALSE};
@@ -1376,8 +1387,13 @@ int Fixture() {
       std::printf("INFO  windows4 hook isolation: CreateDesktopEx in %ls with a %lu KB heap: %s %lu\n", where.c_str(),
                   heap_kb, created ? "created" : "failed", static_cast<unsigned long>(error));
       if (created == nullptr) {
-        desktop_errors += "; CreateDesktopEx in " + Utf8(where) + " with a " + std::to_string(heap_kb) +
+        const std::string text = "CreateDesktopEx in " + Utf8(where) + " with a " + std::to_string(heap_kb) +
             " KB heap: error " + std::to_string(error);
+        if (error == ERROR_NOT_ENOUGH_MEMORY) {
+          desktop_errors += "; " + text;
+        } else {
+          desktop_fault(text);
+        }
       }
       if (created != nullptr || error != ERROR_NOT_ENOUGH_MEMORY) break;
     }
@@ -1389,8 +1405,13 @@ int Fixture() {
   HWINSTA own_station = nullptr;
   HDESK private_object = nullptr;
   std::wstring private_station_name;  // the window station that holds the control's desktop
-  if (control_ready && undo.Add("privstation\t" + Utf8(own_station_name)) &&
-      undo.Add("private\t" + Utf8(own_station_name) + "\t" + Utf8(private_name))) {
+  const bool own_station_saved = control_ready && undo.Add("privstation\t" + Utf8(own_station_name)) &&
+      undo.Add("private\t" + Utf8(own_station_name) + "\t" + Utf8(private_name));
+  if (control_ready && !own_station_saved) {
+    std::printf("INFO  windows4 hook isolation: could not save how to undo the fixture's own window station\n");
+    desktop_fault("could not save how to undo the fixture's own window station");
+  }
+  if (own_station_saved) {
     PSECURITY_DESCRIPTOR descriptor = nullptr;
     if (ConvertStringSecurityDescriptorToSecurityDescriptorW(Wide(own_station_dacl + station_label).c_str(),
                                                              SDDL_REVISION_1, &descriptor, nullptr)) {
@@ -1402,15 +1423,19 @@ int Fixture() {
       std::printf("INFO  windows4 hook isolation: CreateWindowStation %ls: %s %lu\n", own_station_name.c_str(),
                   own_station ? "created" : "failed", static_cast<unsigned long>(error));
       if (own_station == nullptr) {
-        desktop_errors += "; CreateWindowStation " + Utf8(own_station_name) + ": error " + std::to_string(error);
+        const std::string text = "CreateWindowStation " + Utf8(own_station_name) + ": error " + std::to_string(error);
+        if (error == ERROR_NOT_ENOUGH_MEMORY) {
+          desktop_errors += "; " + text;
+        } else {
+          desktop_fault(text);
+        }
       }
       LocalFree(descriptor);
     } else {
       const DWORD error = GetLastError();
       std::printf("INFO  windows4 hook isolation: the fixture's station's security descriptor is invalid: %lu\n",
                   static_cast<unsigned long>(error));
-      desktop_errors += "; " + Utf8(own_station_name) + ": invalid security descriptor, error " +
-          std::to_string(error);
+      desktop_fault(Utf8(own_station_name) + ": invalid station security descriptor, error " + std::to_string(error));
     }
     if (own_station != nullptr) {
       std::printf("INFO  windows4 hook isolation: the fixture's own window station %ls: %s\n",
@@ -1425,7 +1450,7 @@ int Fixture() {
         const DWORD error = GetLastError();
         std::printf("INFO  windows4 hook isolation: SetProcessWindowStation %ls failed: %lu\n",
                     own_station_name.c_str(), static_cast<unsigned long>(error));
-        desktop_errors += "; SetProcessWindowStation " + Utf8(own_station_name) + ": error " + std::to_string(error);
+        desktop_fault("SetProcessWindowStation " + Utf8(own_station_name) + ": error " + std::to_string(error));
       }
       if (private_object != nullptr) private_station_name = own_station_name;
     }
@@ -1435,12 +1460,21 @@ int Fixture() {
     CloseWindowStation(own_station);
     own_station = nullptr;
   }
-  if (private_object == nullptr && control_ready &&
-      undo.Add("private\t" + Utf8(station_name) + "\t" + Utf8(private_name))) {
-    private_object = create_desktop(station_name, {2048UL, 1024UL, 512UL});
-    if (private_object != nullptr) private_station_name = station_name;
+  if (private_object == nullptr && control_ready) {
+    if (undo.Add("private\t" + Utf8(station_name) + "\t" + Utf8(private_name))) {
+      runner_station_tried = true;
+      private_object = create_desktop(station_name, {2048UL, 1024UL, 512UL});
+      if (private_object != nullptr) private_station_name = station_name;
+    } else {
+      std::printf("INFO  windows4 hook isolation: could not save how to undo a desktop in %ls\n", station_name.c_str());
+      desktop_fault("could not save how to undo a desktop in " + Utf8(station_name));
+    }
   }
   const bool private_created = private_object != nullptr;
+  // The control is reported, not asserted, only where every CreateDesktopEx
+  // attempt failed with ERROR_NOT_ENOUGH_MEMORY and nothing else failed.
+  const bool control_unreproducible =
+      !private_created && control_ready && runner_station_tried && desktop_faults.empty();
   const bool in_own_station = private_created && private_station_name == own_station_name;
   const std::wstring private_desktop = private_station_name + L"\\" + private_name;
   if (private_created) {
@@ -1453,6 +1487,13 @@ int Fixture() {
           "desktop mask without DESKTOP_HOOKCONTROL");
   } else if (!desktop_attempted) {
     Check(false, "the fixture tries to make a desktop of its own for the control");
+  } else if (!control_unreproducible) {
+    std::printf("INFO  windows4 hook isolation: no desktop of the fixture's own could be made (%s)\n",
+                desktop_errors.empty() ? "no error" : desktop_errors.substr(2).c_str());
+    Check(false,
+          "the fixture makes a desktop of its own for the control, or fails only with ERROR_NOT_ENOUGH_MEMORY "
+          "(other failures: " +
+              (desktop_faults.empty() ? std::string("none") : desktop_faults.substr(2)) + ")");
   } else {
     std::printf("INFO  windows4 hook isolation: the control could not be reproduced on this runner: no desktop of the "
                 "fixture's own could be made, neither in a window station of its own nor in %ls (%s)\n",
@@ -1474,10 +1515,10 @@ int Fixture() {
                 "and TSF checks stay asserted\n");
     std::fflush(stdout);
   }
-  // A control check: asserted where the fixture has a desktop of its own,
-  // otherwise reported.
+  // A control check: asserted unless every attempt at a desktop of the
+  // fixture's own failed with ERROR_NOT_ENOUGH_MEMORY, then reported.
   const auto control_check = [&](bool okay, const char* what) {
-    if (private_created) {
+    if (!control_unreproducible) {
       Check(okay, what);
     } else {
       std::printf("INFO  windows4 hook isolation: not asserted on this runner (no desktop of the fixture's own): %s\n",
@@ -1526,6 +1567,15 @@ int Fixture() {
   // only DESKTOP_HOOKCONTROL differs from the control.
   const bool private_granted =
       private_created && SetDaclSddl(private_object, private_dacl(gesher::usb_storage::kRuntimeDesktopAccess));
+  if (private_created) {
+    const DWORD error = private_granted ? ERROR_SUCCESS : GetLastError();
+    if (!private_granted) {
+      std::printf("INFO  windows4 hook isolation: setting the production grant on the fixture's own desktop failed: "
+                  "%lu\n",
+                  static_cast<unsigned long>(error));
+    }
+    Check(private_granted, "the fixture sets the production grant on its own desktop");
+  }
   Child private_granted_run;
   const bool private_granted_ran = private_granted &&
       Launch(nullptr, &capabilities, true, executable, control_command, private_desktop, {}, &private_granted_run) &&
