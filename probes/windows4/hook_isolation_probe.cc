@@ -1276,11 +1276,18 @@ int Fixture() {
     if (ConvertStringSecurityDescriptorToSecurityDescriptorW(Wide(control_dacl + label).c_str(), SDDL_REVISION_1,
                                                              &descriptor, nullptr)) {
       SECURITY_ATTRIBUTES attributes{sizeof(attributes), descriptor, FALSE};
-      private_object = CreateDesktopW(private_name.c_str(), nullptr, nullptr, 0,
-                                      READ_CONTROL | WRITE_DAC | DESKTOP_READOBJECTS | DESKTOP_ENUMERATE,
-                                      &attributes);
-      if (private_object == nullptr) {
-        std::printf("INFO  windows4 hook isolation: CreateDesktop failed: %lu\n", GetLastError());
+      // CreateDesktopW gives a new desktop the station's default heap
+      // (SharedSection's, 20 MB on an interactive station by default), which
+      // GitHub's runners could not spare (ERROR_NOT_ENOUGH_MEMORY). The control
+      // needs only a window or two, so a small heap is enough.
+      for (const ULONG heap_kb : {2048UL, 1024UL, 512UL}) {
+        private_object = CreateDesktopExW(private_name.c_str(), nullptr, nullptr, 0,
+                                          READ_CONTROL | WRITE_DAC | DESKTOP_READOBJECTS | DESKTOP_ENUMERATE,
+                                          &attributes, heap_kb, nullptr);
+        const DWORD error = private_object ? ERROR_SUCCESS : GetLastError();
+        std::printf("INFO  windows4 hook isolation: CreateDesktopEx with a %lu KB heap: %s %lu\n", heap_kb,
+                    private_object ? "created" : "failed", static_cast<unsigned long>(error));
+        if (private_object != nullptr || error != ERROR_NOT_ENOUGH_MEMORY) break;
       }
       LocalFree(descriptor);
     } else {
