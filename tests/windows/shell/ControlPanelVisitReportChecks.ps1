@@ -104,13 +104,17 @@ try {
             Reset-Visit @(@($outcome) * $cap)
             Send-PanelSettingsShown @($token)
             Update-PanelVisitReports
-            $delays = [Collections.Generic.List[double]]::new()
+            $delays = [Collections.Generic.List[object]]::new()
             for ($attempt = 1; $attempt -le $cap; $attempt++) {
                 Assert-Visit ($script:Starts.Count -eq $attempt) "${label}: attempt $attempt started ($($script:Starts.Count))"
                 $before = [DateTime]::UtcNow
                 Update-PanelVisitReports
+                $after = [DateTime]::UtcNow
                 if ($attempt -eq $cap) { break }
-                $delays.Add(($script:PanelVisitReports.Peek().RetryAfter - $before).TotalSeconds)
+                $retryAfter = $script:PanelVisitReports.Peek().RetryAfter
+                # The delay is measured from inside the update, so it lies between the time
+                # left after the update and the time from before it, whatever the runner's speed.
+                $delays.Add([double[]]@(($retryAfter - $after).TotalSeconds, ($retryAfter - $before).TotalSeconds))
                 for ($tick = 0; $tick -lt 20; $tick++) { Update-PanelVisitReports }
                 Assert-Visit ($script:Starts.Count -eq $attempt) "${label}: attempt $attempt is not retried before its delay"
                 Skip-VisitDelay
@@ -119,7 +123,8 @@ try {
             Assert-Visit ($script:Starts.Count -eq $cap -and $script:PanelVisitReports.Count -eq 0) "${label}: given up after $cap attempts"
             for ($i = 0; $i -lt $delays.Count; $i++) {
                 $expected = [Math]::Pow(2, $i)
-                Assert-Visit ([Math]::Abs($delays[$i] - $expected) -lt 0.5) "${label}: retry $($i + 1) waits $expected s ($($delays[$i]))"
+                $low = $delays[$i][0]; $high = $delays[$i][1]
+                Assert-Visit ($low -lt $expected + 0.5 -and $high -gt $expected - 0.5) "${label}: retry $($i + 1) waits $expected s ($low..$high)"
             }
             $log = @(Get-VisitLog)
             Assert-Visit ($log.Count -eq $cap -and $log[-1] -match "given up after $cap attempts") "${label}: each failure is logged, and the give-up"
@@ -134,8 +139,12 @@ try {
             Assert-Visit ($script:Starts.Count -eq 1) "${label}: attempt 1 started"
             $before = [DateTime]::UtcNow
             Update-PanelVisitReports
-            $delay = ($script:PanelVisitReports.Peek().RetryAfter - $before).TotalSeconds
-            Assert-Visit ([Math]::Abs($delay - $script:PanelVisitApprovalRetrySeconds) -lt 0.5) "${label}: the one retry waits $script:PanelVisitApprovalRetrySeconds s ($delay)"
+            $after = [DateTime]::UtcNow
+            $retryAfter = $script:PanelVisitReports.Peek().RetryAfter
+            $low = ($retryAfter - $after).TotalSeconds
+            $high = ($retryAfter - $before).TotalSeconds
+            $expected = $script:PanelVisitApprovalRetrySeconds
+            Assert-Visit ($low -lt $expected + 0.5 -and $high -gt $expected - 0.5) "${label}: the one retry waits $expected s ($low..$high)"
             for ($tick = 0; $tick -lt 20; $tick++) { Update-PanelVisitReports }
             Assert-Visit ($script:Starts.Count -eq 1) "${label}: not retried before its delay"
             Skip-VisitDelay
