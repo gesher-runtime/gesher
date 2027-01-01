@@ -865,9 +865,13 @@ and desktop masks on the runner's desktop and makes the probe's folder
 readable by the runtime capability, as the runtime folder is, so every
 isolated app can read its hook DLL (the worst case). Its isolated app is an
 AppContainer process with every capability isolated apps and system_server
-are given, started with extension points disabled as isolated apps are. Its
-victims each show a window: a medium-integrity process, and a second isolated
-app (another AppContainer and package SID, the same capabilities and desktop
+are given. It runs twice: once started with extension points disabled, as
+isolated apps are, and once without, as their WebView2 children run in the
+same AppContainer, so either can be the one asking for hooks. Every check
+below about the isolated app and its hooks applies to both runs, and each run
+asserts its own extension-point state. Each run has three new victims, each
+showing a window: a medium-integrity process, and a second isolated app
+(another AppContainer and package SID, the same capabilities and desktop
 grant) run once with extension points disabled, as isolated apps start, and
 once without, as their WebView2 children run. It asserts:
 
@@ -886,12 +890,22 @@ once without, as their WebView2 children run. It asserts:
   `WH_SYSMSGFILTER`, each both global and on each victim's thread, are refused
   or never run in a victim: the hook DLL never loads into a victim and none of
   its hook procedures is called there, while each victim is posted and sent
-  messages, gets that input, creates a child and a top-level window, calls
-  `CallMsgFilter` and runs a hook of its own.
+  messages, gets that input, creates a child and a top-level window and calls
+  `CallMsgFilter`.
 
 Every one of those triggers must be seen to reach every victim, whether or not
 the hooks were refused; otherwise the probe fails, since it could not tell a
-refused hook from one that had nothing to observe. So a runner without an
+refused hook from one that had nothing to observe. As positive controls, each
+victim also sets a hook of each of those types on its own thread, with a
+procedure in its own executable, and each must be called: that shows the
+triggers reach a hook of that type in that victim, not only its message
+queue. `WH_SYSMSGFILTER` can only be set globally, so it has no thread-scoped
+control. Its control is a `WH_MSGFILTER` hook, which the same `CallMsgFilter`
+calls run after any `WH_SYSMSGFILTER` hooks. That shows that `CallMsgFilter`
+ran the filter hook chain in the victim, but not that a `WH_SYSMSGFILTER` hook
+specifically would have been called there. For `WH_KEYBOARD_LL` and
+`WH_MOUSE_LL`, delivery is shown by the input reaching each victim's window;
+the probe has no low-level hook of its own to compare with. So a runner without an
 interactive desktop, where `SendInput` and foreground changes do nothing, fails
 the probe. GitHub's hosted Windows runners run jobs in a signed-in user's
 interactive session; the touch injection in [input.md](input.md), which needs
@@ -905,7 +919,12 @@ The probe changes the desktop's, the window station's and its folder's DACLs
 and adds two AppContainer profiles. Before changing anything it saves how to
 undo that beside itself (`windows4_hook_isolation.restore`); it undoes it at
 its end, and `run-standalone.ps1` runs it again with `--restore` afterwards,
-so a run that a timeout killed is undone too.
+so a run that a timeout killed is undone too. The file records the session ID
+and logon SID it was written in. Station and desktop names mean something only
+in their own session, so their records from another session are skipped, and
+the probe reports that. If a leftover file from an earlier run cannot be
+undone, the probe fails and stops before changing anything, keeping that file
+for another try.
 
 What it does not cover: input typed into the isolated app's own windows,
 which that app receives anyway; and hooks from processes that are not isolated

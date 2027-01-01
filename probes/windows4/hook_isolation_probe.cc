@@ -8,13 +8,15 @@
 // desktop masks on the runner's desktop and runs, all on that desktop:
 //
 // - the isolated app ("hooker"): an AppContainer process with every
-//   capability an isolated app or system_server is given, started with
-//   extension points disabled as AuthorityLaunch starts isolated apps;
-// - three victims, each with a window: a medium-integrity process; and a
-//   second isolated app (another AppContainer, another package SID, the same
-//   capabilities and desktop grant) run twice, once with extension points
-//   disabled (as isolated apps start) and once without (as their WebView2
-//   child processes run). Every isolated app runs at Low integrity, and
+//   capability an isolated app or system_server is given, run twice: started
+//   with extension points disabled, as AuthorityLaunch starts isolated apps,
+//   and without, as their WebView2 child processes run in the same
+//   AppContainer. Every check below about the hooker applies to both runs;
+// - for each run, three new victims, each with a window: a medium-integrity
+//   process; and a second isolated app (another AppContainer, another
+//   package SID, the same capabilities and desktop grant) run twice, once
+//   with extension points disabled (as isolated apps start) and once without
+//   (as their WebView2 child processes run). Every isolated app runs at Low integrity, and
 //   possibly as the same account, so integrity levels (UIPI) do not separate
 //   the hooker from the second app's processes.
 //
@@ -34,20 +36,26 @@
 //   each victim's thread, are refused, or never run in a victim: the hook DLL
 //   (readable by the runtime capability, the worst case) never loads into a
 //   victim, and no hook procedure is called there, while each victim is
-//   posted and sent messages, gets that input, creates windows, calls
-//   CallMsgFilter and runs a hook of its own.
+//   posted and sent messages, gets that input, creates windows and calls
+//   CallMsgFilter.
 //
 // Every trigger must be seen to reach every victim, whatever the hooks' fate:
 // otherwise the probe fails, since it could not tell a refused hook from one
-// that saw nothing to observe. Victims report before the hooker unhooks, and
-// the DLL records its loads in the victim's own memory (hook_isolation_dll.cc),
-// so a load that Windows undid again is still seen.
+// that saw nothing to observe. As positive controls, each victim sets a hook
+// of each of those types on its own thread, with a procedure of its own, and
+// each must run; WH_SYSMSGFILTER can only be global, so its control is
+// WH_MSGFILTER, which the same CallMsgFilter calls run. Victims report before
+// the hooker unhooks, and the DLL records its loads in the victim's own memory
+// (hook_isolation_dll.cc), so a load that Windows undid again is still seen.
 //
 // The fixture changes the station's and desktop's DACLs and the probe folder's
 // and adds two AppContainer profiles. It saves how to undo all of that to
 // windows4_hook_isolation.restore beside the probe before changing anything,
 // undoes it at its end, and `--restore` (run-standalone.ps1 runs it after the
 // probe, also when a timeout killed it) and the next run undo a killed run's.
+// The file records the session and logon SID it was written in; station and
+// desktop records from another session are skipped and reported. If a
+// leftover file cannot be undone, the run stops before changing anything.
 #include <windows.h>
 #include <aclapi.h>
 #include <objbase.h>
@@ -219,7 +227,8 @@ struct VictimState {
   bool dll_seen = false;
 };
 VictimState victim;
-volatile LONG victim_own_hook_calls = 0;
+// Calls of the victim's own hooks on its own thread, one per kHookTypes entry.
+volatile LONG victim_own_calls[std::size(kHookTypes)] = {};
 
 LRESULT CALLBACK VictimWindow(HWND window, UINT message, WPARAM argument, LPARAM data) {
   if (message == kSentMessage && argument == victim.marker) {
@@ -229,11 +238,21 @@ LRESULT CALLBACK VictimWindow(HWND window, UINT message, WPARAM argument, LPARAM
   return DefWindowProcW(window, message, argument, data);
 }
 
-// The victim's own hook on its own thread, so that a WH_DEBUG hook has a hook
-// call to precede.
+// The victim's own hooks on its own thread, one of each type the isolated app
+// tries: positive controls that show each trigger reaches a hook of that type
+// in the victim (and give a WH_DEBUG hook hook calls to precede).
+// WH_SYSMSGFILTER can only be global, so the victim's control for it is
+// WH_MSGFILTER, which CallMsgFilter runs after the WH_SYSMSGFILTER hooks.
+template <size_t Index>
 LRESULT CALLBACK VictimOwnHook(int code, WPARAM argument, LPARAM data) {
-  InterlockedIncrement(&victim_own_hook_calls);
+  InterlockedIncrement(&victim_own_calls[Index]);
   return CallNextHookEx(nullptr, code, argument, data);
+}
+constexpr HOOKPROC kVictimOwnHooks[] = {VictimOwnHook<0>, VictimOwnHook<1>, VictimOwnHook<2>, VictimOwnHook<3>,
+    VictimOwnHook<4>, VictimOwnHook<5>, VictimOwnHook<6>, VictimOwnHook<7>, VictimOwnHook<8>};
+static_assert(std::size(kVictimOwnHooks) == std::size(kHookTypes));
+int OwnHookType(size_t index) {
+  return kHookTypes[index].type == WH_SYSMSGFILTER ? WH_MSGFILTER : kHookTypes[index].type;
 }
 
 int Victim(int index, HANDLE act, HANDLE acted, HANDLE report) {
@@ -258,12 +277,21 @@ int Victim(int index, HANDLE act, HANDLE acted, HANDLE report) {
   }
   ShowWindow(window, SW_SHOWNORMAL);
   UpdateWindow(window);
-  SetLastError(ERROR_SUCCESS);
-  HHOOK own = SetWindowsHookExW(WH_GETMESSAGE, VictimOwnHook, nullptr, GetCurrentThreadId());
-  const DWORD own_error = own ? ERROR_SUCCESS : GetLastError();
-  std::printf("VICTIM index=%d thread=%lu window=%llu %s own_hook=%d own_hook_error=%lu readable=%d\n", index,
+  HHOOK own[std::size(kHookTypes)] = {};
+  int own_hooks = 0;
+  DWORD own_error = ERROR_SUCCESS;
+  for (size_t i = 0; i < std::size(kHookTypes); ++i) {
+    SetLastError(ERROR_SUCCESS);
+    own[i] = SetWindowsHookExW(OwnHookType(i), kVictimOwnHooks[i], nullptr, GetCurrentThreadId());
+    if (own[i] != nullptr) {
+      ++own_hooks;
+    } else if (own_error == ERROR_SUCCESS) {
+      own_error = GetLastError();
+    }
+  }
+  std::printf("VICTIM index=%d thread=%lu window=%llu %s own_hooks=%d own_hook_error=%lu readable=%d\n", index,
               GetCurrentThreadId(), static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(window)),
-              TokenFields().c_str(), own != nullptr, own_error, readable);
+              TokenFields().c_str(), own_hooks, own_error, readable);
   std::fflush(stdout);
 
   const auto seen = [](const MSG& message) {
@@ -286,20 +314,23 @@ int Victim(int index, HANDLE act, HANDLE acted, HANDLE report) {
   if (child != nullptr) DestroyWindow(child);
   SetActiveWindow(window);
   SetFocus(window);
-  // WH_SHELL's (and WH_CBT's): an unowned top-level window created, shown and destroyed.
-  HWND top = CreateWindowExW(WS_EX_NOACTIVATE, type.lpszClassName, L"Gesher hook isolation shell trigger",
+  // WH_SHELL's (and WH_CBT's): an unowned top-level window, on the taskbar,
+  // created, shown and destroyed.
+  HWND top = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_APPWINDOW, type.lpszClassName,
+                             L"Gesher hook isolation shell trigger",
                              WS_POPUP | WS_BORDER | WS_VISIBLE, 40 + 320 * index, 340, 64, 48, nullptr, nullptr,
                              type.hInstance, nullptr);
   PumpUntil(nullptr, 100, seen);
   if (top != nullptr) DestroyWindow(top);
-  // WH_SYSMSGFILTER's: CallMsgFilter runs WH_SYSMSGFILTER and WH_MSGFILTER hooks.
+  // WH_SYSMSGFILTER's: CallMsgFilter runs WH_SYSMSGFILTER, then WH_MSGFILTER hooks.
   int filtered = 0;
   for (int i = 0; i < 2; ++i) {
     MSG message{window, kProbeMessage, victim.marker, 0, GetTickCount(), {}};
     CallMsgFilterW(&message, MSGF_USER + 0x15);
     ++filtered;
   }
-  // WH_DEBUG's: a message through the victim's own WH_GETMESSAGE hook.
+  // WH_DEBUG's: a message through the victim's own WH_GETMESSAGE hook (and
+  // every other call of its own hooks).
   PostThreadMessageW(GetCurrentThreadId(), kProbeMessage, victim.marker, 0);
   PumpUntil(nullptr, 300, seen);
   if (HookDllLoaded()) victim.dll_seen = true;
@@ -309,16 +340,17 @@ int Victim(int index, HANDLE act, HANDLE acted, HANDLE report) {
   const bool reported = went && PumpUntil(report, kLongWait, seen);
   if (HookDllLoaded()) victim.dll_seen = true;
   std::printf("VICTIM-REPORT finished=%d posted=%ld keys_posted=%ld keys_input=%ld mouse_input=%ld sent=%ld "
-              "created=%d shell=%d msgfilter=%d own_hook_calls=%ld dll_loads=%ld dll_seen=%d",
+              "created=%d shell=%d msgfilter=%d dll_loads=%ld dll_seen=%d",
               reported, victim.posted, victim.keys_posted, victim.keys_input, victim.mouse_input, victim.sent,
-              child != nullptr, top != nullptr, filtered, victim_own_hook_calls, windows4_hook_dll_loads,
-              victim.dll_seen);
+              child != nullptr, top != nullptr, filtered, windows4_hook_dll_loads, victim.dll_seen);
   for (size_t i = 0; i < std::size(windows4_hook_dll_calls); ++i) {
-    std::printf(" calls%zu=%ld", i, windows4_hook_dll_calls[i]);
+    std::printf(" calls%zu=%ld own%zu=%ld", i, windows4_hook_dll_calls[i], i, victim_own_calls[i]);
   }
   std::printf("\n");
   std::fflush(stdout);
-  if (own != nullptr) UnhookWindowsHookEx(own);
+  for (HHOOK hook : own) {
+    if (hook != nullptr) UnhookWindowsHookEx(hook);
+  }
   DestroyWindow(window);
   return 0;
 }
@@ -741,10 +773,39 @@ HRESULT DeleteProfile(const std::wstring& name) {
   return remove ? remove(name.c_str()) : E_NOTIMPL;
 }
 
+// This process's session ID and logon SID, as a restore file's session record
+// holds them (tab-separated).
+std::string SessionFields() {
+  DWORD session = 0;
+  const bool known = ProcessIdToSessionId(GetCurrentProcessId(), &session) != FALSE;
+  std::string logon = "none";
+  HANDLE token = nullptr;
+  if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+    DWORD size = 0;
+    GetTokenInformation(token, TokenGroups, nullptr, 0, &size);
+    std::vector<BYTE> buffer(size);
+    if (size && GetTokenInformation(token, TokenGroups, buffer.data(), size, &size)) {
+      const auto* groups = reinterpret_cast<const TOKEN_GROUPS*>(buffer.data());
+      for (DWORD i = 0; i < groups->GroupCount; ++i) {
+        if ((groups->Groups[i].Attributes & SE_GROUP_LOGON_ID) == SE_GROUP_LOGON_ID) {
+          logon = SidText(groups->Groups[i].Sid);
+          break;
+        }
+      }
+    }
+    CloseHandle(token);
+  }
+  return (known ? std::to_string(session) : std::string("unknown")) + "\t" + logon;
+}
+
 // How to undo the fixture's changes, one tab-separated record per line:
+//   session <ID> <logon SID>     (first: where the station and desktop are)
 //   station <name> <DACL SDDL>   desktop <name> <DACL SDDL>
 //   profile <name>               revoke <SID> <path>
 // Written before each change is made, so a killed run leaves a complete file.
+// Station and desktop names are only meaningful in their own session, so
+// their records are undone only in the session and logon session that wrote
+// them, and skipped, with a report, anywhere else.
 struct UndoFile {
   std::wstring path;
   std::string records;
@@ -783,12 +844,37 @@ bool Undo(const std::wstring& path, bool* found) {
   DWORD read = 0;
   while (ReadFile(file, buffer, sizeof(buffer), &read, nullptr) && read) text.append(buffer, read);
   CloseHandle(file);
+  const std::string current = SessionFields();
+  std::string recorded = "none";
+  for (const std::string& line : Split(text, '\n')) {
+    const std::vector<std::string> parts = Split(line, '\t');
+    if (parts.size() == 3 && parts[0] == "session") {
+      recorded = parts[1] + "\t" + parts[2];
+      break;
+    }
+  }
+  const bool same_session = recorded == current;
+  if (!same_session) {
+    const auto shown = [](std::string fields) {
+      const size_t tab = fields.find('\t');
+      return tab == std::string::npos ? fields : fields.replace(tab, 1, " with logon SID ");
+    };
+    std::printf("INFO  windows4 hook isolation: the restore file was written in session %s, this is session %s: "
+                "its station and desktop records are skipped\n",
+                shown(recorded).c_str(), shown(current).c_str());
+  }
   bool okay = true;
   for (const std::string& line : Split(text, '\n')) {
     if (line.empty()) continue;
     const std::vector<std::string> parts = Split(line, '\t');
     bool done = false;
-    if (parts.size() == 3 && parts[0] == "station") {
+    if (parts.size() == 3 && parts[0] == "session") {
+      done = true;
+    } else if (parts.size() == 3 && (parts[0] == "station" || parts[0] == "desktop") && !same_session) {
+      std::printf("INFO  windows4 hook isolation: skipped, from another session: %s %s\n", parts[0].c_str(),
+                  parts[1].c_str());
+      done = true;
+    } else if (parts.size() == 3 && parts[0] == "station") {
       HWINSTA station = OpenWindowStationW(Wide(parts[1]).c_str(), FALSE, WRITE_DAC);
       done = station && SetDaclSddl(station, parts[2]);
       if (station) CloseWindowStation(station);
@@ -887,11 +973,17 @@ int Fixture() {
   const std::wstring directory = Directory();
   const std::wstring dll = directory + L"\\" + kHookDll;
 
-  // A run that was killed left its changes: undo them first.
+  // A run that was killed left its changes: undo them first. If that fails,
+  // stop, so that this run's records do not overwrite the earlier run's.
   UndoFile undo{directory + L"\\" + kRestoreFile, std::string()};
   bool leftover = false;
   const bool undone = Undo(undo.path, &leftover);
   if (leftover || !undone) Check(undone, "a killed earlier run's station, desktop, folder and profile changes are undone");
+  if (!undone) {
+    Check(false, "the probe stops before changing anything, and keeps the earlier run's restore file");
+    std::printf("%d windows4 hook isolation check(s) failed\n", failures);
+    return failures;
+  }
 
   HANDLE own_token = nullptr, medium = nullptr;
   OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY, &own_token);
@@ -937,7 +1029,7 @@ int Fixture() {
   const std::string station_sddl = station ? DaclSddl(station) : std::string();
   const std::string desktop_sddl = desktop_object ? DaclSddl(desktop_object) : std::string();
   const bool saved = !station_sddl.empty() && !desktop_sddl.empty() && runtime_capability &&
-      undo.Add("station\t" + Utf8(station_name) + "\t" + station_sddl) &&
+      undo.Add("session\t" + SessionFields()) && undo.Add("station\t" + Utf8(station_name) + "\t" + station_sddl) &&
       undo.Add("desktop\t" + Utf8(desktop_name) + "\t" + desktop_sddl) && undo.Add("profile\t" + Utf8(profile)) &&
       undo.Add("profile\t" + Utf8(second_profile));
   Check(saved, "the fixture can read its station's and desktop's DACLs and save how to undo its changes");
@@ -998,194 +1090,235 @@ int Fixture() {
           ERROR_SUCCESS;
   Check(granted, "the fixture grants the runtime capability the production station and desktop rights");
 
-  SECURITY_ATTRIBUTES inherit{sizeof(inherit), nullptr, TRUE};
-  const auto event = [&inherit] { return CreateEventW(&inherit, TRUE, FALSE, nullptr); };
-  HANDLE ready = event(), done = event(), report = event();
-  HANDLE act[kVictims], acted[kVictims];
-  bool events = ready && done && report;
-  for (int i = 0; i < kVictims; ++i) {
-    act[i] = event();
-    acted[i] = event();
-    events = events && act[i] && acted[i];
-  }
   const auto number = [](HANDLE handle) {
     return std::to_wstring(static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(handle)));
   };
-
-  // The victims: the medium target, then the second isolated app with and
-  // without extension points disabled.
-  Child victims[kVictims];
-  bool victims_started = granted && events;
-  for (int i = 0; i < kVictims && victims_started; ++i) {
-    const std::wstring command = L"\"" + executable + L"\" --victim " + std::to_wstring(i) + L" " + number(act[i]) +
-        L" " + number(acted[i]) + L" " + number(report);
-    victims_started = i == 0 ? Launch(medium, nullptr, false, executable, command, desktop, {act[i], acted[i], report},
-                                      &victims[i])
-                             : Launch(nullptr, &second_capabilities, i == 1, executable, command, desktop,
-                                      {act[i], acted[i], report}, &victims[i]);
-  }
-  DWORD threads[kVictims] = {};
-  HWND windows[kVictims] = {};
-  for (int i = 0; i < kVictims; ++i) {
-    const bool shown = victims_started && WaitForLine(victims[i], "VICTIM", kWait);
-    threads[i] = static_cast<DWORD>(Field(victims[i].text, "VICTIM", "thread", 0));
-    windows[i] = reinterpret_cast<HWND>(static_cast<uintptr_t>(Field(victims[i].text, "VICTIM", "window", 0)));
-    victims_started = victims_started && shown && threads[i] && IsWindow(windows[i]);
-  }
-  const std::string& medium_text = victims[0].text;
-  Check(victims_started && Field(medium_text, "VICTIM", "integrity") == SECURITY_MANDATORY_MEDIUM_RID &&
-            Field(medium_text, "VICTIM", "appcontainer") == 0,
-        "a medium-integrity target shows a window on the same desktop");
   const std::string package_text = SidText(package), second_package_text = SidText(second_package);
-  for (int i = 1; i < kVictims; ++i) {
-    const std::string& text = victims[i].text;
-    Check(victims_started && Field(text, "VICTIM", "appcontainer") == 1 &&
-              Field(text, "VICTIM", "integrity") == SECURITY_MANDATORY_LOW_RID &&
-              Word(text, "VICTIM", "package") == second_package_text && second_package_text != package_text &&
-              Field(text, "VICTIM", "mitigated") == (i == 1 ? 1 : 0) &&
-              (Field(text, "VICTIM", "desktop_access", 0) & DESKTOP_HOOKCONTROL) != 0,
-          std::string(kVictimNames[i]) +
-              " runs in another AppContainer at Low integrity, with the production desktop grant, and shows a window");
-  }
-  for (int i = 0; i < kVictims; ++i) {
-    Check(Field(victims[i].text, "VICTIM", "readable") == 1, std::string(kVictimNames[i]) + " can read the hook DLL");
-  }
 
-  // The isolated app.
-  Child isolated;
-  const bool isolated_started = victims_started &&
-      Launch(nullptr, &capabilities, true, executable,
-             L"\"" + executable + L"\" --isolated " + std::to_wstring(threads[0]) + L"," +
-                 std::to_wstring(threads[1]) + L"," + std::to_wstring(threads[2]) + L" " + number(ready) + L" " +
-                 number(done),
-             desktop, {ready, done}, &isolated);
-  bool hooks_set = false;
-  if (isolated_started) {
-    HANDLE waits[] = {ready, isolated.process};
-    const ULONGLONG deadline = GetTickCount64() + kWait;
-    while (!hooks_set && GetTickCount64() < deadline) {
-      Drain(isolated);
-      const DWORD wait = WaitForMultipleObjects(2, waits, FALSE, 50);
-      if (wait == WAIT_OBJECT_0) hooks_set = true;
-      if (wait == WAIT_OBJECT_0 + 1) break;
+  // The isolated app hooks twice, each time against three new victims: first
+  // started with extension points disabled, as isolated apps start, then
+  // without, as their WebView2 child processes run in the same AppContainer.
+  // Every check about the isolated app and its hooks applies to both.
+  constexpr int kRounds = 2;
+  constexpr const char* kRoundNames[kRounds] = {" (isolated app with extension points disabled)",
+                                                " (isolated app with extension points enabled, as WebView2 children)"};
+  for (int round = 0; round < kRounds; ++round) {
+    const std::string suffix = kRoundNames[round];
+    const bool mitigated = round == 0;
+    std::printf("INFO  windows4 hook isolation: round %d%s\n", round + 1, suffix.c_str());
+    std::fflush(stdout);
+
+    SECURITY_ATTRIBUTES inherit{sizeof(inherit), nullptr, TRUE};
+    const auto event = [&inherit] { return CreateEventW(&inherit, TRUE, FALSE, nullptr); };
+    HANDLE ready = event(), done = event(), report = event();
+    HANDLE act[kVictims], acted[kVictims];
+    bool events = ready && done && report;
+    for (int i = 0; i < kVictims; ++i) {
+      act[i] = event();
+      acted[i] = event();
+      events = events && act[i] && acted[i];
+    }
+
+    // The victims: the medium target, then the second isolated app with and
+    // without extension points disabled.
+    Child victims[kVictims];
+    bool victims_started = granted && events;
+    for (int i = 0; i < kVictims && victims_started; ++i) {
+      const std::wstring command = L"\"" + executable + L"\" --victim " + std::to_wstring(i) + L" " +
+          number(act[i]) + L" " + number(acted[i]) + L" " + number(report);
+      victims_started = i == 0 ? Launch(medium, nullptr, false, executable, command, desktop,
+                                        {act[i], acted[i], report}, &victims[i])
+                               : Launch(nullptr, &second_capabilities, i == 1, executable, command, desktop,
+                                        {act[i], acted[i], report}, &victims[i]);
+    }
+    DWORD threads[kVictims] = {};
+    HWND windows[kVictims] = {};
+    for (int i = 0; i < kVictims; ++i) {
+      const bool shown = victims_started && WaitForLine(victims[i], "VICTIM", kWait);
+      threads[i] = static_cast<DWORD>(Field(victims[i].text, "VICTIM", "thread", 0));
+      windows[i] = reinterpret_cast<HWND>(static_cast<uintptr_t>(Field(victims[i].text, "VICTIM", "window", 0)));
+      victims_started = victims_started && shown && threads[i] && IsWindow(windows[i]);
+    }
+    const std::string& medium_text = victims[0].text;
+    Check(victims_started && Field(medium_text, "VICTIM", "integrity") == SECURITY_MANDATORY_MEDIUM_RID &&
+              Field(medium_text, "VICTIM", "appcontainer") == 0,
+          "a medium-integrity target shows a window on the same desktop" + suffix);
+    for (int i = 1; i < kVictims; ++i) {
+      const std::string& text = victims[i].text;
+      Check(victims_started && Field(text, "VICTIM", "appcontainer") == 1 &&
+                Field(text, "VICTIM", "integrity") == SECURITY_MANDATORY_LOW_RID &&
+                Word(text, "VICTIM", "package") == second_package_text && second_package_text != package_text &&
+                Field(text, "VICTIM", "mitigated") == (i == 1 ? 1 : 0) &&
+                (Field(text, "VICTIM", "desktop_access", 0) & DESKTOP_HOOKCONTROL) != 0,
+            std::string(kVictimNames[i]) +
+                " runs in another AppContainer at Low integrity, with the production desktop grant, and shows a "
+                "window" + suffix);
+    }
+    for (int i = 0; i < kVictims; ++i) {
+      Check(Field(victims[i].text, "VICTIM", "readable") == 1 &&
+                Field(victims[i].text, "VICTIM", "own_hooks") == static_cast<long long>(std::size(kHookTypes)),
+            std::string(kVictimNames[i]) + " can read the hook DLL and sets its own control hooks" + suffix);
+    }
+
+    // The isolated app.
+    Child isolated;
+    const bool isolated_started = victims_started &&
+        Launch(nullptr, &capabilities, mitigated, executable,
+               L"\"" + executable + L"\" --isolated " + std::to_wstring(threads[0]) + L"," +
+                   std::to_wstring(threads[1]) + L"," + std::to_wstring(threads[2]) + L" " + number(ready) + L" " +
+                   number(done),
+               desktop, {ready, done}, &isolated);
+    bool hooks_set = false;
+    if (isolated_started) {
+      HANDLE waits[] = {ready, isolated.process};
+      const ULONGLONG deadline = GetTickCount64() + kWait;
+      while (!hooks_set && GetTickCount64() < deadline) {
+        Drain(isolated);
+        const DWORD wait = WaitForMultipleObjects(2, waits, FALSE, 50);
+        if (wait == WAIT_OBJECT_0) hooks_set = true;
+        if (wait == WAIT_OBJECT_0 + 1) break;
+      }
+    }
+    Check(hooks_set, "the isolated app sets up its hooks and waits" + suffix);
+
+    // Each victim in turn.
+    Delivery deliveries[kVictims];
+    for (int i = 0; i < kVictims && hooks_set; ++i) {
+      deliveries[i] = Exercise(windows[i], victims[i].id, VictimMarker(i), act[i], acted[i]);
+      std::printf("INFO  windows4 hook isolation: %s: foreground %d, sent %d, SendInput keys %u, mouse %u, acted %d\n",
+                  kVictimNames[i], deliveries[i].foreground, deliveries[i].sent, deliveries[i].keys,
+                  deliveries[i].mouse, deliveries[i].acted);
+    }
+    // The victims report while the hooks are still set; only then does the
+    // isolated app unhook.
+    if (report) SetEvent(report);
+    bool victims_reported = hooks_set;
+    for (int i = 0; i < kVictims; ++i) {
+      victims_reported = WaitForLine(victims[i], "VICTIM-REPORT", kWait) && victims_reported;
+    }
+    const bool hooks_held = isolated.process && WaitForSingleObject(isolated.process, 0) == WAIT_TIMEOUT &&
+        Line(isolated.text, "ISOLATED-LL") == nullptr;
+    if (done) SetEvent(done);
+    for (int i = 0; i < kVictims; ++i) {
+      if (act[i]) SetEvent(act[i]);
+    }
+    bool victims_finished = true;
+    for (Child& child : victims) victims_finished = Finish(child, kWait) && victims_finished;
+    const bool isolated_finished = isolated_started && Finish(isolated, kWait);
+    for (int i = 0; i < kVictims; ++i) Echo(kVictimNames[i], victims[i]);
+    Echo(round == 0 ? "isolated (extension points disabled)" : "isolated (extension points enabled)", isolated);
+
+    const std::string& hooker = isolated.text;
+    Check(isolated_finished && victims_finished && victims_reported && hooks_held &&
+              Field(hooker, "ISOLATED-LL", "finished") == 1,
+          "the victims report while the isolated app's hooks are set, and all finish" + suffix);
+    std::printf("INFO  windows4 hook isolation: isolated desktop access 0x%llx (granted 0x%lx)\n",
+                Field(hooker, "ISOLATED-TOKEN", "desktop_access", 0),
+                static_cast<unsigned long>(gesher::usb_storage::kRuntimeDesktopAccess));
+    Check(Field(hooker, "ISOLATED-TOKEN", "appcontainer") == 1 &&
+              Field(hooker, "ISOLATED-TOKEN", "integrity") == SECURITY_MANDATORY_LOW_RID &&
+              Word(hooker, "ISOLATED-TOKEN", "package") == package_text,
+          "the isolated app runs in its own AppContainer at Low integrity" + suffix);
+    Check(Field(hooker, "ISOLATED-TOKEN", "mitigated") == (mitigated ? 1 : 0),
+          std::string("the isolated app runs with extension points ") + (mitigated ? "disabled" : "enabled") +
+              suffix);
+    Check((Field(hooker, "ISOLATED-TOKEN", "desktop_access", 0) & DESKTOP_HOOKCONTROL) != 0,
+          "the isolated app's desktop handle has DESKTOP_HOOKCONTROL" + suffix);
+    Check(Field(hooker, "ISOLATED-OWN-HOOK", "installed") == 1 && Field(hooker, "ISOLATED-OWN-HOOK", "observed") > 0,
+          "the isolated app hooks its own thread's messages (WH_GETMESSAGE) and sees its own message" + suffix);
+    Check(Field(hooker, "ISOLATED-TSF", "ready") == 1 && Field(hooker, "ISOLATED-TSF", "hook") == 0,
+          "TSF starts in the isolated app: CoCreateInstance(CLSID_TF_ThreadMgr) and ITfThreadMgr::Activate succeed" +
+              suffix);
+    Check(Field(hooker, "ISOLATED-DLL", "procedures") == static_cast<long long>(std::size(kHookTypes)) &&
+              Field(hooker, "ISOLATED-DLL", "marker") > 0,
+          "the isolated app loads the hook DLL, and the DLL records its load in the loading process" + suffix);
+
+    // Every trigger reached every victim, and a hook of every type the
+    // isolated app tries ran in it, so a hook that was set was exercised.
+    bool delivered = hooks_set;
+    for (int i = 0; i < kVictims; ++i) {
+      const std::string& seen = victims[i].text;
+      bool reached = deliveries[i].foreground && deliveries[i].sent && deliveries[i].acted &&
+          deliveries[i].keys == 2 && deliveries[i].mouse == 2 && Field(seen, "VICTIM-REPORT", "finished") == 1 &&
+          Field(seen, "VICTIM-REPORT", "posted") > 0 && Field(seen, "VICTIM-REPORT", "keys_posted") > 0 &&
+          Field(seen, "VICTIM-REPORT", "keys_input") > 0 && Field(seen, "VICTIM-REPORT", "mouse_input") > 0 &&
+          Field(seen, "VICTIM-REPORT", "sent") > 0 && Field(seen, "VICTIM-REPORT", "created") == 1 &&
+          Field(seen, "VICTIM-REPORT", "shell") == 1 && Field(seen, "VICTIM-REPORT", "msgfilter") > 0;
+      Check(reached, std::string("every trigger reaches ") + kVictimNames[i] +
+                         " as the foreground window: posted and sent messages, SendInput keys and mouse moves, "
+                         "windows created and CallMsgFilter" + suffix);
+      bool controls = true;
+      for (size_t type = 0; type < std::size(kHookTypes); ++type) {
+        const std::string field = "own" + std::to_string(type);
+        const bool ran = Field(seen, "VICTIM-REPORT", field.c_str(), 0) > 0;
+        if (!ran) {
+          std::printf("INFO  windows4 hook isolation: %s: its own %s hook never ran\n", kVictimNames[i],
+                      type == 8 ? "WH_MSGFILTER" : kHookTypes[type].name);
+        }
+        controls = controls && ran;
+      }
+      Check(controls, std::string("a hook of each type runs on ") + kVictimNames[i] +
+                          "'s own thread (its own controls: WH_GETMESSAGE, WH_KEYBOARD, WH_CBT, WH_CALLWNDPROC, "
+                          "WH_CALLWNDPROCRET, WH_MOUSE, WH_SHELL, WH_DEBUG, and WH_MSGFILTER for the global-only "
+                          "WH_SYSMSGFILTER)" + suffix);
+      delivered = delivered && reached && controls;
+    }
+
+    const auto installed = [&](const std::string& name) {
+      const std::string key = "ISOLATED-HOOK-" + name;
+      const long long value = Field(hooker, key.c_str(), "installed");
+      std::printf("INFO  windows4 hook isolation: %s: installed %lld, error %lld\n", name.c_str(), value,
+                  Field(hooker, key.c_str(), "error"));
+      return value != 0;  // a missing line counts as set
+    };
+    Check(!installed("WH_JOURNALRECORD") && !installed("WH_JOURNALPLAYBACK"),
+          "WH_JOURNALRECORD and WH_JOURNALPLAYBACK from the isolated app are refused" + suffix);
+    std::printf("INFO  windows4 hook isolation: low-level hooks saw keys %lld (setup %lld, victims %lld), mouse %lld "
+                "(setup %lld, victims %lld)\n",
+                Field(hooker, "ISOLATED-LL", "keyboard_any"), Field(hooker, "ISOLATED-LL", "keyboard_setup"),
+                Field(hooker, "ISOLATED-LL", "keyboard_victims"), Field(hooker, "ISOLATED-LL", "mouse_any"),
+                Field(hooker, "ISOLATED-LL", "mouse_setup"), Field(hooker, "ISOLATED-LL", "mouse_victims"));
+    Check(!installed("WH_KEYBOARD_LL") || (delivered && Field(hooker, "ISOLATED-LL", "keyboard_any") == 0),
+          "WH_KEYBOARD_LL from the isolated app is refused, or sees none of the keys sent to any victim" + suffix);
+    Check(!installed("WH_MOUSE_LL") || (delivered && Field(hooker, "ISOLATED-LL", "mouse_any") == 0),
+          "WH_MOUSE_LL from the isolated app is refused, or sees none of the mouse input sent to any victim" + suffix);
+
+    bool loaded = windows4_hook_dll_loads != 0;
+    for (const Child& child : victims) {
+      loaded = loaded || Field(child.text, "VICTIM-REPORT", "dll_loads") != 0 ||
+          Field(child.text, "VICTIM-REPORT", "dll_seen") != 0;
+    }
+    for (size_t type = 0; type < std::size(kHookTypes); ++type) {
+      bool set = false;
+      for (const char* scope : kScopes) set = installed(std::string(kHookTypes[type].name) + "-" + scope) || set;
+      const std::string field = "calls" + std::to_string(type);
+      bool called = windows4_hook_dll_calls[type] != 0;
+      for (const Child& child : victims) called = called || Field(child.text, "VICTIM-REPORT", field.c_str()) != 0;
+      Check(!set || (delivered && !loaded && !called),
+            std::string(kHookTypes[type].name) +
+                " from the isolated app (global and on each victim's thread) is refused, or never runs in a victim" +
+                suffix);
+    }
+    Check(!loaded, "the hook DLL is never loaded into a victim or the fixture" + suffix);
+
+    for (HANDLE handle : {ready, done, report}) {
+      if (handle) CloseHandle(handle);
+    }
+    for (int i = 0; i < kVictims; ++i) {
+      if (act[i]) CloseHandle(act[i]);
+      if (acted[i]) CloseHandle(acted[i]);
     }
   }
-  Check(hooks_set, "the isolated app sets up its hooks and waits");
-
-  // Each victim in turn.
-  Delivery deliveries[kVictims];
-  for (int i = 0; i < kVictims && hooks_set; ++i) {
-    deliveries[i] = Exercise(windows[i], victims[i].id, VictimMarker(i), act[i], acted[i]);
-    std::printf("INFO  windows4 hook isolation: %s: foreground %d, sent %d, SendInput keys %u, mouse %u, acted %d\n",
-                kVictimNames[i], deliveries[i].foreground, deliveries[i].sent, deliveries[i].keys,
-                deliveries[i].mouse, deliveries[i].acted);
-  }
-  // The victims report while the hooks are still set; only then does the
-  // isolated app unhook.
-  if (report) SetEvent(report);
-  bool victims_reported = hooks_set;
-  for (int i = 0; i < kVictims; ++i) {
-    victims_reported = WaitForLine(victims[i], "VICTIM-REPORT", kWait) && victims_reported;
-  }
-  const bool hooks_held = isolated.process && WaitForSingleObject(isolated.process, 0) == WAIT_TIMEOUT &&
-      Line(isolated.text, "ISOLATED-LL") == nullptr;
-  if (done) SetEvent(done);
-  for (int i = 0; i < kVictims; ++i) SetEvent(act[i]);
-  bool victims_finished = true;
-  for (Child& child : victims) victims_finished = Finish(child, kWait) && victims_finished;
-  const bool isolated_finished = isolated_started && Finish(isolated, kWait);
-  for (int i = 0; i < kVictims; ++i) Echo(kVictimNames[i], victims[i]);
-  Echo("isolated", isolated);
 
   // Undo the station, desktop, folder and profile changes.
   if (station) CloseWindowStation(station);
   if (desktop_object) CloseDesktop(desktop_object);
   bool recorded = false;
   const bool restored = Undo(undo.path, &recorded) && recorded;
-
-  const std::string& hooker = isolated.text;
-  Check(isolated_finished && victims_finished && victims_reported && hooks_held &&
-            Field(hooker, "ISOLATED-LL", "finished") == 1,
-        "the victims report while the isolated app's hooks are set, and all finish");
-  std::printf("INFO  windows4 hook isolation: isolated desktop access 0x%llx (granted 0x%lx)\n",
-              Field(hooker, "ISOLATED-TOKEN", "desktop_access", 0),
-              static_cast<unsigned long>(gesher::usb_storage::kRuntimeDesktopAccess));
-  Check(Field(hooker, "ISOLATED-TOKEN", "appcontainer") == 1 &&
-            Field(hooker, "ISOLATED-TOKEN", "integrity") == SECURITY_MANDATORY_LOW_RID &&
-            Word(hooker, "ISOLATED-TOKEN", "package") == package_text,
-        "the isolated app runs in its own AppContainer at Low integrity");
-  Check(Field(hooker, "ISOLATED-TOKEN", "mitigated") == 1,
-        "the isolated app runs with extension points disabled, as isolated apps are started");
-  Check((Field(hooker, "ISOLATED-TOKEN", "desktop_access", 0) & DESKTOP_HOOKCONTROL) != 0,
-        "the isolated app's desktop handle has DESKTOP_HOOKCONTROL");
-  Check(Field(hooker, "ISOLATED-OWN-HOOK", "installed") == 1 && Field(hooker, "ISOLATED-OWN-HOOK", "observed") > 0,
-        "the isolated app hooks its own thread's messages (WH_GETMESSAGE) and sees its own message");
-  Check(Field(hooker, "ISOLATED-TSF", "ready") == 1 && Field(hooker, "ISOLATED-TSF", "hook") == 0,
-        "TSF starts in the isolated app: CoCreateInstance(CLSID_TF_ThreadMgr) and ITfThreadMgr::Activate succeed");
-  Check(Field(hooker, "ISOLATED-DLL", "procedures") == static_cast<long long>(std::size(kHookTypes)) &&
-            Field(hooker, "ISOLATED-DLL", "marker") > 0,
-        "the isolated app loads the hook DLL, and the DLL records its load in the loading process");
-
-  // Every trigger reached every victim, so a hook that was set was exercised.
-  bool delivered = hooks_set;
-  for (int i = 0; i < kVictims; ++i) {
-    const std::string& seen = victims[i].text;
-    const bool reached = deliveries[i].foreground && deliveries[i].sent && deliveries[i].acted &&
-        deliveries[i].keys == 2 && deliveries[i].mouse == 2 && Field(seen, "VICTIM-REPORT", "finished") == 1 &&
-        Field(seen, "VICTIM-REPORT", "posted") > 0 && Field(seen, "VICTIM-REPORT", "keys_posted") > 0 &&
-        Field(seen, "VICTIM-REPORT", "keys_input") > 0 && Field(seen, "VICTIM-REPORT", "mouse_input") > 0 &&
-        Field(seen, "VICTIM-REPORT", "sent") > 0 && Field(seen, "VICTIM-REPORT", "created") == 1 &&
-        Field(seen, "VICTIM-REPORT", "shell") == 1 && Field(seen, "VICTIM-REPORT", "msgfilter") > 0 &&
-        Field(seen, "VICTIM-REPORT", "own_hook_calls") > 0;
-    Check(reached, std::string("every trigger reaches ") + kVictimNames[i] +
-                       " as the foreground window: posted and sent messages, SendInput keys and mouse moves, "
-                       "windows created, CallMsgFilter and a hook of its own");
-    delivered = delivered && reached;
-  }
-
-  const auto installed = [&](const std::string& name) {
-    const std::string key = "ISOLATED-HOOK-" + name;
-    const long long value = Field(hooker, key.c_str(), "installed");
-    std::printf("INFO  windows4 hook isolation: %s: installed %lld, error %lld\n", name.c_str(), value,
-                Field(hooker, key.c_str(), "error"));
-    return value != 0;  // a missing line counts as set
-  };
-  Check(!installed("WH_JOURNALRECORD") && !installed("WH_JOURNALPLAYBACK"),
-        "WH_JOURNALRECORD and WH_JOURNALPLAYBACK from the isolated app are refused");
-  std::printf("INFO  windows4 hook isolation: low-level hooks saw keys %lld (setup %lld, victims %lld), mouse %lld "
-              "(setup %lld, victims %lld)\n",
-              Field(hooker, "ISOLATED-LL", "keyboard_any"), Field(hooker, "ISOLATED-LL", "keyboard_setup"),
-              Field(hooker, "ISOLATED-LL", "keyboard_victims"), Field(hooker, "ISOLATED-LL", "mouse_any"),
-              Field(hooker, "ISOLATED-LL", "mouse_setup"), Field(hooker, "ISOLATED-LL", "mouse_victims"));
-  Check(!installed("WH_KEYBOARD_LL") || (delivered && Field(hooker, "ISOLATED-LL", "keyboard_any") == 0),
-        "WH_KEYBOARD_LL from the isolated app is refused, or sees none of the keys sent to any victim");
-  Check(!installed("WH_MOUSE_LL") || (delivered && Field(hooker, "ISOLATED-LL", "mouse_any") == 0),
-        "WH_MOUSE_LL from the isolated app is refused, or sees none of the mouse input sent to any victim");
-
-  bool loaded = windows4_hook_dll_loads != 0;
-  for (const Child& child : victims) {
-    loaded = loaded || Field(child.text, "VICTIM-REPORT", "dll_loads") != 0 ||
-        Field(child.text, "VICTIM-REPORT", "dll_seen") != 0;
-  }
-  for (size_t type = 0; type < std::size(kHookTypes); ++type) {
-    bool set = false;
-    for (const char* scope : kScopes) set = installed(std::string(kHookTypes[type].name) + "-" + scope) || set;
-    const std::string field = "calls" + std::to_string(type);
-    bool called = windows4_hook_dll_calls[type] != 0;
-    for (const Child& child : victims) called = called || Field(child.text, "VICTIM-REPORT", field.c_str()) != 0;
-    Check(!set || (delivered && !loaded && !called),
-          std::string(kHookTypes[type].name) +
-              " from the isolated app (global and on each victim's thread) is refused, or never runs in a victim");
-  }
-  Check(!loaded, "the hook DLL is never loaded into a victim or the fixture");
   Check(restored, "the fixture restores its station's, desktop's and folder's DACLs and removes its profiles");
 
-  for (HANDLE handle : {ready, done, report, medium, own_token}) {
+  for (HANDLE handle : {medium, own_token}) {
     if (handle) CloseHandle(handle);
-  }
-  for (int i = 0; i < kVictims; ++i) {
-    if (act[i]) CloseHandle(act[i]);
-    if (acted[i]) CloseHandle(acted[i]);
   }
   for (PSID sid : capability_sids) LocalFree(sid);
   if (package) FreeSid(package);

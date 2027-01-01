@@ -44,7 +44,9 @@ jobs:
       matrix:
         os: [windows-2022, windows-2025]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    # Every probe's timeout, the hook isolation probe's 6 minutes and its
+    # restore included, adds up to about 15 minutes, plus the setup steps.
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4

@@ -26,8 +26,10 @@ function Read-Probe([string] $Name, [int] $Timeout = 45000, [string] $Arguments 
   return $result
 }
 $failures = 0
-# The hook isolation probe starts five processes and exercises three windows.
-$timeouts = @{ 'windows4_hook_isolation_probe' = 150000 }
+# The hook isolation probe runs its isolated app twice (with and without
+# extension points disabled), each time against three new victims; its own
+# waits add up to about 6 minutes if every process hangs.
+$timeouts = @{ 'windows4_hook_isolation_probe' = 360000 }
 try {
   foreach ($probe in @('windows4_text_store_probe', 'windows4_ime_tsf_probe', 'windows4_text_services_desktop_probe',
                        'windows4_input_pane_probe', 'windows4_initial_size_probe', 'windows4_hook_isolation_probe')) {
