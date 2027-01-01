@@ -817,14 +817,21 @@ there too (`gesher-ime: TSF attach failed 0x80004005 at <step>`). Unisolated,
 the same app works. Chromium has no switch that creates the bridge without TSF;
 whether a WebView2 feature controls the unchecked call is not known.
 
-The isolated app's desktop handle lacks `DESKTOP_HOOKCONTROL`
-(`PrepareRuntimeDesktop`), and a thread-local window hook needs it. Whether
-TSF fails for that reason is not established yet. To find out, when an
-isolated app creates its first WebView2 environment, a thread of its own
-checks whether it can set a window hook and start TSF as Chromium does
-(`compat/input/text_services_check.h`) and logs the result. Nothing waits for
-that thread, so the WebView's thread is never held up by the check, and the
-line can come after the environment's own:
+Both reporters' logs on 0.4.6 showed why: `window hook denied (error 5), TSF
+failed at CoCreateInstance(CLSID_TF_ThreadMgr) (0x80004005)` and
+`gesher-ime: TSF attach failed 0x80004005`. TSF sets window hooks on its own
+threads, and a window hook needs `DESKTOP_HOOKCONTROL` on the thread's desktop,
+which the isolated app's desktop handle lacked. `PrepareRuntimeDesktop` now
+grants it to the private identity and the runtime capability on the user's
+desktop, with the other rights isolated apps already had (the masks are in
+`compat/usb_storage/runtime_desktop_access.h`).
+
+When an isolated app creates its first WebView2 environment, a thread of its
+own still checks whether it can set a window hook and start TSF as Chromium
+does (`compat/input/text_services_check.h`) and logs the result. Nothing waits
+for that thread, so the WebView's thread is never held up by the check, and
+the line can come after the environment's own. Without the right it reads, for
+example:
 
 ```text
 gesher-webview: text services in this app's container: window hook denied (error 5), TSF failed at ITfThreadMgr::Activate (0x80004005); WebView2 may close on a mouse click (issue #915)
@@ -832,9 +839,56 @@ gesher-webview: text services in this app's container: window hook denied (error
 
 `probes/windows4/text_services_desktop_probe.cc` (the `windows4-probes`
 workflow) repeats the check on a thread that joins its own desktop with only
-the isolated app's access, then with `DESKTOP_HOOKCONTROL` added. Granting that
-right to isolated apps would be a security change (window hooks on the user's
-desktop) and is not made.
+the access isolated apps had before, then with `DESKTOP_HOOKCONTROL` added.
+
+#### What `DESKTOP_HOOKCONTROL` allows, and what qualifies it
+
+The right is not limited to the holder's own threads. With it, an isolated app
+may also ask Windows for low-level keyboard and mouse hooks (`WH_KEYBOARD_LL`,
+`WH_MOUSE_LL`), which see input on the whole desktop, and for hooks on every
+thread of the desktop (`WH_GETMESSAGE`, `WH_KEYBOARD`, `WH_CBT` and the like
+with no thread) or on another process's thread, which Windows serves by
+loading the app's hook DLL into those processes. Without further barriers,
+that would let an isolated app read keystrokes and messages meant for other
+programs. What is expected to stop that is Windows': an isolated app runs in an
+AppContainer at Low integrity, and User Interface Privilege Isolation (UIPI)
+does not let a lower-integrity process hook a higher-integrity one. The guest processes of
+other isolated apps, also at Low integrity, are started with extension points
+disabled (`AuthorityLaunch`), so Windows does not load another app's hook DLL
+into them.
+
+`probes/windows4/hook_isolation_probe.cc` (the `windows4-probes` workflow,
+`windows4_hook_isolation_probe`) qualifies the right on Windows Server 2022
+and 2025. It grants the runtime capability exactly the production station and
+desktop masks on the runner's interactive desktop and starts an AppContainer
+process with every capability an isolated app can have. It asserts:
+
+- the grant decides: with the same grant minus `DESKTOP_HOOKCONTROL`, the
+  isolated process cannot hook even its own thread;
+- with the production grant it hooks its own thread's messages
+  (`WH_GETMESSAGE`) and starts TSF (`CoCreateInstance(CLSID_TF_ThreadMgr)`,
+  `ITfThreadMgr::Activate`, as Chromium does);
+- every hook beyond its own threads is refused or observes nothing:
+  `WH_KEYBOARD_LL`, `WH_MOUSE_LL`, and `WH_GETMESSAGE`, `WH_KEYBOARD` and
+  `WH_CBT` both global and on the thread of a medium-integrity target
+  process. While those hooks are set, the fixture posts messages to the
+  target's window, has it create a window, and sends it keystrokes and mouse
+  moves with `SendInput`. The low-level hooks must see none of that input,
+  and the hook DLL must never be loaded into the target.
+
+Each of those triggers is checked to have reached the target, so a hook that
+was set and saw nothing was exercised; a runner without an interactive input
+desktop fails the probe rather than passing it. The fixture is permissive
+where it differs from production: its AppContainer runs as the runner's own
+account (the target's account, so no account boundary helps), and the target
+can read the hook DLL. The probe restores the desktop's and station's DACLs.
+
+What it does not cover: processes at Low integrity that do not disable
+extension points, such as another isolated app's WebView2 child processes,
+which a global hook could reach if their token can read the hook DLL; what the
+low-level hooks see of input meant for other Low integrity windows (the probe's
+target is at medium integrity); and input typed into the isolated app's own
+windows, which that app receives anyway.
 
 ## Tests
 

@@ -75,6 +75,22 @@ target_compile_options(windows4_text_services_desktop_probe PRIVATE -Wall -Wextr
 target_link_libraries(windows4_text_services_desktop_probe PRIVATE user32 ole32 uuid)
 set_target_properties(windows4_text_services_desktop_probe PROPERTIES EXCLUDE_FROM_ALL ON)
 
+# Issue #915: an isolated app with the production desktop rights cannot hook
+# other processes' input (docs/webview.md).
+add_library(windows4_hook_isolation SHARED ${CMAKE_SOURCE_DIR}/probes/windows4/hook_isolation_dll.cc)
+set_property(TARGET windows4_hook_isolation PROPERTY LINK_LIBRARIES "")
+target_compile_options(windows4_hook_isolation PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(windows4_hook_isolation PRIVATE user32)
+set_target_properties(windows4_hook_isolation PROPERTIES PREFIX "" OUTPUT_NAME windows4_hook_isolation EXCLUDE_FROM_ALL ON)
+add_executable(windows4_hook_isolation_probe ${CMAKE_SOURCE_DIR}/probes/windows4/hook_isolation_probe.cc)
+set_property(TARGET windows4_hook_isolation_probe PROPERTY LINK_LIBRARIES "")
+target_include_directories(windows4_hook_isolation_probe PRIVATE
+  ${CMAKE_SOURCE_DIR}/compat/input ${CMAKE_SOURCE_DIR}/compat/usb_storage)
+target_compile_options(windows4_hook_isolation_probe PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(windows4_hook_isolation_probe PRIVATE user32 advapi32 ole32 uuid ntdll)
+set_target_properties(windows4_hook_isolation_probe PROPERTIES EXCLUDE_FROM_ALL ON)
+add_dependencies(windows4_hook_isolation_probe windows4_hook_isolation)
+
 # Standalone production frame geometry/drawing checks, without a VM or renderer.
 add_executable(window_frame_test EXCLUDE_FROM_ALL
   ${CMAKE_SOURCE_DIR}/tests/native/window_frame_test.cc)

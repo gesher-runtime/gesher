@@ -30,6 +30,11 @@ task_window_sources=("$task_window/gesher_popup.cc" "$task_window/input_pane.cc"
 "$task_compiler" "${task_flags[@]}" -I"$task_input" \
   probes/windows4/text_services_desktop_probe.cc \
   -o "$task_output/windows4_text_services_desktop_probe.exe" -lole32 -luuid
+"$task_compiler" "${task_flags[@]}" -shared \
+  probes/windows4/hook_isolation_dll.cc -o "$task_output/windows4_hook_isolation.dll"
+"$task_compiler" "${task_flags[@]}" -I"$task_input" -Icompat/usb_storage \
+  probes/windows4/hook_isolation_probe.cc \
+  -o "$task_output/windows4_hook_isolation_probe.exe" -lole32 -luuid -lntdll
 "$task_compiler" "${task_flags[@]}" "${task_window_includes[@]}" \
   probes/windows4/input_pane_probe.cc "$task_window/gesher_window.cc" "${task_window_sources[@]}" \
   -o "$task_output/windows4_input_pane_probe.exe" -lole32 -luuid -lgdi32

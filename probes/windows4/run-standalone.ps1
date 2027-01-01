@@ -26,7 +26,7 @@ function Read-Probe([string] $Name) {
 }
 $failures = 0
 foreach ($probe in @('windows4_text_store_probe', 'windows4_ime_tsf_probe', 'windows4_text_services_desktop_probe',
-                     'windows4_input_pane_probe', 'windows4_initial_size_probe')) {
+                     'windows4_input_pane_probe', 'windows4_initial_size_probe', 'windows4_hook_isolation_probe')) {
   $result = Read-Probe $probe
   if ($result.TimedOut -or -not $result.Drained -or $result.ExitCode -ne 0 -or $result.Text -match '(?m)^FAIL' -or
       $result.Text -notmatch '(?m)^0 windows4 .* check\(s\) failed\s*$') {
