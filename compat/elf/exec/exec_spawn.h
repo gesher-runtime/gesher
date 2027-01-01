@@ -80,7 +80,8 @@ struct Launch {
 // Finds `argv[0]` as execvp would (PATH: the calling process's, as the JDK
 // does), with relative paths against `dir`, and fills `launch`. Returns 0, or
 // a Linux errno: ENOENT (not found), EACCES (a directory, or not readable),
-// ENOEXEC (not a format Gesher runs), E2BIG (command line too long).
+// ENOEXEC (not a format Gesher runs), E2BIG (command line too long). In the
+// protected runtime an su name is ENOENT unless FindAllInPath would report it.
 int PrepareLaunch(const std::vector<std::string>& argv, const std::string& dir, Launch* launch);
 
 // The same with `path` as PATH's value (the shell's own PATH variable).
@@ -97,6 +98,9 @@ std::wstring FindInPath(const std::string& name, const std::string& path);
 // Supported explicit paths are resolved directly. In an authenticated protected
 // process, reserved su/filesystem aliases use their actual protected route;
 // an unavailable sealed helper never falls back to a different PATH executable.
+// su is reported only to an app process holding the live media grant
+// (usb_block::Attached, read at each call); otherwise, and in system_server,
+// an su name matches nothing, as on an unrooted device.
 std::vector<std::string> FindAllInPath(const std::string& name, const std::string& path);
 
 // Whether `name` is one of the names exec runs in gesher-exec's own shell
