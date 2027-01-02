@@ -867,7 +867,8 @@ So when the check fails, the same thread also logs what TSF's setup found
 
 ```text
 gesher-webview: text services details: TF_CreateThreadMgr 0x80004005 (last error 5, status 0xc0000022), multithreaded CoCreateInstance 0x80004005; session 1, WinSta0\Default, AppContainer, integrity 0x1000, logon groups service+logon-id, 2 keyboard layouts
-gesher-webview: text services objects: session objects: 412 entries, 9 of text services: Mutant CTF.(name)<another SID>1 error 5, Section CTF.(name)<another SID>1 granted 0x4, ALPC Port msctf.(name), ...; container objects: 3 entries, 0 of text services
+gesher-webview: text services objects: session objects: 412 entries, 9 of text services; 1 named for this account or package: Mutant CTF.(name)1<this account> granted 0x1f0001; others: Mutant CTF.* 4 (error 5 x4), Section CTF.* 3 (1 opened, error 5 x2), ALPC Port MSCTF.* 1 (1 not opened)
+gesher-webview: text services container: container objects: 3 entries, 0 of text services
 gesher-webview: text services settings: HKCU\Software\Microsoft\CTF error 2, ..., HKLM Disable Thread Input Manager absent
 ```
 
@@ -879,20 +880,30 @@ its service's logon, so it carries `SERVICE` and not `INTERACTIVE`. IMM32's
 TSF start-up (as ReactOS's reimplementation of it reads) checks for an
 interactive logon; whether Windows' msctf checks it before making a thread
 manager is not known, so it is a second suspect, independent of the objects.
-The runners' baseline shows which groups a token that starts TSF has there. The objects line lists the TSF entries of the session's
-`BaseNamedObjects` and of the app's AppContainer directory, each with what
-this token is granted on it (`MAXIMUM_ALLOWED`) or the error; every SID in a
-name is written as `<this account>`, `<this package>` or `<another SID>`. The
+The runners' baseline shows which groups a token that starts TSF has there.
+The objects line lists the TSF entries of the session's `BaseNamedObjects`,
+and the container line, on its own so a long session listing never cuts it,
+those of the app's AppContainer directory. Entries named for this account or
+package come first, one by one, each with what this token is granted on it
+(`MAXIMUM_ALLOWED`) or the error; the others are counted by type and prefix
+(`CTF.` or `MSCTF.`, any case) with how their opens ended (ports are not
+opened). Every SID in a name is written as `<this account>`, `<this
+package>` (only when it is exactly that SID) or `<another SID>`. The
 settings line says whether this account's CTF, keyboard layout and language
 keys exist and open (with key and value counts only) and reads the
 `Disable Thread Input Manager` switches. No value data, layout or language is
-logged.
+logged. The report changes no setting or object, but it loads `msctf.dll` if
+the process had not (and leaves it loaded), and it can take up to 2 seconds:
+it waits that long for the multithreaded creation, and a thread still stuck
+in it is left running for the rest of the process.
 
 The same report runs in two CI places. `windows4_text_services_environment_test`
 (the `windows4-probes` workflow) checks that no SID is written and records the
-working baseline for the runner's own account outside a container; the hook
+working baseline for the runner's own account outside a container (there it
+requires `TF_CreateThreadMgr` to succeed; the multithreaded creation is only
+printed, as no runner has shown yet what it gives); the hook
 isolation probe prints it for its AppContainer of the runner's account
-(`ISOLATED-TSF-ENV`, `-OBJECTS`, `-SETTINGS`). And the actual protected
+(`ISOLATED-TSF-ENV`, `-OBJECTS`, `-CONTAINER`, `-SETTINGS`). And the actual protected
 runtime launch test (`tests/native/usb_protected_launch_test.cc`, `ci.yml`)
 runs the check in its guest, the actual private identity's lowbox on the
 runner's desktop after `PrepareRuntimeDesktop`, and prints

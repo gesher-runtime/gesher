@@ -741,7 +741,8 @@ std::wstring DesktopProxyArguments() {
 // what TSF's setup found in the process's environment (the thread manager
 // made without COM, the session's and the container's TSF objects and this
 // account's CTF settings: text_services_environment.h), so the log tells
-// which of them the isolated identity lacks. The thread has its own COM apartment, so the
+// which of them the isolated identity lacks. That report can take up to 2
+// seconds, on this thread only. The thread has its own COM apartment, so the
 // WebView thread's state is not touched, and nothing waits for it: the
 // WebView thread never blocks on the check. Unisolated apps skip it.
 void LogContainerTextServices() {
@@ -775,6 +776,7 @@ void LogContainerTextServices() {
       input::ExamineTextServicesEnvironment(environment);
       fprintf(stderr, "gesher-webview: text services details: %s\n", environment->summary);
       fprintf(stderr, "gesher-webview: text services objects: %s\n", environment->objects);
+      fprintf(stderr, "gesher-webview: text services container: %s\n", environment->container);
       fprintf(stderr, "gesher-webview: text services settings: %s\n", environment->registry);
       fflush(stderr);
       delete environment;

@@ -453,8 +453,8 @@ int Isolated(const std::vector<DWORD>& threads, HANDLE ready, HANDLE done) {
     // baseline, for an AppContainer of the runner's own account.
     auto* environment = new gesher::input::TextServicesEnvironment();
     gesher::input::ExamineTextServicesEnvironment(environment);
-    std::printf("ISOLATED-TSF-ENV %s\nISOLATED-TSF-OBJECTS %s\nISOLATED-TSF-SETTINGS %s\n", environment->summary,
-                environment->objects, environment->registry);
+    std::printf("ISOLATED-TSF-ENV %s\nISOLATED-TSF-OBJECTS %s\nISOLATED-TSF-CONTAINER %s\nISOLATED-TSF-SETTINGS %s\n",
+                environment->summary, environment->objects, environment->container, environment->registry);
     delete environment;
   }
   std::fflush(stdout);

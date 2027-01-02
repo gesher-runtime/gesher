@@ -236,7 +236,7 @@ struct GuestLoaderTrace {
 constexpr wchar_t kTextServicesReport[] = L"text-services.txt";
 struct TextServicesEvidence {
   DWORD read_status = ERROR_NOT_READY;
-  char text[4096]{};
+  char text[6144]{};
 };
 struct Evidence {
   DWORD magic = 0x47504c54;
@@ -3938,7 +3938,7 @@ DWORD WINAPI GuestTextServicesThread(void* parameter) {
       const auto environment = std::make_unique<gesher::input::TextServicesEnvironment>();
       gesher::input::ExamineTextServicesEnvironment(environment.get());
       report += std::string("details: ") + environment->summary + "\nobjects: " + environment->objects +
-          "\nsettings: " + environment->registry + "\n";
+          "\ncontainer: " + environment->container + "\nsettings: " + environment->registry + "\n";
     }
     CoUninitialize();
   }
@@ -3948,12 +3948,16 @@ DWORD WINAPI GuestTextServicesThread(void* parameter) {
   return WriteFile(file.get(), report.data(), static_cast<DWORD>(report.size()), &written, nullptr) &&
       written == report.size() ? ERROR_SUCCESS : ERROR_WRITE_FAULT;
 }
+// Runs after guest.bin is written and closed. The path is never freed, so a
+// thread still running can always read it. If the report has not ended after
+// 4 seconds the guest ends here, with the success it had already reached, so
+// the diagnostic can neither change its exit code nor keep it from exiting.
 void GuestTextServices(const std::wstring& path) {
-  // The thread reads `path` only until it returns or the process exits.
-  static std::wstring shared;
-  shared = path;
-  const Handle thread(CreateThread(nullptr, 0, GuestTextServicesThread, &shared, 0, nullptr));
-  if (thread) WaitForSingleObject(thread.get(), 4000);
+  const auto* shared = new std::wstring(path);
+  const Handle thread(CreateThread(nullptr, 0, GuestTextServicesThread, const_cast<std::wstring*>(shared), 0, nullptr));
+  if (thread && WaitForSingleObject(thread.get(), 4000) != WAIT_OBJECT_0) {
+    TerminateProcess(GetCurrentProcess(), ERROR_SUCCESS);
+  }
 }
 DWORD Guest(const wchar_t* profile) {
   // The real application retains its selected interactive session and cannot
@@ -3976,14 +3980,16 @@ DWORD Guest(const wchar_t* profile) {
   const DWORD count = GetEnvironmentVariableW(L"TEMP", value, static_cast<DWORD>(std::size(value)));
   if (!count || count >= std::size(value)) return ERROR_INVALID_DATA;
   const std::wstring path = std::wstring(value) + L"\\guest.bin";
-  const Handle file(CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
-  if (file.get() == INVALID_HANDLE_VALUE) return GetLastError();
-  DWORD written = 0;
-  if (!WriteFile(file.get(), "GSH", 3, &written, nullptr)) {
-    const DWORD error = GetLastError();
-    return error ? error : ERROR_WRITE_FAULT;
+  {
+    const Handle file(CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
+    if (file.get() == INVALID_HANDLE_VALUE) return GetLastError();
+    DWORD written = 0;
+    if (!WriteFile(file.get(), "GSH", 3, &written, nullptr)) {
+      const DWORD error = GetLastError();
+      return error ? error : ERROR_WRITE_FAULT;
+    }
+    if (written != 3) return ERROR_WRITE_FAULT;
   }
-  if (written != 3) return ERROR_WRITE_FAULT;
   GuestTextServices(std::wstring(value) + L"\\" + kTextServicesReport);
   return ERROR_SUCCESS;
 }

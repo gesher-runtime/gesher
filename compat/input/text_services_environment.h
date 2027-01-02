@@ -12,7 +12,9 @@
 // and language list). An isolated app runs as the private runtime account, not
 // as the desktop user, in an AppContainer (docs/webview.md).
 //
-// ExamineTextServicesEnvironment records, with no change to anything:
+// ExamineTextServicesEnvironment records, changing no setting or object of
+// the session (it does load msctf.dll into the process if it is not loaded,
+// and leaves it loaded):
 // - the token's logon groups: the private runtime account's token comes from
 //   a service's logon, so it carries SERVICE and not INTERACTIVE (IMM32's TSF
 //   start-up checks for an interactive logon, as ReactOS's reimplementation
@@ -20,17 +22,22 @@
 // - the thread manager made without COM (TF_CreateThreadMgr) and in a
 //   multithreaded apartment, with the Win32 error and NTSTATUS the direct
 //   call leaves;
-// - the TSF entries of the session's BaseNamedObjects and of the app's
-//   AppContainer directory, each opened with MAXIMUM_ALLOWED (what this token
-//   is granted, or the error);
+// - the TSF entries of the session's BaseNamedObjects and, in its own field,
+//   of the app's AppContainer directory: those named for this account or
+//   package one by one, each opened with MAXIMUM_ALLOWED (what this token is
+//   granted, or the error), then the others counted by type and prefix with
+//   how their opens ended;
 // - whether the CTF, keyboard layout and language keys of this account exist
 //   and open, how many keys and values they hold, and the "Disable Thread
 //   Input Manager" switches.
 // Only technical facts are written: object types, names with every SID in them
 // replaced by "<this account>", "<this package>" or "<another SID>", error
 // codes, access masks and counts. No value data, layout or language is read
-// out. It takes a few milliseconds and is meant to run once, after a failed
-// check, on a thread in a single-threaded COM apartment (the check's own).
+// out. It usually takes milliseconds, but waits up to 2 seconds for the
+// multithreaded creation; a thread stuck in it is left running (with its
+// COM apartment) for the rest of the process. It is meant to run once, after
+// a failed check, on a thread in a single-threaded COM apartment (the check's
+// own), whose messages it keeps dispatching while it waits.
 // Header-only, like text_services_check.h.
 #pragma once
 #include <windows.h>
@@ -81,13 +88,14 @@ inline void TextServicesAppend(char* out, size_t size, size_t* used, const char*
 
 // Writes name[0, length) as printable ASCII into out (at most size - 1
 // characters and a terminator). Each SID in it ("S-1-" and the digits and
-// dashes after it) becomes "<this account>" or "<this package>" when it starts
-// with that SID (msctf may append a session number to a SID), otherwise
-// "<another SID>"; what follows the matched SID is kept. Other characters
-// outside letters, digits and ._-{}#@ become '?'. own_user and own_package
-// may be null.
+// dashes after it) becomes "<this account>" or "<this package>" when it is
+// exactly that SID, otherwise "<another SID>": a SID that only starts with
+// ours (…-1001 in …-10011) is another one. Other characters outside letters,
+// digits and ._-{}#@ become '?', and so does a space unless keep_spaces (type
+// names such as "ALPC Port"). own_user and own_package may be null.
 inline void DescribeTextServicesObjectName(const wchar_t* name, size_t length, const wchar_t* own_user,
-                                           const wchar_t* own_package, char* out, size_t size) {
+                                           const wchar_t* own_package, char* out, size_t size,
+                                           bool keep_spaces = false) {
   if (size == 0) return;
   out[0] = '\0';
   size_t used = 0;
@@ -103,23 +111,21 @@ inline void DescribeTextServicesObjectName(const wchar_t* name, size_t length, c
       for (size_t k = 0; k < 2; ++k) {
         if (owners[k] == nullptr) continue;
         const size_t owner_length = wcslen(owners[k]);
-        if (owner_length > best && owner_length <= end - i &&
-            TextServicesStartsWith(name + i, end - i, owners[k])) {
-          // A longer SID that merely starts with ours is not ours: the next
-          // character must be a session digit at most, never a dash.
-          const size_t after = i + owner_length;
-          if (after < end && name[after] == L'-') continue;
+        // Ours only when the SID ends with it: a longer one that merely starts
+        // with ours (another RID, or more sub-authorities) is not.
+        if (owner_length > best && owner_length == end - i && TextServicesStartsWith(name + i, end - i, owners[k])) {
           best = owner_length;
           label = labels[k];
         }
       }
       TextServicesAppend(out, size, &used, label);
-      i = best != 0 ? i + best : end;
+      i = end;
       continue;
     }
     const wchar_t c = name[i];
     const bool plain = (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') || (c >= L'0' && c <= L'9') ||
-                       c == L'.' || c == L'_' || c == L'-' || c == L'{' || c == L'}' || c == L'#' || c == L'@';
+                       c == L'.' || c == L'_' || c == L'-' || c == L'{' || c == L'}' || c == L'#' || c == L'@' ||
+                       (keep_spaces && c == L' ');
     const char text[2] = {plain ? static_cast<char>(c) : '?', '\0'};
     TextServicesAppend(out, size, &used, text);
     ++i;
@@ -138,8 +144,11 @@ struct TextServicesEnvironment {
   // The thread manager without COM and in a multithreaded apartment, the
   // token and desktop. Each field is one log line's text.
   char summary[512] = "";
-  // The TSF entries of the session's and the container's object directories.
+  // The TSF entries of the session's BaseNamedObjects.
   char objects[2048] = "";
+  // The TSF entries of the app's AppContainer directory, in a field of its
+  // own so a long session listing never cuts it.
+  char container[1024] = "";
   // The CTF, keyboard layout and language keys.
   char registry[1024] = "";
 };
@@ -328,47 +337,115 @@ inline unsigned long OpenDirectory(const Native& native, const wchar_t* path, HA
   return ERROR_SUCCESS;
 }
 
-// One TSF entry: its type and name, then what this token is granted on it
-// (MAXIMUM_ALLOWED), or the error; ports and other types are not opened.
-inline void DescribeEntry(const Native& native, HANDLE directory, const DirectoryEntry& entry, const Token& token,
-                          char* out, size_t size) {
+// One TSF entry, described: its type and name, and how opening it with
+// MAXIMUM_ALLOWED ended (ports and other types are not opened).
+struct EntryOutcome {
   char type[24] = "";
-  DescribeTextServicesObjectName(entry.type.Buffer, entry.type.Length / sizeof(wchar_t), nullptr, nullptr, type,
-                                 sizeof(type));
   char name[104] = "";
-  DescribeTextServicesObjectName(entry.name.Buffer, entry.name.Length / sizeof(wchar_t), token.user, token.package,
-                                 name, sizeof(name));
-  Native::OpenObject open = nullptr;
+  // Named for this account or package.
+  bool ours = false;
+  bool opened = false;
+  bool tried = false;
+  unsigned long error = ERROR_SUCCESS;
+  unsigned long granted = 0;
+  bool granted_read = false;
+};
+
+inline bool ContainsText(const char* text, const char* part) { return strstr(text, part) != nullptr; }
+
+inline EntryOutcome DescribeEntry(const Native& native, HANDLE directory, const DirectoryEntry& entry,
+                                  const Token& token) {
+  EntryOutcome outcome;
   const size_t type_length = entry.type.Length / sizeof(wchar_t);
+  DescribeTextServicesObjectName(entry.type.Buffer, type_length, nullptr, nullptr, outcome.type,
+                                 sizeof(outcome.type), true);
+  DescribeTextServicesObjectName(entry.name.Buffer, entry.name.Length / sizeof(wchar_t), token.user, token.package,
+                                 outcome.name, sizeof(outcome.name));
+  outcome.ours = ContainsText(outcome.name, "<this account>") || ContainsText(outcome.name, "<this package>");
+  Native::OpenObject open = nullptr;
   if (TextServicesStartsWith(entry.type.Buffer, type_length, L"Mutant") && type_length == 6) open = native.open_mutant;
   if (TextServicesStartsWith(entry.type.Buffer, type_length, L"Event") && type_length == 5) open = native.open_event;
   if (TextServicesStartsWith(entry.type.Buffer, type_length, L"Section") && type_length == 7) open = native.open_section;
   if (TextServicesStartsWith(entry.type.Buffer, type_length, L"Semaphore") && type_length == 9) open = native.open_semaphore;
-  if (open == nullptr) {
-    snprintf(out, size, "%s %s", type, name);
-    return;
-  }
+  if (open == nullptr) return outcome;
+  outcome.tried = true;
   UNICODE_STRING relative = entry.name;
   OBJECT_ATTRIBUTES attributes;
   InitializeObjectAttributes(&attributes, &relative, 0, directory, nullptr);
   HANDLE object = nullptr;
   const NTSTATUS status = open(&object, MAXIMUM_ALLOWED, &attributes);
   if (status < 0) {
-    snprintf(out, size, "%s %s error %lu", type, name, native.Error(status));
-    return;
+    outcome.error = native.Error(status);
+    return outcome;
   }
+  outcome.opened = true;
   PUBLIC_OBJECT_BASIC_INFORMATION basic{};
   ULONG returned = 0;
   if (native.query_object != nullptr &&
       native.query_object(object, ObjectBasicInformation, &basic, sizeof(basic), &returned) >= 0) {
-    snprintf(out, size, "%s %s granted 0x%lx", type, name, static_cast<unsigned long>(basic.GrantedAccess));
-  } else {
-    snprintf(out, size, "%s %s opened", type, name);
+    outcome.granted = static_cast<unsigned long>(basic.GrantedAccess);
+    outcome.granted_read = true;
   }
   CloseHandle(object);
+  return outcome;
 }
 
-// "<label>: open <error>, <n> entries, <m> of text services: <entry>; ..."
+// "<type> <name> granted 0x.. | error N | opened", or "<type> <name>" when not opened.
+inline void FormatEntry(const EntryOutcome& outcome, char* out, size_t size) {
+  if (!outcome.tried) {
+    snprintf(out, size, "%s %s", outcome.type, outcome.name);
+  } else if (!outcome.opened) {
+    snprintf(out, size, "%s %s error %lu", outcome.type, outcome.name, outcome.error);
+  } else if (outcome.granted_read) {
+    snprintf(out, size, "%s %s granted 0x%lx", outcome.type, outcome.name, outcome.granted);
+  } else {
+    snprintf(out, size, "%s %s opened", outcome.type, outcome.name);
+  }
+}
+
+// The other entries of one type and prefix (CTF. or MSCTF., any case), and how
+// their opens ended.
+struct EntryGroup {
+  char type[24] = "";
+  const char* prefix = "";
+  unsigned long count = 0, opened = 0, untried = 0;
+  struct { unsigned long error, count; } errors[3] = {};
+  unsigned long other_errors = 0;
+};
+
+inline void CountEntry(EntryGroup* groups, size_t capacity, size_t* used, unsigned long* ungrouped,
+                       const EntryOutcome& outcome, const char* prefix) {
+  EntryGroup* group = nullptr;
+  for (size_t i = 0; i < *used; ++i) {
+    if (strcmp(groups[i].type, outcome.type) == 0 && groups[i].prefix == prefix) group = &groups[i];
+  }
+  if (group == nullptr) {
+    if (*used == capacity) {
+      ++*ungrouped;
+      return;
+    }
+    group = &groups[(*used)++];
+    snprintf(group->type, sizeof(group->type), "%s", outcome.type);
+    group->prefix = prefix;
+  }
+  ++group->count;
+  if (!outcome.tried) {
+    ++group->untried;
+  } else if (outcome.opened) {
+    ++group->opened;
+  } else {
+    for (auto& error : group->errors) {
+      if (error.count != 0 && error.error != outcome.error) continue;
+      error.error = outcome.error;
+      ++error.count;
+      return;
+    }
+    ++group->other_errors;
+  }
+}
+
+// "<label>: <n> entries, <m> of text services; this account's: <entry>, ...;
+// others: <type> <prefix>* <count> (<k> opened, error <e> x<j>, <u> not opened), ..."
 inline void DescribeDirectory(const Native& native, const char* label, const wchar_t* path, const Token& token,
                               char* out, size_t size, size_t* used) {
   char text[192];
@@ -383,11 +460,15 @@ inline void DescribeDirectory(const Native& native, const char* label, const wch
   }
   // Entries point into the buffer until the next query.
   alignas(8) BYTE buffer[16384];
+  const BYTE* const buffer_end = buffer + sizeof(buffer);
   ULONG context = 0;
   BOOLEAN restart = TRUE;
-  unsigned long total = 0, matched = 0, query_error = ERROR_SUCCESS;
-  constexpr unsigned long kDescribed = 24;
+  unsigned long total = 0, matched = 0, ours = 0, query_error = ERROR_SUCCESS, ungrouped = 0;
+  constexpr unsigned long kDescribed = 16;
   char entries[kDescribed][160];
+  constexpr size_t kGroups = 12;
+  EntryGroup groups[kGroups];
+  size_t group_count = 0;
   for (int round = 0; round < 4096; ++round) {
     ULONG returned = 0;
     const NTSTATUS status =
@@ -398,13 +479,21 @@ inline void DescribeDirectory(const Native& native, const char* label, const wch
       query_error = native.Error(status);
       break;
     }
-    const auto* entry = reinterpret_cast<const DirectoryEntry*>(buffer);
-    for (; entry->name.Buffer != nullptr && reinterpret_cast<const BYTE*>(entry + 1) <= buffer + sizeof(buffer);
-         ++entry) {
+    // The list ends with an empty entry; never read one past the buffer.
+    for (const auto* entry = reinterpret_cast<const DirectoryEntry*>(buffer);
+         reinterpret_cast<const BYTE*>(entry + 1) <= buffer_end && entry->name.Buffer != nullptr; ++entry) {
       ++total;
-      if (!IsTextServicesObjectName(entry->name.Buffer, entry->name.Length / sizeof(wchar_t))) continue;
-      if (matched < kDescribed) DescribeEntry(native, directory, *entry, token, entries[matched], sizeof(entries[0]));
+      const size_t name_length = entry->name.Length / sizeof(wchar_t);
+      if (!IsTextServicesObjectName(entry->name.Buffer, name_length)) continue;
       ++matched;
+      const EntryOutcome outcome = DescribeEntry(native, directory, *entry, token);
+      if (outcome.ours) {
+        if (ours < kDescribed) FormatEntry(outcome, entries[ours], sizeof(entries[0]));
+        ++ours;
+      } else {
+        CountEntry(groups, kGroups, &group_count, &ungrouped, outcome,
+                   TextServicesStartsWith(entry->name.Buffer, name_length, L"CTF.") ? "CTF." : "MSCTF.");
+      }
     }
     if (status == 0x00000105L) continue;  // STATUS_MORE_ENTRIES
     if (status != 0) break;
@@ -416,10 +505,61 @@ inline void DescribeDirectory(const Native& native, const char* label, const wch
     snprintf(text, sizeof(text), " (listing stopped with error %lu)", query_error);
     TextServicesAppend(out, size, used, text);
   }
-  for (unsigned long i = 0; i < matched && i < kDescribed; ++i) {
+  if (ours != 0) {
+    snprintf(text, sizeof(text), "; %lu named for this account or package", ours);
+    TextServicesAppend(out, size, used, text);
+  }
+  for (unsigned long i = 0; i < ours && i < kDescribed; ++i) {
     TextServicesAppend(out, size, used, i == 0 ? ": " : ", ");
     TextServicesAppend(out, size, used, entries[i]);
   }
+  if (ours > kDescribed) {
+    snprintf(text, sizeof(text), ", %lu more", ours - kDescribed);
+    TextServicesAppend(out, size, used, text);
+  }
+  for (size_t i = 0; i < group_count; ++i) {
+    const EntryGroup& group = groups[i];
+    snprintf(text, sizeof(text), "%s%s %s* %lu (", i == 0 ? "; others: " : ", ", group.type, group.prefix,
+             group.count);
+    TextServicesAppend(out, size, used, text);
+    bool first = true;
+    auto part = [&](const char* piece) {
+      if (!first) TextServicesAppend(out, size, used, ", ");
+      TextServicesAppend(out, size, used, piece);
+      first = false;
+    };
+    if (group.opened != 0) {
+      snprintf(text, sizeof(text), "%lu opened", group.opened);
+      part(text);
+    }
+    for (const auto& error : group.errors) {
+      if (error.count == 0) continue;
+      snprintf(text, sizeof(text), "error %lu x%lu", error.error, error.count);
+      part(text);
+    }
+    if (group.other_errors != 0) {
+      snprintf(text, sizeof(text), "%lu other errors", group.other_errors);
+      part(text);
+    }
+    if (group.untried != 0) {
+      snprintf(text, sizeof(text), "%lu not opened", group.untried);
+      part(text);
+    }
+    TextServicesAppend(out, size, used, ")");
+  }
+  if (ungrouped != 0) {
+    snprintf(text, sizeof(text), "%s%lu of other types", group_count == 0 ? "; others: " : ", ", ungrouped);
+    TextServicesAppend(out, size, used, text);
+  }
+}
+
+// Waits for `handle` up to `milliseconds`. In a single-threaded apartment it
+// keeps dispatching the apartment's messages and calls meanwhile.
+inline bool WaitDispatching(HANDLE handle, DWORD milliseconds) {
+  DWORD index = 0;
+  const HRESULT waited = CoWaitForMultipleHandles(0, milliseconds, 1, &handle, &index);
+  if (waited == CO_E_NOTINITIALIZED) return WaitForSingleObject(handle, milliseconds) == WAIT_OBJECT_0;
+  return waited == S_OK && index == 0;
 }
 
 inline void DescribeKey(HKEY root, const char* root_name, const wchar_t* path, const char* shown, char* out,
@@ -499,14 +639,15 @@ inline void ExamineTextServicesEnvironment(TextServicesEnvironment* out) {
 
   // The same class through COM in a multithreaded apartment (COM then hosts
   // the apartment-threaded object in an STA of its own). Bounded: nothing here
-  // may hold up the caller for long.
+  // may hold up the caller for more than 2 seconds; a thread still creating
+  // then is left running, with its apartment, for the rest of the process.
   auto* multithreaded = new detail::MultithreadedCreation();
   HRESULT in_mta = E_PENDING;
   HANDLE thread = CreateThread(nullptr, 0, detail::CreateInMultithreadedApartment, multithreaded, 0, nullptr);
   if (thread == nullptr) {
     in_mta = HRESULT_FROM_WIN32(GetLastError());
     delete multithreaded;
-  } else if (WaitForSingleObject(thread, 2000) == WAIT_OBJECT_0) {
+  } else if (detail::WaitDispatching(thread, 2000)) {
     in_mta = multithreaded->result;
     delete multithreaded;
     CloseHandle(thread);
@@ -536,11 +677,17 @@ inline void ExamineTextServicesEnvironment(TextServicesEnvironment* out) {
              static_cast<unsigned long>(token.session));
   }
   detail::DescribeDirectory(native, "session objects", path, token, out->objects, sizeof(out->objects), &used);
+  used = 0;
+  out->container[0] = '\0';
   if (token.contained && token.package[0] != L'\0' && token.session != 0) {
     swprintf(path, sizeof(path) / sizeof(path[0]), L"\\Sessions\\%lu\\AppContainerNamedObjects\\%ls",
              static_cast<unsigned long>(token.session), token.package);
-    TextServicesAppend(out->objects, sizeof(out->objects), &used, "; ");
-    detail::DescribeDirectory(native, "container objects", path, token, out->objects, sizeof(out->objects), &used);
+    detail::DescribeDirectory(native, "container objects", path, token, out->container, sizeof(out->container),
+                              &used);
+  } else {
+    TextServicesAppend(out->container, sizeof(out->container), &used,
+                       token.contained ? "container objects: not read (no package SID or session)"
+                                       : "container objects: none (not in an AppContainer)");
   }
 
   used = 0;
