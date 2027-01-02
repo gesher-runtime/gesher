@@ -4,6 +4,7 @@
 // lowbox launcher. Internal service/guest modes exist only in this test image.
 #include <winsock2.h>
 #include "../../compat/usb_storage/protected_identity.h"
+#include "../../compat/usb_storage/retiring_identity.h"
 #include "../../compat/usb_storage/authority_launch.h"
 #include "../../compat/usb_storage/protected_storage_policy.h"
 #include "../../compat/framework/app_container.h"
@@ -3925,7 +3926,10 @@ DWORD Guest(const wchar_t* profile) {
   }
   return written == 3 ? ERROR_SUCCESS : ERROR_WRITE_FAULT;
 }
-DWORD AdminIdentityRetirementProbe() {
+// without_debug: the caller's token then has no SeDebugPrivilege at all, as on
+// a machine whose "Debug programs" policy leaves it out of administrators'
+// tokens. uninstall-service must still retire the identity and join its exit.
+DWORD AdminIdentityRetirementProbe(bool without_debug) {
   DWORD result = ERROR_SUCCESS, cleanup = ERROR_SUCCESS;
   const char* failed_stage = "complete";
   Service manager, service;
@@ -4041,7 +4045,7 @@ DWORD AdminIdentityRetirementProbe() {
     Require(adjusted && adjusted_error == ERROR_SUCCESS && bytes <= sizeof(previous_debug) &&
         previous_debug.PrivilegeCount <= 1, "admin-probe-disable-debug",
         adjusted_error ? adjusted_error : ERROR_INVALID_DATA);
-    const auto measured_privileges = CaptureAuthorityPrivilegeBytes(caller.get());
+    auto measured_privileges = CaptureAuthorityPrivilegeBytes(caller.get());
     const DWORD measured_debug = debug_attributes(measured_privileges);
     Require(measured_debug != MAXDWORD && !(measured_debug & SE_PRIVILEGE_ENABLED),
         "admin-probe-debug-disabled", ERROR_INVALID_DATA);
@@ -4095,6 +4099,24 @@ DWORD AdminIdentityRetirementProbe() {
     const Handle observer_context(raw);
     Require(!observer_bound && observer_context_error == ERROR_NO_TOKEN,
         "admin-probe-observer-preserved-context", ERROR_ACCESS_DENIED);
+    if (without_debug) {
+      // Permanent for this process; the observer's handle is already held.
+      TOKEN_PRIVILEGES removed = disabled;
+      removed.Privileges[0].Attributes = SE_PRIVILEGE_REMOVED;
+      SetLastError(ERROR_SUCCESS);
+      Require(AdjustTokenPrivileges(caller.get(), FALSE, &removed, 0, nullptr, nullptr) &&
+          GetLastError() == ERROR_SUCCESS, "admin-probe-remove-debug");
+      restore_debug = false;
+      measured_privileges = CaptureAuthorityPrivilegeBytes(caller.get());
+      Require(debug_attributes(measured_privileges) == MAXDWORD, "admin-probe-debug-removed", ERROR_INVALID_DATA);
+      // The measured call must take the listing path, not a handle.
+      HANDLE unexpected = nullptr;
+      const DWORD pinned_without_debug = storage::retiring_identity::Pin(state.dwProcessId, &unexpected);
+      if (unexpected) CloseHandle(unexpected);
+      std::printf("Admin identity retirement: debug_removed=1 pin_without_debug_win32=%lu\n", pinned_without_debug);
+      Require(pinned_without_debug == ERROR_NOT_ALL_ASSIGNED, "admin-probe-pin-without-debug",
+          pinned_without_debug ? pinned_without_debug : ERROR_INVALID_DATA);
+    }
     result = storage::UninstallRuntimeIdentityService(image);
     std::printf("Admin identity retirement: production_uninstall_win32=%lu\n", result);
     state = {};
@@ -4647,7 +4669,9 @@ DWORD Controller(bool explicit_scm_control, bool explicit_lowbox_trace) {
 
 int wmain(int argc, wchar_t** argv) {
   if (argc == 2 && std::wstring_view(argv[1]) == L"--admin-identity-retirement-probe")
-    return static_cast<int>(AdminIdentityRetirementProbe());
+    return static_cast<int>(AdminIdentityRetirementProbe(false));
+  if (argc == 2 && std::wstring_view(argv[1]) == L"--admin-identity-retirement-probe-without-debug")
+    return static_cast<int>(AdminIdentityRetirementProbe(true));
   if (argc == 4 && std::wstring_view(argv[1]) == L"--pipe-gate-pair") {
     try { return static_cast<int>(PipeGatePairChild(argv[2], argv[3])); }
     catch (const Failure& failure) { return static_cast<int>(failure.status); }

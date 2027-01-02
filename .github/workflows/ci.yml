@@ -159,7 +159,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [windows-2022, windows-2025]
-        mode: [launch, admin-retirement]
+        mode: [launch, admin-retirement, admin-retirement-without-debug]
         include:
           - mode: launch
             check_name: windows-protected-launch-unobserved
@@ -169,6 +169,11 @@ jobs:
             check_name: windows-admin-identity-retirement
             arguments: --admin-identity-retirement-probe
             artifact: admin-identity-retirement-native
+          # An administrator token without SeDebugPrivilege ("Debug programs").
+          - mode: admin-retirement-without-debug
+            check_name: windows-admin-identity-retirement-without-debug
+            arguments: --admin-identity-retirement-probe-without-debug
+            artifact: admin-identity-retirement-without-debug-native
     runs-on: ${{ matrix.os }}
     timeout-minutes: 5
     steps:
@@ -629,6 +634,13 @@ jobs:
           cl /nologo /std:c++20 /EHsc /D_WIN32_WINNT=0x0A00 /DNOMINMAX tests\native\usb_authority_peer_test.cc compat\usb_storage\authority_peer.cc compat\framework\app_container.cc /Fe:usb_authority_peer_test.exe advapi32.lib ole32.lib
           if errorlevel 1 exit /b 1
           usb_authority_peer_test.exe
+      - name: Retiring identity without an assigned debug privilege
+        if: ${{ !cancelled() }}
+        shell: cmd
+        run: |
+          cl /nologo /std:c++20 /EHsc /W4 /WX /D_WIN32_WINNT=0x0A00 /DNOMINMAX tests\native\retiring_identity_test.cc /Fe:retiring_identity_test.exe advapi32.lib
+          if errorlevel 1 exit /b 1
+          retiring_identity_test.exe
       - name: USB block cross-process capability revocation
         if: ${{ !cancelled() }}
         shell: cmd

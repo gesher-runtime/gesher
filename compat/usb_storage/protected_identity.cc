@@ -4,6 +4,7 @@
 #define _WIN32_WINNT 0x0A00
 #endif
 #include "protected_identity.h"
+#include "retiring_identity.h"
 #include "runtime_desktop_access.h"
 #include "../framework/app_container.h"
 #include <aclapi.h>
@@ -413,42 +414,6 @@ DWORD QueryService(SC_HANDLE service, SERVICE_STATUS_PROCESS* status) {
       sizeof(*status), &size) ? ERROR_SUCCESS : GetLastError();
 }
 
-DWORD RetainRetiringIdentity(DWORD pid, Handle* process) {
-  constexpr DWORD access = PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE;
-  process->reset(OpenProcess(access, FALSE, pid));
-  if (*process) return ERROR_SUCCESS;
-  DWORD status = GetLastError();
-  if (status != ERROR_ACCESS_DENIED) return status;
-  // An elevated installer can control the protected SCM registration without
-  // having an enabled debug privilege for its private account's process. Use
-  // only the caller's assigned privilege, on a disposable token for this pin.
-  HANDLE raw = nullptr;
-  if (OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &raw)) {
-    const Handle existing(raw);
-    return ERROR_ACCESS_DENIED;
-  }
-  status = GetLastError();
-  if (status != ERROR_NO_TOKEN) return status;
-  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &raw)) return GetLastError();
-  const Handle caller(raw);
-  if (!DuplicateTokenEx(caller.get(), TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES | TOKEN_IMPERSONATE,
-      nullptr, SecurityImpersonation, TokenImpersonation, &raw)) return GetLastError();
-  const Handle query(raw);
-  TOKEN_PRIVILEGES privilege{};
-  privilege.PrivilegeCount = 1;
-  privilege.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
-  if (!LookupPrivilegeValueW(nullptr, L"SeDebugPrivilege", &privilege.Privileges[0].Luid)) return GetLastError();
-  SetLastError(ERROR_SUCCESS);
-  if (!AdjustTokenPrivileges(query.get(), FALSE, &privilege, 0, nullptr, nullptr)) return GetLastError();
-  status = GetLastError();
-  if (status != ERROR_SUCCESS) return status;
-  if (!SetThreadToken(nullptr, query.get())) return GetLastError();
-  process->reset(OpenProcess(access, FALSE, pid));
-  status = *process ? ERROR_SUCCESS : GetLastError();
-  if (!RevertToSelf()) std::abort();
-  return status;
-}
-
 DWORD GrantUserObject(HANDLE object, PSID sid, ACCESS_MASK access) {
   SECURITY_INFORMATION information = DACL_SECURITY_INFORMATION;
   DWORD size = 0;
@@ -555,7 +520,8 @@ DWORD UninstallRuntimeIdentityService(const std::wstring& executable) {
   status = QueryService(service.get(), &state);
   if (status != ERROR_SUCCESS) return status;
   const ULONGLONG deadline = GetTickCount64() + 15000;
-  Handle holder;
+  retiring_identity::Retained holder;
+  const std::wstring_view image_name = retiring_identity::BaseName(executable);
   DWORD holder_pid = 0;
   const auto valid_pid_state = [](DWORD value) {
     return value == SERVICE_RUNNING || value == SERVICE_PAUSE_PENDING ||
@@ -567,16 +533,20 @@ DWORD UninstallRuntimeIdentityService(const std::wstring& executable) {
     if (!valid_pid_state(state.dwCurrentState)) return ERROR_BUSY;
     holder_pid = state.dwProcessId;
     if (!holder_pid) return ERROR_INVALID_DATA;
-    status = RetainRetiringIdentity(holder_pid, &holder);
+    // retiring_identity.h: a handle when the process can be opened; without
+    // an assigned SeDebugPrivilege, its exact listing in the process list.
+    status = holder.Retain(holder_pid, image_name);
     if (status != ERROR_SUCCESS) return status;
-    std::wstring image(32768, L'\0');
-    DWORD length = static_cast<DWORD>(image.size());
-    if (!QueryFullProcessImageNameW(holder.get(), 0, image.data(), &length)) return GetLastError();
-    image.resize(length);
-    FILETIME created{}, exited{}, kernel{}, user{};
-    if (!GetProcessTimes(holder.get(), &created, &exited, &kernel, &user)) return GetLastError();
-    if (!Same(image, executable) || (!created.dwLowDateTime && !created.dwHighDateTime)) return ERROR_ACCESS_DENIED;
-    // The handle pins this creation, independently of any later PID reuse.
+    if (holder.process()) {
+      std::wstring image(32768, L'\0');
+      DWORD length = static_cast<DWORD>(image.size());
+      if (!QueryFullProcessImageNameW(holder.process(), 0, image.data(), &length)) return GetLastError();
+      image.resize(length);
+      FILETIME created{}, exited{}, kernel{}, user{};
+      if (!GetProcessTimes(holder.process(), &created, &exited, &kernel, &user)) return GetLastError();
+      if (!Same(image, executable) || (!created.dwLowDateTime && !created.dwHighDateTime)) return ERROR_ACCESS_DENIED;
+      // The handle pins this creation, independently of any later PID reuse.
+    }
     status = QueryService(service.get(), &state);
     if (status != ERROR_SUCCESS) return status;
     if (state.dwCurrentState == SERVICE_START_PENDING ||
@@ -596,13 +566,17 @@ DWORD UninstallRuntimeIdentityService(const std::wstring& executable) {
           (valid_pid_state(state.dwCurrentState) && state.dwProcessId != holder_pid)) return ERROR_PROCESS_ABORTED;
     } while (state.dwCurrentState != SERVICE_STOPPED);
   }
-  if (holder) {
+  if (holder.process()) {
     // SERVICE_STOPPED can precede Main's return and release of its last token
     // references. Wait on the retained object before allowing profile cleanup.
     const ULONGLONG now = GetTickCount64();
     const DWORD remaining = now < deadline ? static_cast<DWORD>(deadline - now) : 0;
-    const DWORD waited = WaitForSingleObject(holder.get(), remaining);
+    const DWORD waited = WaitForSingleObject(holder.process(), remaining);
     if (waited != WAIT_OBJECT_0) return waited == WAIT_FAILED ? GetLastError() : ERROR_TIMEOUT;
+  } else if (holder.listed()) {
+    // The same join without a handle: the listed process must be gone.
+    status = retiring_identity::WaitUnlisted(holder.listing(), image_name, deadline);
+    if (status != ERROR_SUCCESS) return status;
   }
   return DeleteService(service.get()) ? ERROR_SUCCESS : GetLastError();
 }
