@@ -835,6 +835,8 @@ begin
     ExtractTemporaryFiles('{app}\*');
     RuntimeSetup := ExpandConstant('{tmp}\') + '{app}\protected-runtime-setup.exe';
     RuntimeLog := ExpandConstant('{tmp}\protected-runtime-setup.log');
+    // A log left by an earlier try in this Setup would show that try's reason.
+    DeleteFile(RuntimeLog);
     Code := -1;
     RuntimeInstalled := ShellExec('runas', RuntimeSetup,
         '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG="' + RuntimeLog + '"',

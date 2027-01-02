@@ -117,6 +117,13 @@ class OrdinarySetupTest(unittest.TestCase):
         # The generic text remains only for a failure without a reason.
         self.assertIn("retry after completing Windows consent.", prepare)
 
+    def test_no_stale_reason_is_shown(self):
+        prepare = function(SETUP, "PrepareToInstall")
+        # The child's log is removed before it runs: a log from an earlier try
+        # cannot supply this try's reason.
+        self.assertLess(prepare.index("RuntimeLog := ExpandConstant("), prepare.index("DeleteFile(RuntimeLog);"))
+        self.assertLess(prepare.index("DeleteFile(RuntimeLog);"), prepare.index("ShellExec('runas', RuntimeSetup,"))
+
 
 if __name__ == "__main__":
     unittest.main()
