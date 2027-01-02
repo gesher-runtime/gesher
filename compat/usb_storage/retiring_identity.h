@@ -82,9 +82,13 @@ struct SystemAccess {
 
 // Ordinary access first. Then only the caller's assigned SeDebugPrivilege,
 // enabled on a disposable duplicate of the process token around this one
-// open. ERROR_NOT_ALL_ASSIGNED: the caller's token does not hold it.
+// open. *debug_unassigned (when given) is set only when that enable step
+// reported ERROR_NOT_ALL_ASSIGNED: the caller's token does not hold the
+// privilege. The same code from any other step (an open, the thread token)
+// leaves it false.
 template<class Access = SystemAccess>
-DWORD Pin(DWORD pid, HANDLE* process) {
+DWORD Pin(DWORD pid, HANDLE* process, bool* debug_unassigned = nullptr) {
+  if (debug_unassigned) *debug_unassigned = false;
   *process = Access::Open(pid);
   if (*process) return ERROR_SUCCESS;
   DWORD status = GetLastError();
@@ -114,8 +118,10 @@ DWORD Pin(DWORD pid, HANDLE* process) {
   } else {
     SetLastError(ERROR_SUCCESS);
     const BOOL enabled = Access::Enable(query, &privilege);
-    // TRUE with ERROR_NOT_ALL_ASSIGNED is not permission to proceed.
+    // TRUE with ERROR_NOT_ALL_ASSIGNED is not permission to proceed: it is
+    // how AdjustTokenPrivileges reports a privilege the token does not hold.
     status = GetLastError();
+    if (enabled && status == ERROR_NOT_ALL_ASSIGNED && debug_unassigned) *debug_unassigned = true;
     if (!enabled && status == ERROR_SUCCESS) status = ERROR_GEN_FAILURE;
     if (status == ERROR_SUCCESS && !SetThreadToken(nullptr, query)) status = GetLastError();
     if (status == ERROR_SUCCESS) {
@@ -187,10 +193,12 @@ class Retained {
   template<class Access = SystemAccess>
   DWORD Retain(DWORD pid, std::wstring_view image_name) {
     if (process_ || listed_.pid) return ERROR_INVALID_PARAMETER;
-    const DWORD status = Pin<Access>(pid, &process_);
-    if (status != ERROR_NOT_ALL_ASSIGNED) return status;
-    // Only an unassigned debug privilege falls back. Any other failure,
-    // including a privileged open that is still denied, stops retirement.
+    bool debug_unassigned = false;
+    const DWORD status = Pin<Access>(pid, &process_, &debug_unassigned);
+    // Only an unassigned debug privilege, as the enable step reported it,
+    // falls back. Any other failure, including a privileged open that is
+    // still denied or a 1300 from another step, stops retirement.
+    if (!debug_unassigned) return status;
     return Observe<Access>(pid, image_name, &listed_);
   }
  private:

@@ -4111,10 +4111,13 @@ DWORD AdminIdentityRetirementProbe(bool without_debug) {
       Require(debug_attributes(measured_privileges) == MAXDWORD, "admin-probe-debug-removed", ERROR_INVALID_DATA);
       // The measured call must take the listing path, not a handle.
       HANDLE unexpected = nullptr;
-      const DWORD pinned_without_debug = storage::retiring_identity::Pin(state.dwProcessId, &unexpected);
+      bool debug_unassigned = false;
+      const DWORD pinned_without_debug =
+          storage::retiring_identity::Pin(state.dwProcessId, &unexpected, &debug_unassigned);
       if (unexpected) CloseHandle(unexpected);
-      std::printf("Admin identity retirement: debug_removed=1 pin_without_debug_win32=%lu\n", pinned_without_debug);
-      Require(pinned_without_debug == ERROR_NOT_ALL_ASSIGNED, "admin-probe-pin-without-debug",
+      std::printf("Admin identity retirement: debug_removed=1 pin_without_debug_win32=%lu debug_unassigned=%d\n",
+          pinned_without_debug, debug_unassigned ? 1 : 0);
+      Require(pinned_without_debug == ERROR_NOT_ALL_ASSIGNED && debug_unassigned, "admin-probe-pin-without-debug",
           pinned_without_debug ? pinned_without_debug : ERROR_INVALID_DATA);
     }
     result = storage::UninstallRuntimeIdentityService(image);
@@ -4238,7 +4241,9 @@ DWORD AdminIdentityRetirementProbe(bool without_debug) {
   std::printf("Admin identity retirement: result=%lu stage=%s cleanup=%lu\n", result, failed_stage, cleanup);
   if (result == ERROR_SUCCESS) result = cleanup;
   if (result == ERROR_SUCCESS) {
-    std::puts("PASS: elevated non-SYSTEM installer retired the actual live SCM identity with SeDebug disabled and restored its privilege state");
+    std::puts(without_debug
+        ? "PASS: elevated non-SYSTEM installer retired the actual live SCM identity and joined its exit with SeDebug removed from its token (not restored: removal is permanent for the probe process)"
+        : "PASS: elevated non-SYSTEM installer retired the actual live SCM identity with SeDebug disabled and restored its privilege state");
     if (retained_windows_profile)
       std::puts("LIMITATION: Windows retained the owned service profile after verified process exit and service removal; its sharing/lock error and protected ownership artifacts remain.");
   }

@@ -37,6 +37,7 @@ struct Fake {
   static inline DWORD enable_result = ERROR_NOT_ALL_ASSIGNED;  // GetLastError after a TRUE return
   static inline BOOL enable_returns = TRUE;
   static inline bool privileged_open_works = false;
+  static inline DWORD plain_open_error = ERROR_ACCESS_DENIED, privileged_open_error = ERROR_ACCESS_DENIED;
   static inline bool open_impersonated = false;
   static inline std::vector<std::vector<ri::ListedProcess>> listings;  // one per call; the last repeats
   static inline ULONGLONG now = 1000;
@@ -46,6 +47,7 @@ struct Fake {
     enable_result = ERROR_NOT_ALL_ASSIGNED;
     enable_returns = TRUE;
     privileged_open_works = false;
+    plain_open_error = privileged_open_error = ERROR_ACCESS_DENIED;
     open_impersonated = false;
     listings.clear();
     now = 1000;
@@ -55,7 +57,7 @@ struct Fake {
     const bool privileged = ++opens > 1;
     if (privileged) open_impersonated = Impersonating();
     if (privileged && privileged_open_works) return OpenProcess(SYNCHRONIZE, FALSE, GetCurrentProcessId());
-    SetLastError(ERROR_ACCESS_DENIED);
+    SetLastError(privileged ? privileged_open_error : plain_open_error);
     return nullptr;
   }
   static BOOL Enable(HANDLE token, TOKEN_PRIVILEGES* privilege) {
@@ -150,6 +152,44 @@ void OtherFailuresDoNotFallBack() {
         "an impersonating caller adjusted a privilege or fell back");
 }
 
+// ERROR_NOT_ALL_ASSIGNED (1300) from any step but the privilege's enable is
+// an ordinary failure: it is returned, and the process list is never read.
+void OtherNotAllAssignedDoesNotFallBack() {
+  bool unassigned = true;
+  HANDLE process = nullptr;
+  Fake::Reset();
+  Fake::listings = {Running()};
+  Check(ri::Pin<Fake>(kPid, &process, &unassigned) == ERROR_NOT_ALL_ASSIGNED && !process && unassigned,
+        "the enable step's 1300 is not reported as an unassigned privilege");
+
+  Fake::Reset();
+  Fake::plain_open_error = ERROR_NOT_ALL_ASSIGNED;
+  Fake::listings = {Running()};
+  ri::Retained plain;
+  Check(plain.Retain<Fake>(kPid, kImage) == ERROR_NOT_ALL_ASSIGNED && !plain.listed() && Fake::enables == 0 &&
+            Fake::lists == 0, "a 1300 from the ordinary open fell back to the listing");
+  Fake::Reset();
+  Fake::plain_open_error = ERROR_NOT_ALL_ASSIGNED;
+  Check(ri::Pin<Fake>(kPid, &process, &unassigned) == ERROR_NOT_ALL_ASSIGNED && !unassigned,
+        "a 1300 from the ordinary open was taken for an unassigned privilege");
+
+  Fake::Reset();
+  Fake::enable_result = ERROR_SUCCESS;
+  Fake::privileged_open_error = ERROR_NOT_ALL_ASSIGNED;
+  Fake::listings = {Running()};
+  ri::Retained privileged;
+  Check(privileged.Retain<Fake>(kPid, kImage) == ERROR_NOT_ALL_ASSIGNED && !privileged.listed() &&
+            Fake::enables == 1 && Fake::lists == 0, "a 1300 from the privileged open fell back to the listing");
+  Check(!Impersonating(), "a failed privileged open left a token on the thread");
+
+  Fake::Reset();
+  Fake::enable_returns = FALSE;  // a failed call, not the TRUE-with-1300 of an unheld privilege
+  Fake::listings = {Running()};
+  ri::Retained failed;
+  Check(failed.Retain<Fake>(kPid, kImage) == ERROR_NOT_ALL_ASSIGNED && !failed.listed() && Fake::lists == 0,
+        "a failed enable with 1300 fell back to the listing");
+}
+
 void ListingMustBeTheService() {
   ri::ListedIdentity identity;
   Fake::Reset();
@@ -218,6 +258,7 @@ int main() {
     AssignedDebugPinsAHandle();
     UnassignedDebugFollowsTheListing();
     OtherFailuresDoNotFallBack();
+    OtherNotAllAssignedDoesNotFallBack();
     ListingMustBeTheService();
     WaitEndsOnlyWhenTheProcessIsGone();
     NamesAndTheRealList();
