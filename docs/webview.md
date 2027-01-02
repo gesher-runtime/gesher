@@ -841,6 +841,58 @@ gesher-webview: text services in this app's container: window hook denied (error
 workflow) repeats the check on a thread that joins its own desktop with only
 the access isolated apps had before, then with `DESKTOP_HOOKCONTROL` added.
 
+#### When the hook is allowed and TSF still fails
+
+On a Windows client with the grant, an isolated app logged `window hook
+allowed, TSF failed at CoCreateInstance(CLSID_TF_ThreadMgr) (0x80004005)`, and
+WebView2 still closed on a click. `CLSID_TF_InputProcessorProfiles`, served by
+the same `msctf.dll`, is created just before that call, so COM finds msctf:
+the thread manager's own setup fails. The probe above starts TSF on GitHub's
+runners, but its isolated app runs as the runner's own account, the account
+that the session's `ctfmon` and Explorer run as. A real isolated app runs as
+the private runtime account (a different user, with its own logon session,
+profile and registry hive), in an AppContainer on the desktop user's desktop.
+What TSF's setup shares with the session is therefore the first suspect: the
+`CTF.*` and `MSCTF.*` objects in the session's `BaseNamedObjects`, which
+other processes of the session created for their own account and which the
+private account may neither open nor create (it is granted only query and
+traverse on that directory), and `ctfmon`'s `msctf.server*` port. The private
+account's own CTF settings (`HKCU\Software\Microsoft\CTF`, the keyboard
+layouts and language list of a profile that never signed in interactively),
+which an AppContainer cannot create, come next.
+
+So when the check fails, the same thread also logs what TSF's setup found
+(`compat/input/text_services_environment.h`), without changing anything:
+
+```text
+gesher-webview: text services details: TF_CreateThreadMgr 0x80004005 (last error 5, status 0xc0000022), multithreaded CoCreateInstance 0x80004005; session 1, WinSta0\Default, AppContainer, integrity 0x1000, 2 keyboard layouts
+gesher-webview: text services objects: session objects: 412 entries, 9 of text services: Mutant CTF.(name)<another SID>1 error 5, Section CTF.(name)<another SID>1 granted 0x4, ALPC Port msctf.(name), ...; container objects: 3 entries, 0 of text services
+gesher-webview: text services settings: HKCU\Software\Microsoft\CTF error 2, ..., HKLM Disable Thread Input Manager absent
+```
+
+(An example of the form, not a recorded log.) The details line gives the
+thread manager made without COM (`TF_CreateThreadMgr`), with the Win32 error
+and NTSTATUS msctf left, and the same class made in a multithreaded
+apartment. The objects line lists the TSF entries of the session's
+`BaseNamedObjects` and of the app's AppContainer directory, each with what
+this token is granted on it (`MAXIMUM_ALLOWED`) or the error; every SID in a
+name is written as `<this account>`, `<this package>` or `<another SID>`. The
+settings line says whether this account's CTF, keyboard layout and language
+keys exist and open (with key and value counts only) and reads the
+`Disable Thread Input Manager` switches. No value data, layout or language is
+logged.
+
+The same report runs in two CI places. `windows4_text_services_environment_test`
+(the `windows4-probes` workflow) checks that no SID is written and records the
+working baseline for the runner's own account outside a container; the hook
+isolation probe prints it for its AppContainer of the runner's account
+(`ISOLATED-TSF-ENV`, `-OBJECTS`, `-SETTINGS`). And the actual protected
+runtime launch test (`tests/native/usb_protected_launch_test.cc`, `ci.yml`)
+runs the check in its guest, the actual private identity's lowbox on the
+runner's desktop after `PrepareRuntimeDesktop`, and prints
+`Protected text services (diagnostic): ...`. That line is not a gate: it shows
+whether TSF starts for the private account on Windows Server.
+
 #### What `DESKTOP_HOOKCONTROL` allows, and what qualifies it
 
 The right is not limited to the holder's own threads. With it, an isolated app

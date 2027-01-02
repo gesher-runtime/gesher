@@ -75,6 +75,16 @@ target_compile_options(windows4_text_services_desktop_probe PRIVATE -Wall -Wextr
 target_link_libraries(windows4_text_services_desktop_probe PRIVATE user32 ole32 uuid)
 set_target_properties(windows4_text_services_desktop_probe PROPERTIES EXCLUDE_FROM_ALL ON)
 
+# Issue #915: the report an isolated app logs when TSF fails
+# (compat/input/text_services_environment.h): SIDs hidden, baseline on a desktop.
+add_executable(windows4_text_services_environment_test
+  ${CMAKE_SOURCE_DIR}/probes/windows4/text_services_environment_test.cc)
+set_property(TARGET windows4_text_services_environment_test PROPERTY LINK_LIBRARIES "")
+target_include_directories(windows4_text_services_environment_test PRIVATE ${CMAKE_SOURCE_DIR}/compat/input)
+target_compile_options(windows4_text_services_environment_test PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(windows4_text_services_environment_test PRIVATE user32 advapi32 ole32 uuid)
+set_target_properties(windows4_text_services_environment_test PROPERTIES EXCLUDE_FROM_ALL ON)
+
 # Issue #915: an isolated app with the production desktop rights cannot hook
 # other processes' input (docs/webview.md).
 add_library(windows4_hook_isolation SHARED ${CMAKE_SOURCE_DIR}/probes/windows4/hook_isolation_dll.cc)

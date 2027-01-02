@@ -20,6 +20,7 @@
 #include "../net/desktop_resources_snapshot.h"
 #include "../net/system_resolver.h"
 #include "../input/text_services_check.h"
+#include "../input/text_services_environment.h"
 
 #include <shobjidl.h>
 #include <bcrypt.h>
@@ -736,7 +737,11 @@ std::wstring DesktopProxyArguments() {
 // click in a page. When its first environment is created, an isolated app
 // starts a thread of its own that checks whether it can set a window hook and
 // start TSF as Chromium does (text_services_check.h) and logs the result, so
-// its log tells what is missing. The thread has its own COM apartment, so the
+// its log tells what is missing. When the check fails, the thread also logs
+// what TSF's setup found in the process's environment (the thread manager
+// made without COM, the session's and the container's TSF objects and this
+// account's CTF settings: text_services_environment.h), so the log tells
+// which of them the isolated identity lacks. The thread has its own COM apartment, so the
 // WebView thread's state is not touched, and nothing waits for it: the
 // WebView thread never blocks on the check. Unisolated apps skip it.
 void LogContainerTextServices() {
@@ -758,12 +763,23 @@ void LogContainerTextServices() {
       return 0;
     }
     const input::TextServicesCheck check = input::CheckTextServices();
-    CoUninitialize();
     char described[256];
     input::DescribeTextServicesCheck(check, described, sizeof(described));
     fprintf(stderr, "gesher-webview: text services in this app's container: %s%s\n", described,
             check.step != nullptr ? "; WebView2 may close on a mouse click (issue #915)" : "");
     fflush(stderr);
+    if (check.step != nullptr) {
+      // What TSF's setup found in this process's environment
+      // (text_services_environment.h): the next log says which part is missing.
+      auto* environment = new input::TextServicesEnvironment();
+      input::ExamineTextServicesEnvironment(environment);
+      fprintf(stderr, "gesher-webview: text services details: %s\n", environment->summary);
+      fprintf(stderr, "gesher-webview: text services objects: %s\n", environment->objects);
+      fprintf(stderr, "gesher-webview: text services settings: %s\n", environment->registry);
+      fflush(stderr);
+      delete environment;
+    }
+    CoUninitialize();
     return 0;
   }, nullptr, 0, nullptr);
   if (thread != nullptr) CloseHandle(thread);

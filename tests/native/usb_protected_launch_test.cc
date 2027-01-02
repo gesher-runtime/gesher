@@ -20,6 +20,8 @@
 #include "usb_scm_profile_control.h"
 #include "usb_pipe_gate_pair_evidence.h"
 #include "usb_crosssession_file_evidence.h"
+#include "../../compat/input/text_services_check.h"
+#include "../../compat/input/text_services_environment.h"
 #include <aclapi.h>
 #include <securityappcontainer.h>
 #include <sddl.h>
@@ -228,6 +230,14 @@ struct GuestLoaderTrace {
   DWORD strings = 0, unreadable = 0, bytes = 0;
   char tail[6144]{};
 };
+// Issue #915, diagnostic only: whether TSF starts in the guest (the actual
+// private identity's lowbox on the user's desktop), and the report an isolated
+// app's WebView logs when it does not. Never part of a gate.
+constexpr wchar_t kTextServicesReport[] = L"text-services.txt";
+struct TextServicesEvidence {
+  DWORD read_status = ERROR_NOT_READY;
+  char text[4096]{};
+};
 struct Evidence {
   DWORD magic = 0x47504c54;
   DWORD status = ERROR_SUCCESS;
@@ -263,6 +273,7 @@ struct Evidence {
   lowbox_trace::LowboxIatTraceEvidence lowbox_trace;
   EquivalentTokenEvidence equivalent;
   profile_control::ScmProfileControlEvidence scm_control;
+  TextServicesEvidence text_services;
   char stage[96] = "complete";
   char cleanup_stage[64] = "none";
 };
@@ -272,7 +283,7 @@ struct Evidence {
 static_assert(std::is_trivially_copyable_v<Evidence> &&
               std::is_standard_layout_v<Evidence> &&
               sizeof(Evidence) <= 65536 + sizeof(GuestLoaderTrace) + sizeof(PipeGatePairEvidence) +
-              sizeof(CrossSessionFileEvidence) + 128);
+              sizeof(CrossSessionFileEvidence) + sizeof(TextServicesEvidence) + 128);
 struct Configuration {
   std::wstring name, image, directory;
   DWORD session = 0;
@@ -3734,6 +3745,16 @@ Evidence RunSystem() {
       }
     }
     Check(code, "guest-private-environment-witness");
+    try {
+      const auto report = Read(config.directory + L"\\private-data\\" + kTextServicesReport,
+          static_cast<DWORD>(sizeof(evidence.text_services.text) - 1));
+      std::memcpy(evidence.text_services.text, report.data(), report.size());
+      evidence.text_services.read_status = ERROR_SUCCESS;
+    } catch (const Failure& failure) {
+      evidence.text_services.read_status = failure.status ? failure.status : ERROR_GEN_FAILURE;
+    } catch (...) {
+      evidence.text_services.read_status = ERROR_NOT_ENOUGH_MEMORY;
+    }
     evidence.protected_lowbox_completed = 1;
     FileSealIdentity(*identity, desktop.get());
     evidence.file_seal_identity_completed = 1;
@@ -3895,6 +3916,45 @@ void WINAPI ServiceMain(DWORD, wchar_t**) {
   catch (const Failure& failure) { evidence.status = failure.status; }
   Report(SERVICE_STOPPED, evidence.status ? evidence.status : evidence.cleanup);
 }
+// Issue #915, diagnostic only, after the guest's own witness: TSF as
+// Chromium starts it, in this guest's lowbox as the actual private identity on
+// the user's desktop (PrepareRuntimeDesktop's grant), and, when it fails, the
+// report an isolated app's WebView logs. Written to the guest's TEMP for the
+// worker; bounded, and it never changes the guest's result.
+DWORD WINAPI GuestTextServicesThread(void* parameter) {
+  const auto* path = static_cast<const std::wstring*>(parameter);
+  std::string report;
+  const HRESULT apartment = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+  if (FAILED(apartment)) {
+    char line[96];
+    std::snprintf(line, sizeof(line), "check: COM failed 0x%08lx\n", static_cast<unsigned long>(apartment));
+    report = line;
+  } else {
+    const gesher::input::TextServicesCheck check = gesher::input::CheckTextServices();
+    char described[256];
+    gesher::input::DescribeTextServicesCheck(check, described, sizeof(described));
+    report = std::string("check: ") + described + "\n";
+    if (check.step != nullptr) {
+      const auto environment = std::make_unique<gesher::input::TextServicesEnvironment>();
+      gesher::input::ExamineTextServicesEnvironment(environment.get());
+      report += std::string("details: ") + environment->summary + "\nobjects: " + environment->objects +
+          "\nsettings: " + environment->registry + "\n";
+    }
+    CoUninitialize();
+  }
+  const Handle file(CreateFileW(path->c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
+  if (file.get() == INVALID_HANDLE_VALUE) return GetLastError();
+  DWORD written = 0;
+  return WriteFile(file.get(), report.data(), static_cast<DWORD>(report.size()), &written, nullptr) &&
+      written == report.size() ? ERROR_SUCCESS : ERROR_WRITE_FAULT;
+}
+void GuestTextServices(const std::wstring& path) {
+  // The thread reads `path` only until it returns or the process exits.
+  static std::wstring shared;
+  shared = path;
+  const Handle thread(CreateThread(nullptr, 0, GuestTextServicesThread, &shared, 0, nullptr));
+  if (thread) WaitForSingleObject(thread.get(), 4000);
+}
 DWORD Guest(const wchar_t* profile) {
   // The real application retains its selected interactive session and cannot
   // gain the native broker's station privilege through its private user SID.
@@ -3923,7 +3983,9 @@ DWORD Guest(const wchar_t* profile) {
     const DWORD error = GetLastError();
     return error ? error : ERROR_WRITE_FAULT;
   }
-  return written == 3 ? ERROR_SUCCESS : ERROR_WRITE_FAULT;
+  if (written != 3) return ERROR_WRITE_FAULT;
+  GuestTextServices(std::wstring(value) + L"\\" + kTextServicesReport);
+  return ERROR_SUCCESS;
 }
 DWORD AdminIdentityRetirementProbe() {
   DWORD result = ERROR_SUCCESS, cleanup = ERROR_SUCCESS;
@@ -4356,6 +4418,22 @@ DWORD Controller(bool explicit_scm_control, bool explicit_lowbox_trace) {
         file_rpc.client_exit,file_rpc.client_receipt,static_cast<int>(sizeof(file_rpc.client_stage)),file_rpc.client_stage);
     std::printf("Protected guest contracts: actual-lowbox=%lu WTS-private-file-seals=%lu\n",
         evidence.protected_lowbox_completed, evidence.file_seal_identity_completed);
+    {
+      // Issue #915: diagnostic only, never a gate.
+      auto& text = evidence.text_services.text;
+      text[sizeof(text) - 1] = '\0';
+      if (evidence.text_services.read_status != ERROR_SUCCESS) {
+        std::printf("Protected text services (diagnostic): no report (%lu)\n",
+            static_cast<unsigned long>(evidence.text_services.read_status));
+      }
+      for (const char* line = text; evidence.text_services.read_status == ERROR_SUCCESS && *line;) {
+        const char* end = std::strchr(line, '\n');
+        const size_t length = end ? static_cast<size_t>(end - line) : std::strlen(line);
+        std::printf("Protected text services (diagnostic): %.*s\n", static_cast<int>(length), line);
+        if (!end) break;
+        line = end + 1;
+      }
+    }
     const auto& gates = evidence.pipe_gate_pair;
     std::printf("Protected pipe gate API diagnostic: setup=%lu stage=%.*s attempted=%lu completed=%lu "
         "same-object=%lu relative-wait=%lu exact-held=%lu exact-released=%lu A=%lu B=%lu session=%lu\n",
@@ -4603,6 +4681,7 @@ DWORD Controller(bool explicit_scm_control, bool explicit_lowbox_trace) {
           }
         };
         remove_file(directory + L"\\private-data\\guest.bin", "delete-fixture-guest-file");
+        remove_file(directory + L"\\private-data\\" + kTextServicesReport, "delete-fixture-text-services-report");
         remove_file(directory + L"\\crosssession-admin-only.bin", "delete-fixture-admin-probe");
         if (!RemoveDirectoryW((directory + L"\\private-data").c_str())) {
           const DWORD error = GetLastError();

@@ -92,6 +92,7 @@
 #include <vector>
 #include "runtime_desktop_access.h"
 #include "text_services_check.h"
+#include "text_services_environment.h"
 
 // Written by hook_isolation_dll.cc in whichever of this executable's
 // processes Windows loads it into.
@@ -446,6 +447,16 @@ int Isolated(const std::vector<DWORD>& threads, HANDLE ready, HANDLE done) {
               static_cast<unsigned long>(apartment), text.hook_error, SUCCEEDED(apartment) && text.step == nullptr,
               static_cast<unsigned long>(text.result), text.step ? text.step : "none");
   std::printf("ISOLATED-TSF-TEXT %s\n", described);
+  if (SUCCEEDED(apartment)) {
+    // The same report an isolated app logs when its check fails
+    // (text_services_environment.h): on this runner it is the working
+    // baseline, for an AppContainer of the runner's own account.
+    auto* environment = new gesher::input::TextServicesEnvironment();
+    gesher::input::ExamineTextServicesEnvironment(environment);
+    std::printf("ISOLATED-TSF-ENV %s\nISOLATED-TSF-OBJECTS %s\nISOLATED-TSF-SETTINGS %s\n", environment->summary,
+                environment->objects, environment->registry);
+    delete environment;
+  }
   std::fflush(stdout);
   if (threads.empty()) return 0;
 

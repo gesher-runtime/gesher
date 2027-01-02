@@ -31,11 +31,16 @@ $failures = 0
 # three short controls; its own waits add up to about 6 minutes if every
 # process hangs.
 $timeouts = @{ 'windows4_hook_isolation_probe' = 360000 }
+# The text services report must see TSF start here, as the runner's own user
+# outside a container, so its baseline is a working one.
+$probeArguments = @{ 'windows4_text_services_environment_test' = '--require-tsf' }
 try {
   foreach ($probe in @('windows4_text_store_probe', 'windows4_ime_tsf_probe', 'windows4_text_services_desktop_probe',
-                       'windows4_input_pane_probe', 'windows4_initial_size_probe', 'windows4_hook_isolation_probe')) {
+                       'windows4_text_services_environment_test', 'windows4_input_pane_probe',
+                       'windows4_initial_size_probe', 'windows4_hook_isolation_probe')) {
     $timeout = if ($timeouts.ContainsKey($probe)) { $timeouts[$probe] } else { 45000 }
-    $result = Read-Probe $probe $timeout
+    $probeArgument = if ($probeArguments.ContainsKey($probe)) { $probeArguments[$probe] } else { '' }
+    $result = Read-Probe $probe $timeout $probeArgument
     if ($result.TimedOut -or -not $result.Drained -or $result.ExitCode -ne 0 -or $result.Text -match '(?m)^FAIL' -or
         $result.Text -notmatch '(?m)^0 windows4 .* check\(s\) failed\s*$') {
       Write-Host "FAIL Windows4 standalone: $probe exit $($result.ExitCode), timeout $($result.TimedOut), drained $($result.Drained)"
