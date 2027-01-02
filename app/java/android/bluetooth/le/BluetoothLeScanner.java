@@ -181,7 +181,8 @@ public final class BluetoothLeScanner {
                     }
                 } else if (meta[5] != 0) {
                     Log.w(TAG, "Windows ended the LE scan: " + WindowsBluetooth.hresult((int) meta[5]));
-                    failAll(ScanCallback.SCAN_FAILED_INTERNAL_ERROR);
+                    failAll(ScanCallback.SCAN_FAILED_INTERNAL_ERROR,
+                            (int) meta[5] == RADIO_NOT_AVAILABLE);
                     return;
                 }
                 long now = SystemClock.elapsedRealtime();
@@ -367,8 +368,24 @@ public final class BluetoothLeScanner {
         }
     }
 
+    /**
+     * BluetoothError.RadioNotAvailable as the backend reports Windows' stop of its watcher: the
+     * radio went off (or away) under the scan.
+     */
+    static final int RADIO_NOT_AVAILABLE = 0x80040201;
+
     private static void failAll(int error) {
-        boolean radioOn = BluetoothHost.on();
+        failAll(error, false);
+    }
+
+    /**
+     * Ends every scan: each gets {@code error}, unless the radio is off. {@code radioGone}: Windows
+     * stopped the watcher because the radio went off, which the installed device's apps may not
+     * read from {@link BluetoothHost#on()} yet (it is the system server's look, at most a poll
+     * old), so the scans end silently, as Android's do when the radio turns off.
+     */
+    private static void failAll(int error, boolean radioGone) {
+        boolean radioOn = !radioGone && BluetoothHost.on();
         List<Client> failed;
         synchronized (sLock) {
             if (sThread != Thread.currentThread()) return;

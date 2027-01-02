@@ -481,6 +481,18 @@ public final class BluetoothManagerService extends Binder {
     /** Looks at Windows at most this many times in one poll while the radio switches. */
     static final int LOOK_TRIES = 3;
 
+    /**
+     * Whether the paired devices are known while the radio is on (#1026): BONDS_KNOWN, or not
+     * since a listing failed with no look with the radio on to keep them from, the watch's
+     * first (BONDS_UNKNOWN_FIRST) or the one that saw the radio come on
+     * (BONDS_UNKNOWN_SINCE_ON). The first listing that works then becomes the baseline, as a
+     * first look's does: no BOND_STATE_CHANGED for devices that were paired all along (only
+     * for one that createBond() was pairing), and after a failed first look no ACL_CONNECTED
+     * either. Guarded by mLock.
+     */
+    static final int BONDS_KNOWN = 0, BONDS_UNKNOWN_FIRST = 1, BONDS_UNKNOWN_SINCE_ON = 2;
+    private int mBondsUnknown = BONDS_KNOWN;
+
     private void pollLocked() {
         // The paired devices before anything is published: the state and its devices change
         // together, so that an app that reads ON (STATE, or on ACTION_STATE_CHANGED) also
@@ -512,9 +524,27 @@ public final class BluetoothManagerService extends Binder {
             }
         }
         int before;
+        int unknown;
+        boolean failed = state == BluetoothAdapter.STATE_ON && listed[0] < 0;
         Map<Long, WindowsBluetooth.Device> old;
         synchronized (mLock) {
             before = mState;
+            unknown = mBondsUnknown;
+            // A listing that failed (nothing listed, or a listing Windows could not make whole;
+            // on the installed device also a media host that could not be asked, #1026) says
+            // nothing about the pairings. While the radio stays on, keep those of the last look
+            // rather than broadcast BOND_NONE (and ACL_DISCONNECTED) for each one, then BONDED
+            // again at the next look; with no such look, they are unknown until a listing works.
+            if (!failed) {
+                mBondsUnknown = BONDS_KNOWN;
+            } else if (unknown == BONDS_KNOWN) {
+                if (before == BluetoothAdapter.STATE_ON
+                        || before == BluetoothAdapter.STATE_TURNING_OFF) {
+                    now = new HashMap<>(mDevices);
+                } else {
+                    mBondsUnknown = before == -1 ? BONDS_UNKNOWN_FIRST : BONDS_UNKNOWN_SINCE_ON;
+                }
+            }
             mState = state;
             mPresent = adapter.present;
             old = mDevices;
@@ -542,21 +572,28 @@ public final class BluetoothManagerService extends Binder {
             }
         }
         if (before == -1) return;  // the first look sets the baseline
+        // The first listing that works after the paired devices were unknown is a baseline too.
+        boolean adopted = unknown != BONDS_KNOWN && state == BluetoothAdapter.STATE_ON && !failed;
+        if (adopted) {
+            SystemServer.log("bluetooth: " + now.size() + " paired device(s) ("
+                    + WindowsBluetooth.hresult(listed[0]) + "), after a listing that failed");
+        }
         // Bonds are compared only while the radio stays on: Android keeps them across an
         // off/on cycle (Windows lists no devices while its radio is off).
-        boolean bonds = before == BluetoothAdapter.STATE_ON && state == BluetoothAdapter.STATE_ON;
+        boolean bonds = before == BluetoothAdapter.STATE_ON && state == BluetoothAdapter.STATE_ON
+                && unknown == BONDS_KNOWN;
         for (WindowsBluetooth.Device d : now.values()) {
             WindowsBluetooth.Device was = old.get(d.address);
             if (was == null) {
-                if (bonds) {
-                    boolean pairing;
-                    synchronized (mLock) {
-                        pairing = mPairing.contains(d.address);
-                    }
+                boolean pairing;
+                synchronized (mLock) {
+                    pairing = mPairing.contains(d.address);
+                }
+                if (bonds || (adopted && pairing)) {
                     bond(d, BluetoothDevice.BOND_BONDED,
                             pairing ? BluetoothDevice.BOND_BONDING : BluetoothDevice.BOND_NONE);
                 }
-                if (d.connected) connection(d, true);
+                if (d.connected && unknown != BONDS_UNKNOWN_FIRST) connection(d, true);
             } else if (was.connected != d.connected) {
                 connection(d, d.connected);
             }

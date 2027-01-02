@@ -881,6 +881,11 @@ struct ChangeSignal {
     changed = false;
     return was;
   }
+  // Whether a change waits to be taken (Wait() takes it).
+  bool Pending() {
+    std::lock_guard<std::mutex> lock(mu);
+    return changed;
+  }
 };
 
 ChangeSignal& Changes() {
@@ -1302,6 +1307,57 @@ void OnAdvertisement(ScanState* state, IInspectable* argsObject) {
   Release(advertisement);
   args->Release();
   state->queue.Push(std::move(a));
+}
+
+// An LE scan's watcher in this process (its reports queued for Next()).
+std::shared_ptr<Scan> StartLocalScan(bool active, HRESULT* hr) {
+  IInspectable* instance = nullptr;
+  *hr = winrt::ActivateInstance(kWatcherClass, &instance);
+  if (FAILED(*hr)) return nullptr;
+  IBluetoothLEAdvertisementWatcher* watcher = nullptr;
+  *hr = Query(instance, IID_IBluetoothLEAdvertisementWatcher, &watcher);
+  instance->Release();
+  if (FAILED(*hr)) return nullptr;
+  watcher->put_ScanningMode(active ? 1 : 0);
+  auto state = std::make_shared<ScanState>();
+  std::shared_ptr<ScanState> forReceived = state;
+  IUnknown* received = NewHandler(IID_ReceivedHandler,
+                                  [forReceived](IInspectable*, IInspectable* args) {
+    OnAdvertisement(forReceived.get(), args);
+  });
+  std::shared_ptr<ScanState> forStopped = state;
+  IUnknown* stopped = NewHandler(IID_StoppedHandler,
+                                 [forStopped](IInspectable*, IInspectable* argsObject) {
+    IBluetoothLEAdvertisementWatcherStoppedEventArgs* args = nullptr;
+    int error = 4;  // BluetoothError.OtherError
+    if (SUCCEEDED(Query(argsObject, IID_IBluetoothLEAdvertisementWatcherStoppedEventArgs,
+                        &args))) {
+      args->get_Error(&error);
+      args->Release();
+    }
+    // BluetoothError as an HRESULT (FACILITY_ITF): never S_OK, even for Success.
+    forStopped->error.store(MAKE_HRESULT(SEVERITY_ERROR, FACILITY_ITF, 0x200 + error));
+    forStopped->queue.Close();
+  });
+  EventRegistrationToken receivedToken{}, stoppedToken{};
+  *hr = watcher->add_Received(received, &receivedToken);
+  if (SUCCEEDED(*hr)) *hr = watcher->add_Stopped(stopped, &stoppedToken);
+  received->Release();
+  stopped->Release();
+  if (SUCCEEDED(*hr)) *hr = watcher->Start();
+  if (SUCCEEDED(*hr)) {
+    int status = 0;
+    watcher->get_Status(&status);
+    if (status == 4) *hr = HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_AVAILABLE);  // Aborted
+  }
+  if (FAILED(*hr)) {
+    watcher->Stop();
+    watcher->remove_Received(receivedToken);
+    watcher->remove_Stopped(stoppedToken);
+    watcher->Release();
+    return nullptr;
+  }
+  return std::make_shared<WinScan>(watcher, state, receivedToken, stoppedToken);
 }
 
 // --- the GATT client -------------------------------------------------------------------------
@@ -2525,77 +2581,114 @@ class Windows final : public Backend {
   }
 
   HRESULT Bonded(std::vector<Device>* out) override {
+#ifdef GESHER_BLUETOOTH_RADIO_BROKER_CLIENT
+    // The installed device's system server: its AppContainer's DeviceInformation
+    // listing found no paired device (#1026), so the desktop-user media host
+    // lists them, on the listing's own kept connection. The host watches their
+    // connections (WaitForChange asks it); a host that cannot be asked is the
+    // listing's failure, with no devices.
+    if (radio_broker::Brokered()) {
+      out->clear();
+      radio_broker::BondedList list;
+      HRESULT failure = S_OK;
+      if (!radio_broker::RequestBonded(&list, &failure)) return failure;
+      for (const radio_broker::Paired& p : list.devices) out->push_back(radio_broker::DeviceOf(p));
+      return static_cast<HRESULT>(list.hr);
+    }
+#endif
+    return LocalBonded(out);
+  }
+
+  // Windows' paired devices listed in this process: S_OK with what the two
+  // listings (classic, LE) found, or, when either could not be made (its
+  // statics, its selector or its FindAllAsync failed), the first failure with no
+  // devices: a part of the list read as all of it would unpair the rest (#1026).
+  // A device that is listed but cannot be opened is left out, as before. Their
+  // connections are watched (WaitForChange); a failed listing keeps those of the
+  // last one.
+  static HRESULT LocalBonded(std::vector<Device>* out) {
     out->clear();
     Watched().BeginListing();
     IDeviceInformationStatics* information = nullptr;
     HRESULT hr = Factory(kDeviceInformationClass, IID_IDeviceInformationStatics, &information);
     if (FAILED(hr)) return hr;
+    HRESULT failure = S_OK;
+    const auto listing = [&](HRESULT result) {
+      if (FAILED(result) && SUCCEEDED(failure)) failure = result;
+    };
     // Classic devices paired with Windows.
     IBluetoothDeviceStatics* classic = nullptr;
     IBluetoothDeviceStatics2* classic2 = nullptr;
-    if (SUCCEEDED(Factory(kDeviceClass, IID_IBluetoothDeviceStatics, &classic)) &&
-        SUCCEEDED(Factory(kDeviceClass, IID_IBluetoothDeviceStatics2, &classic2))) {
-      HSTRING selector = nullptr;
-      if (SUCCEEDED(classic2->GetDeviceSelectorFromPairingState(1, &selector))) {
-        ForEachDevice(information, selector, [&](HSTRING id) {
-          IAsyncOperation<IBluetoothDevice*>* op = nullptr;
-          IBluetoothDevice* device = nullptr;
-          if (FAILED(classic->FromIdAsync(id, &op)) || FAILED(Await(op, &device, 10000)) ||
-              device == nullptr) {
-            return;
-          }
-          Device d;
-          d.kind = kClassic;
-          d.bonded = true;
-          FillClassic(device, &d, false);
-          Watched().Keep(d.address, false, device);
-          device->Release();
-          Merge(out, d);
-        });
-        winrt::DeleteString(selector);
-      }
+    hr = Factory(kDeviceClass, IID_IBluetoothDeviceStatics, &classic);
+    if (SUCCEEDED(hr)) hr = Factory(kDeviceClass, IID_IBluetoothDeviceStatics2, &classic2);
+    HSTRING selector = nullptr;
+    if (SUCCEEDED(hr)) hr = classic2->GetDeviceSelectorFromPairingState(1, &selector);
+    listing(hr);
+    if (SUCCEEDED(hr)) {
+      listing(ForEachDevice(information, selector, [&](HSTRING id) {
+        IAsyncOperation<IBluetoothDevice*>* op = nullptr;
+        IBluetoothDevice* device = nullptr;
+        if (FAILED(classic->FromIdAsync(id, &op)) || FAILED(Await(op, &device, 10000)) ||
+            device == nullptr) {
+          return;
+        }
+        Device d;
+        d.kind = kClassic;
+        d.bonded = true;
+        FillClassic(device, &d, false);
+        Watched().Keep(d.address, false, device);
+        device->Release();
+        Merge(out, d);
+      }));
+      winrt::DeleteString(selector);
     }
     Release(classic2);
     Release(classic);
     // LE devices paired with Windows.
     IBluetoothLEDeviceStatics* le = nullptr;
     IBluetoothLEDeviceStatics2* le2 = nullptr;
-    if (SUCCEEDED(Factory(kLEDeviceClass, IID_IBluetoothLEDeviceStatics, &le)) &&
-        SUCCEEDED(Factory(kLEDeviceClass, IID_IBluetoothLEDeviceStatics2, &le2))) {
-      HSTRING selector = nullptr;
-      if (SUCCEEDED(le2->GetDeviceSelectorFromPairingState(1, &selector))) {
-        ForEachDevice(information, selector, [&](HSTRING id) {
-          IAsyncOperation<IBluetoothLEDevice*>* op = nullptr;
-          IBluetoothLEDevice* device = nullptr;
-          if (FAILED(le->FromIdAsync(id, &op)) || FAILED(Await(op, &device, 10000)) ||
-              device == nullptr) {
-            return;
-          }
-          Device d;
-          d.kind = kLowEnergy;
-          d.bonded = true;
-          HSTRING name = nullptr;
-          if (SUCCEEDED(device->get_Name(&name))) d.name = TakeString(name);
-          device->get_BluetoothAddress(&d.address);
-          int status = 0;
-          device->get_ConnectionStatus(&status);
-          d.connected = status == 1;
-          IBluetoothLEDevice2* device2 = nullptr;
-          if (SUCCEEDED(Query(device, IID_IBluetoothLEDevice2, &device2))) {
-            int type = 0;
-            if (SUCCEEDED(device2->get_BluetoothAddressType(&type))) d.addressType = type == 1;
-            device2->Release();
-          }
-          Watched().Keep(d.address, true, device);
-          device->Release();
-          Merge(out, d);
-        });
-        winrt::DeleteString(selector);
-      }
+    hr = Factory(kLEDeviceClass, IID_IBluetoothLEDeviceStatics, &le);
+    if (SUCCEEDED(hr)) hr = Factory(kLEDeviceClass, IID_IBluetoothLEDeviceStatics2, &le2);
+    selector = nullptr;
+    if (SUCCEEDED(hr)) hr = le2->GetDeviceSelectorFromPairingState(1, &selector);
+    listing(hr);
+    if (SUCCEEDED(hr)) {
+      listing(ForEachDevice(information, selector, [&](HSTRING id) {
+        IAsyncOperation<IBluetoothLEDevice*>* op = nullptr;
+        IBluetoothLEDevice* device = nullptr;
+        if (FAILED(le->FromIdAsync(id, &op)) || FAILED(Await(op, &device, 10000)) ||
+            device == nullptr) {
+          return;
+        }
+        Device d;
+        d.kind = kLowEnergy;
+        d.bonded = true;
+        HSTRING name = nullptr;
+        if (SUCCEEDED(device->get_Name(&name))) d.name = TakeString(name);
+        device->get_BluetoothAddress(&d.address);
+        int status = 0;
+        device->get_ConnectionStatus(&status);
+        d.connected = status == 1;
+        IBluetoothLEDevice2* device2 = nullptr;
+        if (SUCCEEDED(Query(device, IID_IBluetoothLEDevice2, &device2))) {
+          int type = 0;
+          if (SUCCEEDED(device2->get_BluetoothAddressType(&type))) d.addressType = type == 1;
+          device2->Release();
+        }
+        Watched().Keep(d.address, true, device);
+        device->Release();
+        Merge(out, d);
+      }));
+      winrt::DeleteString(selector);
     }
     Release(le2);
     Release(le);
     information->Release();
+    // A listing that could not be made whole says nothing about the pairings.
+    if (FAILED(failure)) {
+      out->clear();
+      return failure;
+    }
     Watched().EndListing();
     return S_OK;
   }
@@ -2650,7 +2743,30 @@ class Windows final : public Backend {
     return S_OK;
   }
 
-  bool WaitForChange(int timeoutMs) override { return Changes().Wait(timeoutMs); }
+  bool WaitForChange(int timeoutMs) override {
+#ifdef GESHER_BLUETOOTH_RADIO_BROKER_CLIENT
+    // The installed device's system server: the media host lists the paired
+    // devices and reads the radio, so it is the host that hears Windows announce
+    // their changes (#1026). It is asked to wait (a change here, such as a pairing
+    // made through createBond(), or a listing asked meanwhile ends that wait at
+    // once); a host that cannot be asked leaves this process's own signal and
+    // the rest of the time, so that the watch still looks every timeoutMs.
+    if (radio_broker::Brokered()) {
+      const ULONGLONG until =
+          GetTickCount64() + static_cast<ULONGLONG>(timeoutMs < 0 ? 0 : timeoutMs);
+      if (Changes().Wait(0)) return true;
+      bool changed = false;
+      HRESULT failure = S_OK;
+      if (radio_broker::RequestChangeWait(timeoutMs, [] { return Changes().Pending(); }, &changed,
+                                          &failure)) {
+        return Changes().Wait(0) || changed;
+      }
+      const ULONGLONG now = GetTickCount64();
+      return Changes().Wait(now < until ? static_cast<int>(until - now) : 0);
+    }
+#endif
+    return Changes().Wait(timeoutMs);
+  }
 
   HRESULT Inquiry(int seconds, const std::atomic<bool>* cancel,
                   const std::function<void(const Device&)>& found) override {
@@ -2692,53 +2808,14 @@ class Windows final : public Backend {
   }
 
   std::shared_ptr<Scan> StartScan(bool active, HRESULT* hr) override {
-    IInspectable* instance = nullptr;
-    *hr = winrt::ActivateInstance(kWatcherClass, &instance);
-    if (FAILED(*hr)) return nullptr;
-    IBluetoothLEAdvertisementWatcher* watcher = nullptr;
-    *hr = Query(instance, IID_IBluetoothLEAdvertisementWatcher, &watcher);
-    instance->Release();
-    if (FAILED(*hr)) return nullptr;
-    watcher->put_ScanningMode(active ? 1 : 0);
-    auto state = std::make_shared<ScanState>();
-    std::shared_ptr<ScanState> forReceived = state;
-    IUnknown* received = NewHandler(IID_ReceivedHandler,
-                                    [forReceived](IInspectable*, IInspectable* args) {
-      OnAdvertisement(forReceived.get(), args);
-    });
-    std::shared_ptr<ScanState> forStopped = state;
-    IUnknown* stopped = NewHandler(IID_StoppedHandler,
-                                   [forStopped](IInspectable*, IInspectable* argsObject) {
-      IBluetoothLEAdvertisementWatcherStoppedEventArgs* args = nullptr;
-      int error = 4;  // BluetoothError.OtherError
-      if (SUCCEEDED(Query(argsObject, IID_IBluetoothLEAdvertisementWatcherStoppedEventArgs,
-                          &args))) {
-        args->get_Error(&error);
-        args->Release();
-      }
-      // BluetoothError as an HRESULT (FACILITY_ITF): never S_OK, even for Success.
-      forStopped->error.store(MAKE_HRESULT(SEVERITY_ERROR, FACILITY_ITF, 0x200 + error));
-      forStopped->queue.Close();
-    });
-    EventRegistrationToken receivedToken{}, stoppedToken{};
-    *hr = watcher->add_Received(received, &receivedToken);
-    if (SUCCEEDED(*hr)) *hr = watcher->add_Stopped(stopped, &stoppedToken);
-    received->Release();
-    stopped->Release();
-    if (SUCCEEDED(*hr)) *hr = watcher->Start();
-    if (SUCCEEDED(*hr)) {
-      int status = 0;
-      watcher->get_Status(&status);
-      if (status == 4) *hr = HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_AVAILABLE);  // Aborted
-    }
-    if (FAILED(*hr)) {
-      watcher->Stop();
-      watcher->remove_Received(receivedToken);
-      watcher->remove_Stopped(stoppedToken);
-      watcher->Release();
-      return nullptr;
-    }
-    return std::make_shared<WinScan>(watcher, state, receivedToken, stoppedToken);
+#ifdef GESHER_BLUETOOTH_RADIO_BROKER_CLIENT
+    // The installed device's system server: Windows stops (Aborted) an
+    // advertisement watcher as it starts in its AppContainer, so every scan
+    // failed with ERROR_DEVICE_NOT_AVAILABLE there (#1026). The desktop-user
+    // media host runs it; a host that cannot be asked is the scan's failure.
+    if (radio_broker::Brokered()) return radio_broker::StartLeScan(active, hr);
+#endif
+    return StartLocalScan(active, hr);
   }
 
   std::shared_ptr<Gatt> OpenGatt(uint64_t address, int addressType, HRESULT* hr) override {
@@ -2834,14 +2911,16 @@ class Windows final : public Backend {
   }
 
  private:
+  // Calls `each` with the id of each device `selector` lists: S_OK, or the
+  // listing's failure (then no call).
   template <typename F>
-  static void ForEachDevice(IDeviceInformationStatics* information, HSTRING selector, F each) {
+  static HRESULT ForEachDevice(IDeviceInformationStatics* information, HSTRING selector, F each) {
     IAsyncOperation<IVectorView<IDeviceInformation*>*>* op = nullptr;
     IVectorView<IDeviceInformation*>* list = nullptr;
-    if (FAILED(information->FindAllAsyncAqsFilter(selector, &op)) ||
-        FAILED(Await(op, &list, 15000)) || list == nullptr) {
-      return;
-    }
+    HRESULT hr = information->FindAllAsyncAqsFilter(selector, &op);
+    if (SUCCEEDED(hr)) hr = Await(op, &list, 15000);
+    if (FAILED(hr)) return hr;
+    if (list == nullptr) return E_POINTER;
     UINT32 count = 0;
     list->get_Size(&count);
     for (UINT32 i = 0; i < count; ++i) {
@@ -2855,6 +2934,7 @@ class Windows final : public Backend {
       info->Release();
     }
     list->Release();
+    return S_OK;
   }
 
   // The DeviceInformation.Pairing of the classic (or LE) device at `address`.
@@ -3050,6 +3130,43 @@ radio_broker::Inquiry InquireLocal(int seconds) {
   // A failure lists nothing (the wire holds the host to that).
   if (FAILED(hr)) inquiry.devices.clear();
   return inquiry;
+}
+
+radio_broker::BondedList ListBondedLocal() {
+  radio_broker::BondedList list;
+  std::vector<Device> devices;
+  // The host watches the listed devices' connections, as the backend's own
+  // Bonded() does, for the system server's kWaitChange.
+  list.hr = static_cast<int32_t>(Windows::LocalBonded(&devices));
+  // A failure lists nothing (the wire holds the host to that).
+  if (FAILED(list.hr)) return list;
+  list.hr = 0;
+  for (const Device& d : devices) list.devices.push_back(radio_broker::PairedOf(d));
+  return list;
+}
+
+bool WaitLocalChange(int timeoutMs, const std::function<bool()>& stop) {
+  {
+    // The radio's StateChanged, as ReadLocalRadio's reading registers it, unless
+    // this host already listens to it.
+    AdapterCache& cache = Cache();
+    std::lock_guard<std::mutex> lock(cache.mu);
+    if (cache.radio == nullptr || !cache.radioWatched) RefreshAdapterLocked(cache, true);
+  }
+  const ULONGLONG until = GetTickCount64() + static_cast<ULONGLONG>(timeoutMs < 0 ? 0 : timeoutMs);
+  for (;;) {
+    const ULONGLONG now = GetTickCount64();
+    if (now >= until) return Changes().Wait(0);
+    const int slice = static_cast<int>((std::min)(until - now, ULONGLONG{50}));
+    if (Changes().Wait(slice)) return true;
+    if (stop()) return Changes().Wait(0);
+  }
+}
+
+std::shared_ptr<Scan> ScanLocal(bool active, HRESULT* hr) {
+  std::shared_ptr<Scan> scan = StartLocalScan(active, hr);
+  if (scan) *hr = S_OK;
+  return scan;
 }
 
 std::unique_ptr<radio_broker::rfcomm::HostSockets> ConnectLocalRfcomm(
