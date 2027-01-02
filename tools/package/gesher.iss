@@ -783,9 +783,9 @@ end;
 // policy owner. Both must retire before the machine runtime or files change.
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
-  Launcher, Profile, RuntimeLog, RuntimeSetup: String;
+  Launcher, Profile, RuntimeLog, RuntimeSetup, RuntimeReason: String;
   RuntimeLines: TArrayOfString;
-  Code, I, FirstLine: Integer;
+  Code, I, FirstLine, At: Integer;
   RuntimeInstalled: Boolean;
 begin
   Result := '';
@@ -841,17 +841,31 @@ begin
         '', SW_HIDE, ewWaitUntilTerminated, Code);
     // Preserve the elevated child's actual failure before Setup removes its
     // temporary directory. This log is diagnostic, never admission evidence.
+    // Its own reason, when it stopped while preparing (exit code 7), is shown
+    // as the child's Setup wrote it, with any Windows error in it.
+    RuntimeReason := '';
     if LoadStringsFromFile(RuntimeLog, RuntimeLines) then
     begin
       FirstLine := GetArrayLength(RuntimeLines) - 120;
       if FirstLine < 0 then FirstLine := 0;
       for I := FirstLine to GetArrayLength(RuntimeLines) - 1 do
         Log('Protected runtime Setup: ' + RuntimeLines[I]);
+      for I := 0 to GetArrayLength(RuntimeLines) - 1 do
+      begin
+        At := Pos('PrepareToInstall failed: ', RuntimeLines[I]);
+        if At > 0 then
+          RuntimeReason := Trim(Copy(RuntimeLines[I], At + 25, Length(RuntimeLines[I])));
+      end;
     end;
     if not RuntimeInstalled or (Code <> 0) then
     begin
-      Result := 'The protected Android runtime was not installed (Windows/Setup error ' + IntToStr(Code) + '). ' +
-        'Gesher requires the machine runtime and all-users WebView2; retry after completing Windows consent.';
+      if RuntimeReason <> '' then
+        Result := 'The protected Android runtime was not installed (Windows/Setup error ' + IntToStr(Code) + '): ' +
+          RuntimeReason
+      else
+        Result := 'The protected Android runtime was not installed (Windows/Setup error ' + IntToStr(Code) + '). ' +
+          'Gesher requires the machine runtime and all-users WebView2; retry after completing Windows consent.';
+      Log('Protected runtime Setup failed: ' + Result);
       Exit;
     end;
   end;

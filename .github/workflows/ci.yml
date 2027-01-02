@@ -253,6 +253,8 @@ jobs:
           . tools/ci/prepare_inno_setup.ps1
           python tools/tests/test_shared_runtime_package.py --require-iscc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/tests/test_protected_runtime_setup_contract.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Prepare bounded USER32 diagnostic map from this Windows image
         if: ${{ !cancelled() }}
         # Diagnostic setup cannot replace the required native launch result.

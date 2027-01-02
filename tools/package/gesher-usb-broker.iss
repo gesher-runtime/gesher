@@ -91,6 +91,7 @@ const
   BrokerBinary = '{#BrokerExe}';
   BrokerDigest = '{#BrokerSha256}';
   InvalidAttributes = $FFFFFFFF;
+  InvalidHandle = $FFFFFFFF;
   DirectoryAttribute = $10;
   ReparseAttribute = $400;
   // Owner, DACL, and service identity checks must succeed even on custom ACLs.
@@ -118,6 +119,21 @@ type
     Name: array[0..259] of Char;
     AlternateName: array[0..13] of Char;
   end;
+  TNativeServiceStatus = record
+    ServiceType, CurrentState, ControlsAccepted, Win32ExitCode, ServiceExitCode,
+      CheckPoint, WaitHint: Cardinal;
+  end;
+  TNativeServiceStatusProcess = record
+    ServiceType, CurrentState, ControlsAccepted, Win32ExitCode, ServiceExitCode,
+      CheckPoint, WaitHint, ProcessId, ServiceFlags: Cardinal;
+  end;
+  TNativeProcessEntry = record  // PROCESSENTRY32W in this 32-bit script engine.
+    Size, Usage, ProcessId, DefaultHeapId, ModuleId, Threads, ParentProcessId: Cardinal;
+    PriorityBase: Integer;
+    Flags: Cardinal;
+    ExeFile: array[0..259] of Char;
+  end;
+  TProcessIds = array of Cardinal;
 
 // Inno Setup 6's installer and script engine are 32-bit, including in 64-bit install mode.
 function GetFileAttributesW(Path: String): Cardinal;
@@ -160,6 +176,17 @@ function FindNextFileW(Search: Cardinal; var Data: TNativeFindData): Boolean;
   external 'FindNextFileW@kernel32.dll stdcall';
 function CloseFileSearch(Search: Cardinal): Boolean;
   external 'FindClose@kernel32.dll stdcall';
+function QueryServiceStatusEx(Service, InfoLevel: Cardinal; var Status: TNativeServiceStatusProcess;
+  Size: Cardinal; var Needed: Cardinal): Boolean;
+  external 'QueryServiceStatusEx@advapi32.dll stdcall';
+function ControlService(Service, Control: Cardinal; var Status: TNativeServiceStatus): Boolean;
+  external 'ControlService@advapi32.dll stdcall';
+function CreateToolhelp32Snapshot(Flags, ProcessId: Cardinal): Cardinal;
+  external 'CreateToolhelp32Snapshot@kernel32.dll stdcall';
+function Process32FirstW(Snapshot: Cardinal; var Entry: TNativeProcessEntry): Boolean;
+  external 'Process32FirstW@kernel32.dll stdcall';
+function Process32NextW(Snapshot: Cardinal; var Entry: TNativeProcessEntry): Boolean;
+  external 'Process32NextW@kernel32.dll stdcall';
 
 var
   RegistrationFailed: Boolean;
@@ -377,6 +404,236 @@ begin
   end;
 end;
 
+// Runs an authority verb and logs its exit code and every line it writes.
+// WindowsError is the "(Windows error N)" that the authority reports, or 0.
+function RunAuthority(Exe, Verb, Dir: String; var Code, WindowsError: Integer): Boolean;
+var
+  Output: TExecOutput;
+  I, At: Integer;
+  Line, Rest: String;
+begin
+  Code := -1;
+  WindowsError := 0;
+  Result := ExecAndCaptureOutput(Exe, Verb, Dir, SW_HIDE, ewWaitUntilTerminated, Code, Output);
+  if not Result then
+    Log('USB authority ' + Verb + ': not started, Windows ' + IntToStr(Code))
+  else
+    Log('USB authority ' + Verb + ': exit code ' + IntToStr(Code));
+  for I := 0 to GetArrayLength(Output.StdOut) - 1 do
+    Log('USB authority ' + Verb + ' output: ' + Output.StdOut[I]);
+  for I := 0 to GetArrayLength(Output.StdErr) - 1 do
+  begin
+    Line := Output.StdErr[I];
+    Log('USB authority ' + Verb + ' error output: ' + Line);
+    At := Pos('(Windows error ', Line);
+    if At > 0 then
+    begin
+      Rest := Copy(Line, At + 15, 12);
+      if Pos(')', Rest) > 1 then
+        WindowsError := StrToIntDef(Copy(Rest, 1, Pos(')', Rest) - 1), 0);
+    end;
+  end;
+  Result := Result and (Code = 0);
+end;
+
+function ListedProcessName(var Entry: TNativeProcessEntry): String;
+var
+  Index: Integer;
+begin
+  Result := '';
+  for Index := 0 to 259 do
+  begin
+    if Entry.ExeFile[Index] = #0 then
+      Break;
+    Result := Result + Entry.ExeFile[Index];
+  end;
+end;
+
+// The identity service's process as the system's process list shows it,
+// without opening it: Found when an entry has this ID, the authority's image
+// name and, when Parent is not 0, this parent. With Parent 0 it returns the
+// entry's parent, which must be services.exe. 0, or the Windows error.
+function ListedIdentity(Pid: Cardinal; var Parent: Cardinal; var Found: Boolean): Integer;
+var
+  Snapshot, ScmPid: Cardinal;
+  Entry: TNativeProcessEntry;
+  Names: TArrayOfString;
+  Pids: TProcessIds;
+  Index: Integer;
+  ScmFound: Boolean;
+begin
+  Found := False;
+  Result := 87;  // ERROR_INVALID_PARAMETER
+  if (Pid = 0) or (SizeOf(Entry) <> 556) then  // Exact PROCESSENTRY32W layout.
+    Exit;
+  Snapshot := CreateToolhelp32Snapshot($2, 0);  // TH32CS_SNAPPROCESS
+  if Snapshot = InvalidHandle then
+  begin
+    Result := DLLGetLastError();
+    Exit;
+  end;
+  ScmPid := 0;
+  try
+    Entry.Size := 556;
+    if Process32FirstW(Snapshot, Entry) then
+    repeat
+      if Entry.ProcessId = Pid then
+      begin
+        if Found then
+        begin
+          Result := 13;  // ERROR_INVALID_DATA: one ID, two entries.
+          Exit;
+        end;
+        if (CompareText(ListedProcessName(Entry), BrokerBinary) = 0) and
+            ((Parent = 0) or (Entry.ParentProcessId = Parent)) then
+        begin
+          Found := True;
+          ScmPid := Entry.ParentProcessId;
+        end;
+      end;
+      Index := GetArrayLength(Pids);
+      SetArrayLength(Pids, Index + 1);
+      SetArrayLength(Names, Index + 1);
+      Pids[Index] := Entry.ProcessId;
+      Names[Index] := ListedProcessName(Entry);
+      Entry.Size := 556;
+    until not Process32NextW(Snapshot, Entry);
+    Result := DLLGetLastError();
+    if Result <> 18 then  // ERROR_NO_MORE_FILES, never a partial list.
+      Exit;
+    Result := 0;
+    if Found and (Parent = 0) then
+    begin
+      ScmFound := False;
+      for Index := 0 to GetArrayLength(Pids) - 1 do
+        if (Pids[Index] = ScmPid) and (ScmPid <> 0) then
+          ScmFound := CompareText(Names[Index], 'services.exe') = 0;
+      if not ScmFound then
+      begin
+        Result := 5;  // ERROR_ACCESS_DENIED: not a process the SCM started.
+        Exit;
+      end;
+      Parent := ScmPid;
+    end;
+  finally
+    CloseHandle(Snapshot);
+  end;
+end;
+
+// The previous authority (0.4.6 and earlier) removes its own service, then
+// pins the identity service's process with SeDebugPrivilege before stopping
+// it. An administrator token without that privilege ("Debug programs") fails
+// there with Windows error 1300 and leaves the identity service running.
+// Stop that one service through the SCM and join its exact process, followed
+// in the process list; the previous authority then finds it stopped and
+// removes it. 0, or the Windows error that stopped this.
+function RetireStrandedIdentity(): Integer;
+var
+  Manager, Service, Needed, Pid, Parent: Cardinal;
+  Status: TNativeServiceStatusProcess;
+  Stopping: TNativeServiceStatus;
+  Rounds: Integer;
+  Found: Boolean;
+begin
+  Result := 87;
+  if SizeOf(Status) <> 36 then
+    Exit;
+  Manager := OpenSCManagerW(0, 0, $1);  // SC_MANAGER_CONNECT
+  if Manager = 0 then
+  begin
+    Result := DLLGetLastError();
+    Exit;
+  end;
+  try
+    // Only the state that this failure leaves: no authority service.
+    if not ServiceAbsent(Manager, 'GesherUsbAuthority') then
+    begin
+      Result := 1073;  // ERROR_SERVICE_EXISTS
+      Exit;
+    end;
+    Service := OpenServiceW(Manager, 'GesherProtectedRuntime', $24);  // SERVICE_QUERY_STATUS | SERVICE_STOP
+    if Service = 0 then
+    begin
+      Result := DLLGetLastError();
+      Exit;
+    end;
+    try
+      if not QueryServiceStatusEx(Service, 0, Status, 36, Needed) then
+      begin
+        Result := DLLGetLastError();
+        Exit;
+      end;
+      Log('Stranded identity service: state ' + IntToStr(Status.CurrentState) +
+        ', process ' + IntToStr(Status.ProcessId));
+      Result := 0;
+      if Status.CurrentState = 1 then  // SERVICE_STOPPED: nothing to join.
+        Exit;
+      if (Status.CurrentState < 4) or (Status.CurrentState > 7) or (Status.ProcessId = 0) then
+      begin
+        Result := 170;  // ERROR_BUSY: starting or stopping, no reliable process ID.
+        Exit;
+      end;
+      Pid := Status.ProcessId;
+      Parent := 0;
+      Result := ListedIdentity(Pid, Parent, Found);
+      if (Result = 0) and not Found then
+        Result := 1067;  // ERROR_PROCESS_ABORTED: exited or not the authority image.
+      if Result <> 0 then
+        Exit;
+      if not QueryServiceStatusEx(Service, 0, Status, 36, Needed) then
+      begin
+        Result := DLLGetLastError();
+        Exit;
+      end;
+      if (Status.CurrentState <> 1) and (Status.ProcessId <> Pid) then
+      begin
+        Result := 1067;
+        Exit;
+      end;
+      if (Status.CurrentState <> 1) and (Status.CurrentState <> 3) then
+        if not ControlService(Service, 1, Stopping) then  // SERVICE_CONTROL_STOP
+        begin
+          Result := DLLGetLastError();
+          if Result <> 1062 then  // ERROR_SERVICE_NOT_ACTIVE
+            Exit;
+        end;
+      Log('Stranded identity service: stop sent to process ' + IntToStr(Pid));
+      Result := 1460;  // ERROR_TIMEOUT
+      for Rounds := 1 to 600 do  // About 15 seconds in all.
+      begin
+        if not QueryServiceStatusEx(Service, 0, Status, 36, Needed) then
+        begin
+          Result := DLLGetLastError();
+          Exit;
+        end;
+        if (Status.CurrentState = 2) or ((Status.CurrentState >= 4) and (Status.ProcessId <> Pid)) then
+        begin
+          Result := 1067;  // Started again, or another process.
+          Exit;
+        end;
+        if Status.CurrentState = 1 then
+        begin
+          // SERVICE_STOPPED can precede the process's exit.
+          Result := ListedIdentity(Pid, Parent, Found);
+          if (Result <> 0) and (Result <> 24) then  // ERROR_BAD_LENGTH: list again.
+            Exit;
+          if (Result = 0) and not Found then
+          begin
+            Log('Stranded identity service: process ' + IntToStr(Pid) + ' has exited');
+            Exit;
+          end;
+          Result := 1460;
+        end;
+        Sleep(25);
+      end;
+    finally
+      CloseServiceHandle(Service);
+    end;
+  finally
+    CloseServiceHandle(Manager);
+  end;
+end;
+
 // The protected runtime has its own Windows account. A WebView2 installation
 // registered only in the desktop user's HKCU is not available to that account.
 // Microsoft documents the HKLM pv registration and elevated installation at:
@@ -396,7 +653,7 @@ end;
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   Path, Previous: String;
-  Code: Integer;
+  Code, WindowsError, Retired: Integer;
 begin
   Result := 'Setup requires its fixed, protected Program Files destination.';
   Log('Protected runtime preparation: fixed destination and output owner');
@@ -444,12 +701,34 @@ begin
       Result := 'The existing protected authority could not be authenticated.';
       Exit;
     end;
-    Code := -1;
     Log('Protected runtime preparation: stop previous authority');
-    if not Exec(Previous, 'uninstall-service', Path, SW_HIDE, ewWaitUntilTerminated, Code) or (Code <> 0) then
+    if not RunAuthority(Previous, 'uninstall-service', Path, Code, WindowsError) then
     begin
-      Result := 'The previous protected runtime could not stop safely. No runtime files were replaced.';
-      Exit;
+      Retired := -1;
+      if WindowsError = 1300 then  // ERROR_NOT_ALL_ASSIGNED: see RetireStrandedIdentity.
+      begin
+        Log('Protected runtime preparation: stop the identity service without SeDebugPrivilege');
+        Retired := RetireStrandedIdentity();
+        Log('Protected runtime preparation: identity service retirement Windows ' + IntToStr(Retired));
+        if Retired = 0 then
+        begin
+          Log('Protected runtime preparation: stop previous authority again');
+          if RunAuthority(Previous, 'uninstall-service', Path, Code, WindowsError) then
+            Retired := 0
+          else
+            Retired := -1;
+        end;
+      end;
+      if Retired <> 0 then
+      begin
+        Result := 'The previous protected runtime could not stop safely (uninstall-service exit ' + IntToStr(Code);
+        if WindowsError <> 0 then
+          Result := Result + ', Windows error ' + IntToStr(WindowsError);
+        if Retired > 0 then
+          Result := Result + '; stopping its identity service: Windows error ' + IntToStr(Retired);
+        Result := Result + '). No runtime files were replaced.';
+        Exit;
+      end;
     end;
     end;
   end;
@@ -460,7 +739,7 @@ end;
 function RunBroker(Verb: String): Boolean;
 var
   Dir, Exe: String;
-  Code: Integer;
+  Code, WindowsError: Integer;
 begin
   Result := False;
   if not FixedDestination() then
@@ -470,9 +749,7 @@ begin
   if not ProtectedNode(Dir, True, True) or not ProtectedNode(Exe, False, True) or
       (CompareText(GetSHA256OfFile(Exe), BrokerDigest) <> 0) then
     Exit;
-  Code := -1;
-  Result := Exec(Exe, Verb, Dir, SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0);
-  Log('USB authority ' + Verb + ': exit code ' + IntToStr(Code));
+  Result := RunAuthority(Exe, Verb, Dir, Code, WindowsError);
 end;
 
 function ProtectedRuntimeFile(Root, Relative, Digest: String): Boolean;
