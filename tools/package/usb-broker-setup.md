@@ -27,6 +27,22 @@ destination, runtime directories and installed files for trusted ownership,
 restricted write access and reparse points. It rejects an alternate destination,
 writable or redirected path, or a directory containing a previous installation.
 
+An upgrade first runs the previous authority's `uninstall-service`. It removes
+`GesherUsbAuthority`, then stops `GesherProtectedRuntime` and waits until that
+service's process has exited before the registration is deleted or any file is
+replaced. An administrator is usually not on that process's DACL, so the wait
+holds a handle opened with the caller's assigned `SeDebugPrivilege`. When a
+policy leaves that privilege out of administrators' tokens ("Debug programs"),
+the authority follows the process in the system's process list instead (its ID,
+its parent `services.exe` and its image name) and waits until it is no longer
+listed; `compat/usb_storage/retiring_identity.h` explains why that wait cannot
+end early. Authorities up to 0.4.6 stop with Windows error 1300 there, after
+removing `GesherUsbAuthority`; Setup then stops `GesherProtectedRuntime`
+through the SCM, joins its process the same way and runs the previous
+`uninstall-service` again. Setup's log records the exit code and error output
+of every authority verb, and the failure shown by the ordinary Gesher Setup
+is the reason this Setup gave, with its Windows error.
+
 The companion's protected `runtime` directory holds the executables, boot class
 path, matching ART image, framework resources, fonts and WebView bridge. Use this
 directory as the Windows working directory for the protected runtime. Under it,
