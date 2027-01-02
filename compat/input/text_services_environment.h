@@ -13,6 +13,10 @@
 // as the desktop user, in an AppContainer (docs/webview.md).
 //
 // ExamineTextServicesEnvironment records, with no change to anything:
+// - the token's logon groups: the private runtime account's token comes from
+//   a service's logon, so it carries SERVICE and not INTERACTIVE (IMM32's TSF
+//   start-up checks for an interactive logon, as ReactOS's reimplementation
+//   reads; whether msctf's thread manager does is not known);
 // - the thread manager made without COM (TF_CreateThreadMgr) and in a
 //   multithreaded apartment, with the Win32 error and NTSTATUS the direct
 //   call leaves;
@@ -197,6 +201,11 @@ struct Token {
   DWORD contained = 0;
   DWORD integrity = 0;
   bool read = false;
+  // The logon groups: "interactive" (S-1-5-4), "service" (S-1-5-6), "batch"
+  // (S-1-5-3), "network" (S-1-5-2), each only when present and enabled, and
+  // "logon-id" when the token has a logon SID. A token from a service's logon
+  // (the private runtime account) has "service", not "interactive".
+  char groups[64] = "";
 };
 
 inline void SidText(PSID sid, wchar_t* out, size_t size) {
@@ -241,6 +250,33 @@ inline Token ReadToken() {
     token.integrity = *GetSidSubAuthority(buffer.label.Label.Sid, *GetSidSubAuthorityCount(buffer.label.Label.Sid) - 1);
   }
   token.read = GetTokenInformation(handle, TokenSessionId, &token.session, sizeof(token.session), &size) != FALSE;
+  size = 0;
+  GetTokenInformation(handle, TokenGroups, nullptr, 0, &size);
+  auto* groups = size != 0 && size <= 65536 ? static_cast<TOKEN_GROUPS*>(LocalAlloc(LMEM_FIXED, size)) : nullptr;
+  if (groups != nullptr && GetTokenInformation(handle, TokenGroups, groups, size, &size)) {
+    const struct { DWORD rid; const char* name; } logons[] = {{SECURITY_INTERACTIVE_RID, "interactive"},
+        {SECURITY_SERVICE_RID, "service"}, {SECURITY_BATCH_RID, "batch"}, {SECURITY_NETWORK_RID, "network"}};
+    size_t used = 0;
+    bool logon_id = false;
+    for (DWORD i = 0; i < groups->GroupCount; ++i) {
+      const PSID sid = groups->Groups[i].Sid;
+      if ((groups->Groups[i].Attributes & SE_GROUP_LOGON_ID) == SE_GROUP_LOGON_ID) logon_id = true;
+      if (!IsValidSid(sid) || !(groups->Groups[i].Attributes & SE_GROUP_ENABLED) ||
+          *GetSidSubAuthorityCount(sid) != 1) continue;
+      const SID_IDENTIFIER_AUTHORITY nt = SECURITY_NT_AUTHORITY;
+      if (memcmp(GetSidIdentifierAuthority(sid), &nt, sizeof(nt)) != 0) continue;
+      for (const auto& logon : logons) {
+        if (*GetSidSubAuthority(sid, 0) != logon.rid) continue;
+        if (used != 0) TextServicesAppend(token.groups, sizeof(token.groups), &used, "+");
+        TextServicesAppend(token.groups, sizeof(token.groups), &used, logon.name);
+      }
+    }
+    if (logon_id) TextServicesAppend(token.groups, sizeof(token.groups), &used, used != 0 ? "+logon-id" : "logon-id");
+    if (used == 0) TextServicesAppend(token.groups, sizeof(token.groups), &used, "none");
+  } else {
+    snprintf(token.groups, sizeof(token.groups), "unread (%lu)", static_cast<unsigned long>(GetLastError()));
+  }
+  if (groups != nullptr) LocalFree(groups);
   CloseHandle(handle);
   return token;
 }
@@ -484,11 +520,11 @@ inline void ExamineTextServicesEnvironment(TextServicesEnvironment* out) {
   const int layouts = GetKeyboardLayoutList(0, nullptr);
   snprintf(out->summary, sizeof(out->summary),
            "TF_CreateThreadMgr 0x%08lx (last error %lu, status 0x%08lx), multithreaded CoCreateInstance 0x%08lx; "
-           "session %lu, %s\\%s, %s, integrity 0x%lx, %d keyboard layouts",
+           "session %lu, %s\\%s, %s, integrity 0x%lx, logon groups %s, %d keyboard layouts",
            static_cast<unsigned long>(direct), direct_error, direct_status, static_cast<unsigned long>(in_mta),
            static_cast<unsigned long>(token.session), station, desktop,
            !token.read ? "token unread" : token.contained ? "AppContainer" : "not contained",
-           static_cast<unsigned long>(token.integrity), layouts);
+           static_cast<unsigned long>(token.integrity), token.groups, layouts);
 
   size_t used = 0;
   out->objects[0] = '\0';

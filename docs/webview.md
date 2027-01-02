@@ -852,7 +852,8 @@ runners, but its isolated app runs as the runner's own account, the account
 that the session's `ctfmon` and Explorer run as. A real isolated app runs as
 the private runtime account (a different user, with its own logon session,
 profile and registry hive), in an AppContainer on the desktop user's desktop.
-What TSF's setup shares with the session is therefore the first suspect: the
+What TSF's setup shares with the session, or checks about the logon, is
+therefore the first suspect: the
 `CTF.*` and `MSCTF.*` objects in the session's `BaseNamedObjects`, which
 other processes of the session created for their own account and which the
 private account may neither open nor create (it is granted only query and
@@ -865,15 +866,20 @@ So when the check fails, the same thread also logs what TSF's setup found
 (`compat/input/text_services_environment.h`), without changing anything:
 
 ```text
-gesher-webview: text services details: TF_CreateThreadMgr 0x80004005 (last error 5, status 0xc0000022), multithreaded CoCreateInstance 0x80004005; session 1, WinSta0\Default, AppContainer, integrity 0x1000, 2 keyboard layouts
+gesher-webview: text services details: TF_CreateThreadMgr 0x80004005 (last error 5, status 0xc0000022), multithreaded CoCreateInstance 0x80004005; session 1, WinSta0\Default, AppContainer, integrity 0x1000, logon groups service+logon-id, 2 keyboard layouts
 gesher-webview: text services objects: session objects: 412 entries, 9 of text services: Mutant CTF.(name)<another SID>1 error 5, Section CTF.(name)<another SID>1 granted 0x4, ALPC Port msctf.(name), ...; container objects: 3 entries, 0 of text services
 gesher-webview: text services settings: HKCU\Software\Microsoft\CTF error 2, ..., HKLM Disable Thread Input Manager absent
 ```
 
 (An example of the form, not a recorded log.) The details line gives the
 thread manager made without COM (`TF_CreateThreadMgr`), with the Win32 error
-and NTSTATUS msctf left, and the same class made in a multithreaded
-apartment. The objects line lists the TSF entries of the session's
+and NTSTATUS msctf left, the same class made in a multithreaded apartment,
+and the token's logon groups. The private runtime account's token comes from
+its service's logon, so it carries `SERVICE` and not `INTERACTIVE`. IMM32's
+TSF start-up (as ReactOS's reimplementation of it reads) checks for an
+interactive logon; whether Windows' msctf checks it before making a thread
+manager is not known, so it is a second suspect, independent of the objects.
+The runners' baseline shows which groups a token that starts TSF has there. The objects line lists the TSF entries of the session's
 `BaseNamedObjects` and of the app's AppContainer directory, each with what
 this token is granted on it (`MAXIMUM_ALLOWED`) or the error; every SID in a
 name is written as `<this account>`, `<this package>` or `<another SID>`. The
