@@ -96,8 +96,8 @@ bool Echo(bt::Socket& s, size_t size) {
 // A raw request on a connection of the test's own (PIPE_NOWAIT, as the client's).
 bool RawSend(HANDLE pipe, uint32_t op, const std::vector<uint8_t>& payload) {
   rb::Header header{rb::kMagic, op, static_cast<uint32_t>(payload.size())};
-  std::vector<uint8_t> out(reinterpret_cast<const uint8_t*>(&header),
-                           reinterpret_cast<const uint8_t*>(&header) + sizeof(header));
+  std::vector<uint8_t> out(sizeof(header));
+  std::memcpy(out.data(), &header, sizeof(header));
   out.insert(out.end(), payload.begin(), payload.end());
   size_t sent = 0;
   for (int i = 0; i < 1000 && sent < out.size(); ++i) {
